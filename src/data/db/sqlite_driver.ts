@@ -98,6 +98,14 @@ export function sqlNot(node: WhereNode): WhereNode {
   return node.not();
 }
 
+export function sqlFalse(): WhereNode {
+  return new ExprNode('0 = 1');
+}
+
+export function sqlTrue(): WhereNode {
+  return new ExprNode('1 = 1');
+}
+
 export class OrderingTerm {
   constructor(
     readonly columnSql: string,
@@ -260,6 +268,16 @@ export class GeneratedColumn<T = unknown> {
     );
   }
 
+  isNotIn(values: Iterable<T>): WhereNode {
+    const arr = Array.from(values);
+    if (arr.length === 0) return new ExprNode('1 = 1');
+    const placeholders = arr.map(() => '?').join(', ');
+    return new ExprNode(
+      `"${this.name}" NOT IN (${placeholders})`,
+      arr.map((v) => toSqlParam(v, this.type)),
+    );
+  }
+
   like(pattern: string): WhereNode {
     return new ExprNode(`"${this.name}" LIKE ?`, [pattern]);
   }
@@ -336,6 +354,7 @@ export interface TableInfo<Row = Record<string, unknown>> {
   readonly $columns: readonly GeneratedColumn<unknown>[];
   readonly primaryKey: readonly GeneratedColumn<unknown>[];
   fromRow(raw: Record<string, SqlValue>): Row;
+  map(raw: Record<string, SqlValue>): Row;
 }
 
 export type RowOf<TTable> = TTable extends TableInfo<infer TRow> ? TRow : never;
@@ -366,6 +385,10 @@ export abstract class DriftTable<
       out[col.propName] = fromSqlValue(raw[col.name] ?? null, col.type, col.$nullable);
     }
     return out as Row;
+  }
+
+  map(raw: Record<string, SqlValue>): Row {
+    return this.fromRow(raw);
   }
 }
 
@@ -402,6 +425,17 @@ export class QueryRow {
       return fromSqlValue(raw, column.type, true) as T;
     }
     return this.data[column] as T;
+  }
+
+  readNullable<T = SqlValue>(column: string | GeneratedColumn<T>): T | null {
+    if (column instanceof GeneratedColumn) {
+      const raw = this.data[column.name] ?? null;
+      if (raw === null || raw === undefined) return null;
+      return fromSqlValue(raw, column.type, true) as T;
+    }
+    const raw = this.data[column];
+    if (raw === null || raw === undefined) return null;
+    return raw as T;
   }
 }
 
@@ -1029,11 +1063,35 @@ export function openConnection(): SqliteExecutor {
   return NativeDatabase.memory();
 }
 
+interface AsyncStorageLike<T> {
+  getStore(): T | undefined;
+  run<R>(store: T, callback: () => R): R;
+}
+
+let cachedAsyncLocalStorageCtor: (new <T>() => AsyncStorageLike<T>) | null | undefined;
+
+async function createAsyncStorage<T>(): Promise<AsyncStorageLike<T> | null> {
+  if (!isNodeLikeRuntime()) return null;
+  if (cachedAsyncLocalStorageCtor === undefined) {
+    try {
+      const modName = 'node:' + 'async_hooks';
+      const mod = (await import(/* @vite-ignore */ modName)) as {
+        AsyncLocalStorage?: new <U>() => AsyncStorageLike<U>;
+      };
+      cachedAsyncLocalStorageCtor = mod.AsyncLocalStorage ?? null;
+    } catch {
+      cachedAsyncLocalStorageCtor = null;
+    }
+  }
+  return cachedAsyncLocalStorageCtor ? new cachedAsyncLocalStorageCtor<T>() : null;
+}
+
 export abstract class DriftDatabase {
   protected readonly executor: SqliteExecutor;
   private initPromise: Promise<void> | null = null;
   private initialized = false;
   private txDepth = 0;
+  private txStorage: AsyncStorageLike<number> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private opening = false;
@@ -1052,8 +1110,15 @@ export abstract class DriftDatabase {
     return new Migrator(this, this.allTables);
   }
 
+  private isInCurrentTransaction(): boolean {
+    if (this.txStorage !== null) {
+      return (this.txStorage.getStore() ?? 0) > 0;
+    }
+    return this.txDepth > 0;
+  }
+
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.txDepth > 0 || this.opening) {
+    if (this.opening || this.isInCurrentTransaction()) {
       return fn();
     }
     const next = this.queue.then(fn, fn);
@@ -1071,6 +1136,7 @@ export abstract class DriftDatabase {
     this.initPromise = (async () => {
       this.opening = true;
       try {
+        this.txStorage = await createAsyncStorage<number>();
         const raw = await this.executor.open();
         const res = raw.exec('PRAGMA user_version');
         const currentVersion =
@@ -1238,7 +1304,10 @@ export abstract class DriftDatabase {
 
   customSelect(
     sql: string,
-    options: { readonly variables?: readonly Variable<unknown>[] } = {},
+    options: {
+      readonly variables?: readonly Variable<unknown>[];
+      readonly readsFrom?: Iterable<TableInfo<unknown>>;
+    } = {},
   ): CustomSelectStatement {
     return new CustomSelectStatement(async () => {
       await this.ensureOpen();
@@ -1338,7 +1407,9 @@ export abstract class DriftDatabase {
       this.txDepth++;
       raw.run(isOuter ? 'BEGIN' : `SAVEPOINT ${savepoint}`);
       try {
-        const res = await fn();
+        const res = this.txStorage
+          ? await this.txStorage.run(this.txDepth, fn)
+          : await fn();
         raw.run(isOuter ? 'COMMIT' : `RELEASE SAVEPOINT ${savepoint}`);
         if (isOuter) {
           await this.executor.persist();

@@ -47,7 +47,6 @@ import { AppSpace } from '../../domain/app_space';
 import { kMenuDoors, menuDoorAllows } from '../../domain/menu_doors';
 import { SectionBlock } from '../../domain/section_block';
 import {
-  AssetsScreen,
   BalancesScreen,
   CablesScreen,
   DashboardScreen,
@@ -69,7 +68,6 @@ import {
   FuelUnitsScreen,
   FuelVehiclesScreen,
   FuelWarehousesScreen,
-  IssueScreen,
   KitchenLogScreen,
   LinkArmamentScreen,
   LinkFinancesScreen,
@@ -80,7 +78,6 @@ import {
   PersonnelStrengthScreen,
   RationOrderScreen,
   RatiosScreen,
-  ReceiveScreen,
   ReportsCenterScreen,
   ReturnsScreen,
   SettingsScreen,
@@ -90,11 +87,14 @@ import {
   StrengthScreen,
   TransferScreen,
 } from './pending_screens_stubs';
+import { AssetsScreen } from '../catalog/assets_screen';
 import { ItemsScreen } from '../catalog/items_screen';
 import { KitchensScreen } from '../catalog/kitchens_screen';
 import { SuppliersScreen } from '../catalog/suppliers_screen';
 import { UnitsScreen } from '../catalog/units_screen';
 import { WarehousesScreen } from '../catalog/warehouses_screen';
+import { IssueScreen } from '../inventory/issue_screen';
+import { ReceiveScreen } from '../inventory/receive_screen';
 import { HomeShellBottomNav } from './shell/home_shell_bottom_nav';
 import {
   homeShellMenu,

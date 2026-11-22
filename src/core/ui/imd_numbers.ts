@@ -30,6 +30,10 @@ export class ValueNotifier<T> {
       listener();
     }
   }
+
+  dispose(): void {
+    this._listeners.clear();
+  }
 }
 
 /// صورةُ الأرقام: هنديةٌ (٠١٢٣) أو لاتينية (0123).

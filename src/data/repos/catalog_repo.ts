@@ -22,7 +22,6 @@ import {
   type Warehouse,
 } from '../db/app_database';
 import { Value, Variable } from '../db/sqlite_driver';
-// MISSING: lib/data/repos/movements_repo.dart (المرحلة 9)
 import { MovementsRepo } from './movements_repo';
 import { RepoGuard } from './repo_guard';
 import { StateError } from './users_repo';
@@ -899,7 +898,6 @@ export class CatalogRepo {
     return this.db.transaction(async () => {
       const denied = RepoGuard.check('opening', { warehouses: [warehouse] });
       if (denied !== null) throw new OpeningBlocked(denied);
-      // MISSING: lib/data/repos/movements_repo.dart (المرحلة 9)
       const frozen = await new MovementsRepo(this.db).frozenMessage(warehouse);
       if (frozen !== null) throw new OpeningBlocked(frozen);
       for (const e of entries) {

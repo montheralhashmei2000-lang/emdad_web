@@ -1,0 +1,552 @@
+// المرحلة 10 — أدوات المستندات + شاشتا الاستلام والصرف — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 5
+// فهرس الملفات:
+//   - test/receive_copy_row_test.dart (142 سطر)
+//   - test/issue_recovery_store_test.dart (30 سطر)
+//   - test/issue_multi_unit_removed_test.dart (97 سطر)
+//   - test/single_entry_test.dart (80 سطر)
+//   - test/compact_entry_test.dart (184 سطر)
+
+
+// ==================== FILE: test/receive_copy_row_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/security/auth_service.dart';
+import 'package:imdad/core/ui/imd_widgets.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/features/home/home_shell.dart';
+import 'package:imdad/features/inventory/doc_kit.dart';
+import 'package:imdad/features/inventory/receive_screen.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// «دفعة أخرى من هذا الصنف» في سند الوارد.
+///
+/// الخطر الحقيقي هنا ليس الزرّ بل الدمج التلقائي: الشاشة تدمج السطور
+/// المتطابقة في (صنف|أسطوانة|صلاحية) وتجمع كمياتها. فنسخةٌ تحمل كمية أصلها
+/// كانت ستُبتلع فورًا وتُضاعف الكمية بدل أن تفتح سطرًا — وهذا ما يحرسه
+/// الاختبار الأخير.
+void main() {
+  late AppDatabase db;
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+  });
+
+  tearDown(() => db.close());
+
+  Future<void> pump(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1500, 3400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final auth = AuthService(db);
+    await tester.runAsync(() async {
+      await auth.createAdmin(username: 'admin', password: 'Test@12345', name: 'admin');
+      final catalog = CatalogRepo(db);
+      await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+      await catalog.saveItem(
+        code: 'R1',
+        name: 'أرز',
+        baseUnit: 'كجم',
+        units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+      );
+    });
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        Provider<AppDatabase>.value(value: db),
+        Provider<AuthService>.value(value: auth),
+        Provider<ImdNav>.value(value: ImdNav((_) {}, () => 'receive')),
+      ],
+      child: const MaterialApp(
+        locale: Locale('ar'),
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: Scaffold(body: ReceiveScreen()),
+        ),
+      ),
+    ));
+    for (var i = 0; i < 5; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+      await tester.pump();
+    }
+  }
+
+  // Tooltip حُذف من ImdIconButton (كان يُعيد إنتاج عطل التخطيط أثناء
+  // postFrameCallbacks)؛ العثور على الزر الآن بحقل `tooltip` نفسه لا بشجرة Tooltip.
+  Finder copyBtn() => find.byWidgetPredicate(
+      (w) => w is ImdIconButton && w.tooltip == 'دفعة أخرى من هذا الصنف');
+  Finder rows() => find.byType(ImdItemPicker);
+
+  /// حقول السطر الأول نصًّا بترتيبها: ٠ الصنف، ١ الوحدة، ٢ الكمية — صارت
+  /// الوحدة حقلًا يُكتب فيه أو يُختار (ImdUnitPicker) بدل قائمةٍ منسدلة،
+  /// فدخلت في العدّ. مُقيَّدٌ بجدول سطح المكتب لا الشجرة كلها: حقول رأس
+  /// النموذج (لجنة الفحص، الملاحظات…) تستخدم TextField أيضًا، وهذا الاختبار
+  /// يعمل بعرض سطح مكتب دومًا (١٥٠٠) فجدول الأصناف هو ImdTable الوحيد.
+  Finder fieldInFirstRow(int i) => find
+      .descendant(of: find.byType(ImdTable), matching: find.byType(TextField))
+      .at(i);
+  const qtyField = 2;
+
+  /// المنتقي يفتح قائمته بالكتابة، وEnter يختار أول نتيجة.
+  Future<void> pickFirstItem(WidgetTester tester) async {
+    final field = fieldInFirstRow(0);
+    await tester.tap(field);
+    await tester.pump();
+    await tester.enterText(field, 'أرز');
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+  }
+
+  testWidgets('الزر لا يظهر لسطرٍ بلا صنف', (tester) async {
+    await pump(tester);
+    expect(tester.takeException(), isNull);
+    expect(copyBtn(), findsNothing);
+  });
+
+  testWidgets('بعد اختيار صنف يظهر الزر، ونقره يفتح سطرًا ثانيًا بالصنف نفسه',
+      (tester) async {
+    await pump(tester);
+    await pickFirstItem(tester);
+    expect(copyBtn(), findsWidgets);
+
+    final before = tester.widgetList(rows()).length;
+    await tester.tap(copyBtn().first);
+    await tester.pump();
+
+    // سطرٌ إضافي ظهر مباشرةً تحت أصله.
+    expect(tester.widgetList(rows()).length, before + 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('النسخة تنجو من الدمج التلقائي: كميتها فارغة فلا تُبتلع في أصلها',
+      (tester) async {
+    await pump(tester);
+    await pickFirstItem(tester);
+
+    await tester.enterText(fieldInFirstRow(qtyField), '5');
+    await tester.pump();
+    final before = tester.widgetList(rows()).length;
+
+    await tester.tap(copyBtn().first);
+    await tester.pump();
+    expect(tester.widgetList(rows()).length, before + 1);
+
+    // الدمج لا يعمل إلا عند فتح سطرٍ جديد، فيُستدعى صراحةً هنا: هذه هي
+    // اللحظة التي كانت ستُبتلع فيها النسخة لو حملت كمية أصلها.
+    await tester.tap(find.widgetWithText(ImdButton, '+ سطر جديد'));
+    // المنتقي يؤجّل إغلاق قائمته 150ms بعد فقد التركيز، فيُستنزف مؤقّته هنا
+    // وإلا انتهى الاختبار ومؤقّتٌ معلّق.
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // الأصل ما يزال بكميته لا بضعفها، والنسخة لم تختفِ.
+    expect(find.widgetWithText(TextField, '5'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '10'), findsNothing);
+    expect(tester.widgetList(rows()).length, greaterThan(before));
+    expect(tester.takeException(), isNull);
+  });
+}
+// ==================== END FILE: test/receive_copy_row_test.dart ====================
+
+// ==================== FILE: test/issue_recovery_store_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/settings_repo.dart';
+
+/// مسودة الصرف تُحفظ في القاعدة المشفّرة لكل مستخدم، ولا تغادر الجهاز بالمزامنة.
+void main() {
+  late AppDatabase db;
+  setUp(() => db = AppDatabase.forTesting(NativeDatabase.memory()));
+  tearDown(() => db.close());
+
+  test('كتابة وقراءة ومسح مسودة كل مستخدم على حدة', () async {
+    final repo = SettingsRepo(db);
+    expect(await repo.readIssueRecovery('u1'), isNull);
+
+    await repo.writeIssueRecovery('u1', {'rows': [], 'notes': 'ا'});
+    await repo.writeIssueRecovery('u2', {'notes': 'ب'});
+    expect((await repo.readIssueRecovery('u1'))!['notes'], 'ا');
+    expect((await repo.readIssueRecovery('u2'))!['notes'], 'ب');
+
+    await repo.clearIssueRecovery('u1');
+    expect(await repo.readIssueRecovery('u1'), isNull);
+    expect(await repo.readIssueRecovery('u2'), isNotNull, reason: 'مسح مستخدمٍ لا يمسّ غيره');
+  });
+
+  test('المفتاح محلي للجهاز: لا يُصدَّر بالمزامنة', () {
+    expect(SettingsRepo.localOnlyKeys, contains(SettingsRepo.issueRecoveryKey));
+  });
+}
+// ==================== END FILE: test/issue_recovery_store_test.dart ====================
+
+// ==================== FILE: test/issue_multi_unit_removed_test.dart ====================
+import 'dart:convert';
+
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/security/auth_service.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/domain/issue_rules.dart';
+import 'package:imdad/features/home/home_shell.dart';
+import 'package:imdad/features/inventory/doc_kit/imd_form_layout.dart';
+import 'package:imdad/features/inventory/issue_screen.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// «صرف لوحدات متعددة» حُذف من شاشة الصرف (التبويب الرابع `_type == 3`).
+///
+/// الحذف في الواجهة وحدها: سنداتٌ محفوظة بـ`targetType = 3` يقرؤها دفتر
+/// المعسكر والأسطوانات وإعادة الطباعة، فـ[IssueTarget.multiUnit] باقٍ.
+void main() {
+  late AppDatabase db;
+  late AuthService auth;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    auth = AuthService(db);
+    await auth.createAdmin(username: 'admin', password: 'Test@12345', name: 'admin');
+    await auth.login('admin', 'Test@12345');
+    final catalog = CatalogRepo(db);
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    await catalog.saveUnit(code: 'U1', name: 'السرية الأولى');
+  });
+
+  tearDown(() => db.close());
+
+  Widget host() => MultiProvider(
+        providers: [
+          Provider<AppDatabase>.value(value: db),
+          Provider<AuthService>.value(value: auth),
+          Provider<ImdNav>.value(value: ImdNav((_) {}, () => 'issue')),
+        ],
+        child: const MaterialApp(
+          locale: Locale('ar'),
+          home: Directionality(
+            textDirection: TextDirection.rtl,
+            child: Scaffold(body: IssueScreen()),
+          ),
+        ),
+      );
+
+  Future<void> open(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1500, 3400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host());
+    for (var i = 0; i < 6; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+      await tester.pump();
+    }
+  }
+
+  testWidgets('أنواع التوجيه ثلاثة: لا «وحدات متعددة»', (tester) async {
+    await open(tester);
+    expect(tester.takeException(), isNull);
+    final pills = tester.widget<ImdTargetPills<int>>(find.byType(ImdTargetPills<int>));
+    expect([for (final t in pills.tabs) t.label], ['وحدة مستفيدة', 'مطبخ / فرن', 'استثنائي / مخصص']);
+    expect(find.text('وحدات متعددة'), findsNothing);
+    expect(find.text('الوحدة المستفيدة'), findsNothing, reason: 'عمود الوحدة لكل سطر كان للتبويب المحذوف');
+  });
+
+  testWidgets('مسودةٌ محفوظة على «وحدات متعددة» تعود إلى «وحدة مستفيدة»', (tester) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'imdad.issue.recovery.${auth.currentUser!.id}',
+      jsonEncode({
+        'type': 3,
+        'warehouse': '',
+        'date': '2026-09-02',
+        'rows': [
+          {'item': '', 'unit': '', 'qty': '7', 'notes': 'مسودة_قديمة', 'beneficiary': 'x'},
+        ],
+        'savedAt': DateTime.now().toIso8601String(),
+      }),
+    );
+    await open(tester);
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('مسودة_قديمة'), findsOneWidget, reason: 'المسودة نفسها تُستعاد');
+    final pills = tester.widget<ImdTargetPills<int>>(find.byType(ImdTargetPills<int>));
+    expect(pills.value, 0);
+  });
+
+  test('IssueTarget.multiUnit باقٍ للسندات المحفوظة', () {
+    expect(IssueTarget.of(3), IssueTarget.multiUnit);
+  });
+}
+// ==================== END FILE: test/issue_multi_unit_removed_test.dart ====================
+
+// ==================== FILE: test/single_entry_test.dart ====================
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/features/home/home_shell.dart';
+
+/// **لكل شاشةٍ بابٌ واحد** (قرار المالك 2026-10-25): بندها في القائمة الجانبية.
+///
+/// الشكوى: «صحة النظام والعمليات» وأخواتها تحمل لوحات «اختصارات» تفتح شاشاتٍ
+/// أخرى، و«مركز التقارير» منها يفتح الشكل القديم بقائمته الجانبية، ومصمم
+/// النماذج وتفعيل الأجهزة والتحقق من التوقيع تُفتح من أكثر من قسم. الآن لا شاشة
+/// تفتح شاشةً أخرى؛ والتنبيه والبحث (Ctrl+K) يفتحان **بند القائمة نفسه**.
+void main() {
+  /// ما يجوز له التنقّل: القشرة نفسها (القائمة، التنبيه، البحث)، و«رجوع» الأقسام
+  /// المضمَّنة إلى الإعدادات.
+  const allowed = {
+    'lib/features/home/home_shell.dart',
+    'lib/features/home/notification_bell.dart',
+    'lib/features/search/search_modal.dart',
+    'lib/features/settings/branding_screen.dart',
+    'lib/features/settings/device_activation_screen.dart',
+    'lib/features/settings/forms_designer_screen.dart',
+    'lib/features/settings/verify_sign_screen.dart',
+  };
+
+  test('لا شاشة تفتح شاشةً أخرى باختصار', () {
+    final offenders = <String>[];
+    final call = RegExp(r"(ImdNav>\(\)|ImdNav\.of\(context\)|\bnav)\.go\(");
+    for (final f in Directory('lib/features').listSync(recursive: true)) {
+      if (f is! File || !f.path.endsWith('.dart')) continue;
+      final path = f.path.replaceAll('\\', '/');
+      if (allowed.contains(path)) continue;
+      final src = f.readAsStringSync();
+      if (call.hasMatch(src)) offenders.add(path);
+    }
+    expect(offenders, isEmpty, reason: 'اختصارٌ يفتح شاشةً من غير بابها في القائمة');
+  });
+
+  test('رجوع الأقسام المضمَّنة إلى الإعدادات وحدها', () {
+    for (final path in allowed.where((p) => p.contains('/settings/'))) {
+      final src = File(path).readAsStringSync();
+      for (final m in RegExp(r"\.go\('([a-zA-Z]+)'\)").allMatches(src)) {
+        expect(m.group(1), 'settings', reason: path);
+      }
+    }
+  });
+
+  test('المعرّفات القديمة والتبويبات تُفتح ببند قائمتها لا بنسخةٍ ثانية', () {
+    // «مركز التقارير» القديم بقائمته الجانبية لا يُفتح بعد اليوم.
+    expect(kPageAliases['reports'], 'reportMoves');
+    for (final p in ['healthOps', 'auditTrail', 'activityIntel', 'sensitiveOps', 'executiveCmd']) {
+      expect(kPageAliases[p], 'supplyAudit', reason: p);
+    }
+    for (final p in kSettingsSections.keys) {
+      expect(kPageAliases[p], 'settings', reason: p);
+    }
+    for (final p in ['campLedger', 'campSettlement', 'actualEntitlement']) {
+      expect(kPageAliases[p], 'campAccounts', reason: p);
+    }
+    expect(kPageAliases['stocktake'], 'stocktakeHistory');
+    // لا سلاسل: الهدف بند قائمةٍ لا معرّفٌ قديمٌ آخر.
+    for (final target in kPageAliases.values) {
+      expect(kPageAliases.containsKey(target), isFalse, reason: target);
+    }
+  });
+
+  test('لوحات «اختصارات» صحة النظام والقيادة وذكاء النشاط أُزيلت', () {
+    for (final f in [
+      'lib/features/insights/health_ops_screen.dart',
+      'lib/features/insights/executive_cmd_screen.dart',
+      'lib/features/insights/activity_intel_screen.dart',
+      'lib/features/home/dashboard_screen.dart',
+    ]) {
+      final src = File(f).readAsStringSync();
+      for (final t in ['اختصارات التدخل السريع', 'مركز التوجيه السريع', 'اختصارات التحليل السريع', 'مركز الإجراءات السريعة']) {
+        expect(src.contains("'$t'"), isFalse, reason: '$f: $t');
+      }
+    }
+  });
+}
+// ==================== END FILE: test/single_entry_test.dart ====================
+
+// ==================== FILE: test/compact_entry_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/security/auth_service.dart';
+import 'package:imdad/core/theme/app_theme.dart';
+import 'package:imdad/core/ui/imd_form.dart';
+import 'package:imdad/core/ui/imd_tokens.dart';
+import 'package:imdad/core/ui/imd_widgets.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/settings_repo.dart';
+import 'package:imdad/features/inventory/doc_kit.dart';
+import 'package:imdad/features/inventory/opening_screen.dart';
+import 'package:imdad/features/inventory/receive_screen.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// جداول إدخال الأصناف — النمط المدمج.
+///
+/// **جدول الأصناف ليس نموذج تسجيل.** النموذج يُملأ مرةً فتُفسحه، والجدول
+/// يُملأ عشرين سطرًا فتضيق به الشاشة ويُدفع التمرير بين كل صنفين.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late AuthService auth;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    auth = AuthService(db);
+    await auth.createAdmin(username: 'admin', password: 'Test@12345');
+    await auth.login('admin', 'Test@12345');
+  });
+
+  tearDown(() => db.close());
+
+  Widget host(Widget child) => MultiProvider(
+        providers: [
+          Provider<AppDatabase>.value(value: db),
+          Provider<AuthService>.value(value: auth),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          locale: const Locale('ar'),
+          home: Directionality(
+            textDirection: TextDirection.rtl,
+            child: Scaffold(body: child),
+          ),
+        ),
+      );
+
+  Future<void> show(WidgetTester tester, Widget screen) async {
+    tester.view.physicalSize = const Size(1500, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host(screen));
+    await tester.pump();
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 80)));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> seed() async {
+    final catalog = CatalogRepo(db);
+    await catalog.saveItem(
+      code: 'X1',
+      name: 'رز أبيض',
+      baseUnit: 'كجم',
+      units: const [
+        ItemUnit(name: 'كجم', factor: 1, isBase: true),
+        ItemUnit(name: 'كيس', factor: 40),
+      ],
+    );
+    await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+        id: 'wh1', name: 'الرئيسي', isMain: const Value(true)));
+  }
+
+  group('وسم الكثافة', () {
+    testWidgets('الحقل يقصر داخل الوسم ويطول خارجه', (tester) async {
+      final ctrl = TextEditingController();
+      addTearDown(ctrl.dispose);
+      await show(
+        tester,
+        Column(children: [
+          SizedBox(width: 200, child: ImdFld(controller: ctrl)),
+          SizedBox(
+            width: 200,
+            child: ImdCompact(child: ImdFld(controller: ctrl)),
+          ),
+        ]),
+      );
+
+      // الحقل المدمج بسطرٍ واحد ارتفاعه **مطابقٌ** لـ compactField (SizedBox ثابت)،
+      // والعادي لا يقل عن touchMin — فلا يعلو حقلٌ مدمجٌ أخاه في صفّ الجدول.
+      final normal = tester.getSize(find.byType(ImdFld).first).height;
+      final compact = tester.getSize(find.byType(ImdFld).last).height;
+      expect(normal, greaterThanOrEqualTo(ImdSizes.touchMin));
+      expect(compact, ImdSizes.compactField);
+      expect(ImdSizes.compactField, lessThan(ImdSizes.touchMin),
+          reason: 'المدمج يجب أن يكون أقصر');
+    });
+
+    testWidgets('بطاقة السطر تُعلن الكثافة لما تحتها', (tester) async {
+      final ctrl = TextEditingController();
+      addTearDown(ctrl.dispose);
+      late bool inside;
+      await show(
+        tester,
+        ImdRvRow(
+          index: 1,
+          child: Builder(builder: (ctx) {
+            inside = ImdCompact.of(ctx);
+            return ImdFld(controller: ctrl);
+          }),
+        ),
+      );
+      expect(inside, isTrue,
+          reason: 'حقول السطر تتبع كثافته بلا تمريرٍ لكل حقل');
+    });
+  });
+
+  group('الأرصدة الافتتاحية', () {
+    testWidgets('عمود وحدة الصنف بين الحالة والرصيد', (tester) async {
+      await seed();
+      await show(tester, const OpeningScreen());
+      expect(tester.takeException(), isNull);
+
+      // تُقرأ أعمدة الجدول من تعريفه لا من نصّه المرسوم: الشارات والعناوين
+      // تُبنى نصًّا غنيًّا لا `Text`، فلا يلتقطها `find.text`.
+      final table = tester.widget<ImdTable>(find.byType(ImdTable));
+      final titles = [for (final col in table.columns) col.label];
+      expect(titles, contains('وحدة الصنف'));
+      expect(titles.indexOf('وحدة الصنف'),
+          greaterThan(titles.indexOf('الحالة')));
+      expect(titles.indexOf('وحدة الصنف'),
+          lessThan(titles.indexOf('الرصيد الافتتاحي')));
+    });
+
+    testWidgets('الوحدات المعرَّفة كلها معروضة للاختيار', (tester) async {
+      await seed();
+      await show(tester, const OpeningScreen());
+      final select = tester.widget<ImdSelect<String>>(
+          find.byType(ImdSelect<String>).last);
+      final names = [for (final e in select.items) e.$2];
+      expect(names, containsAll(<String>['كجم', 'كيس']),
+          reason: 'من يعدّ أكياسًا يكتب بالأكياس');
+    });
+  });
+
+  group('تاريخ الانتهاء يُضبط من الإعدادات', () {
+    test('محفوظٌ ومقروء، وافتراضُه الإظهار', () async {
+      final repo = SettingsRepo(db);
+      expect((await repo.identity()).showExpiry, isTrue,
+          reason: 'لا يُخفى حقلٌ قائم حتى يُطلب ذلك');
+
+      await repo.saveIdentity(
+          (await repo.identity()).copyWith(showExpiry: false));
+      expect((await repo.identity()).showExpiry, isFalse);
+    });
+
+    testWidgets('إطفاؤه يُخفي الحقل من سطر الصنف', (tester) async {
+      await seed();
+      final repo = SettingsRepo(db);
+      await repo.saveIdentity(
+          (await repo.identity()).copyWith(showExpiry: false));
+
+      await show(tester, const ReceiveScreen());
+      expect(tester.takeException(), isNull);
+      expect(find.text('تاريخ الانتهاء'), findsNothing,
+          reason: 'عمودٌ لا يُملأ يضيّق على ما يُملأ');
+    });
+
+    testWidgets('وإبقاؤه يُظهره', (tester) async {
+      await seed();
+      await show(tester, const ReceiveScreen());
+      expect(tester.takeException(), isNull);
+      // السطر الفارغ بلا صنف لا يعرض التاريخ؛ والشاشة تُبنى بلا انهيار.
+      expect(find.byType(ReceiveScreen), findsOneWidget);
+    });
+  });
+}
+// ==================== END FILE: test/compact_entry_test.dart ====================

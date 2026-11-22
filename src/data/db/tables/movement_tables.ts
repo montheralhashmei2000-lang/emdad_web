@@ -89,39 +89,49 @@ export class ReceiptsTable extends MovementColumnsTable<Receipt> {
   }
 }
 
-export const ReceiptsCompanion = {
-  insert(data: {
-    id: CompanionInput<string>;
-    refNo?: CompanionInput<string>;
-    date?: CompanionInput<string>;
-    warehouse?: CompanionInput<string>;
-    itemId?: CompanionInput<string>;
-    itemCode?: CompanionInput<string>;
-    itemName?: CompanionInput<string>;
-    unitName?: CompanionInput<string>;
-    factor?: CompanionInput<number>;
-    qty?: CompanionInput<number>;
-    baseQty?: CompanionInput<number>;
-    status?: CompanionInput<string>;
-    notes?: CompanionInput<string>;
-    createdBy?: CompanionInput<string>;
-    createdAt?: CompanionInput<Date>;
-    editCount?: CompanionInput<number>;
-    editLog?: CompanionInput<string>;
-    editedBy?: CompanionInput<string>;
-    cancelReason?: CompanionInput<string>;
-    cancelledBy?: CompanionInput<string>;
-    prevStatus?: CompanionInput<string>;
-    supplier?: CompanionInput<string>;
-    invoiceNo?: CompanionInput<string>;
-    committee?: CompanionInput<string>;
-    supervision?: CompanionInput<string>;
-    audit?: CompanionInput<string>;
-    expiryDate?: CompanionInput<string>;
-    cylinderAction?: CompanionInput<string>;
-  }) {
-    return data;
-  },
+export interface ReceiptsCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  refNo?: CompanionInput<string>;
+  date?: CompanionInput<string>;
+  warehouse?: CompanionInput<string>;
+  itemId?: CompanionInput<string>;
+  itemCode?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  factor?: CompanionInput<number>;
+  qty?: CompanionInput<number>;
+  baseQty?: CompanionInput<number>;
+  status?: CompanionInput<string>;
+  notes?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+  editCount?: CompanionInput<number>;
+  editLog?: CompanionInput<string>;
+  editedBy?: CompanionInput<string>;
+  cancelReason?: CompanionInput<string>;
+  cancelledBy?: CompanionInput<string>;
+  prevStatus?: CompanionInput<string>;
+  supplier?: CompanionInput<string>;
+  invoiceNo?: CompanionInput<string>;
+  committee?: CompanionInput<string>;
+  supervision?: CompanionInput<string>;
+  audit?: CompanionInput<string>;
+  expiryDate?: CompanionInput<string>;
+  cylinderAction?: CompanionInput<string>;
+}
+
+export interface ReceiptsCompanionInsert extends ReceiptsCompanionFields {
+  id: CompanionInput<string>;
+}
+
+export function ReceiptsCompanion(data: ReceiptsCompanionFields): ReceiptsCompanionFields {
+  return data;
+}
+
+ReceiptsCompanion.insert = function insert(
+  data: ReceiptsCompanionInsert,
+): ReceiptsCompanionInsert {
+  return data;
 };
 
 export interface Issue extends MovementRowFields {
@@ -276,6 +286,8 @@ export interface ReturnRow extends MovementRowFields {
   readonly origRef: string;
   readonly cylinderAction: string;
 }
+
+export type Return = ReturnRow;
 
 export class ReturnsTable extends MovementColumnsTable<ReturnRow> {
   readonly actualTableName = 'returns';

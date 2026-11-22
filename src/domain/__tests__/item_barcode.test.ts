@@ -1,4 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  BarcodeLabelsSheet,
+  LabelSize,
+  PdfPageFormat,
+} from '../../core/print/barcode_labels';
+import { SharedPreferences } from '../../core/security/shared_prefs';
 import { AppDatabase } from '../../data/db/app_database';
 import { NativeDatabase } from '../../data/db/sqlite_driver';
 import { CatalogRepo } from '../../data/repos/catalog_repo';
@@ -95,19 +101,45 @@ describe('item_barcode_test', () => {
   });
 
   describe('حجم ملصق الباركود', () => {
-    // MISSING: lib/core/print/barcode_labels.dart
-    it.skip('الافتراضي 35×25 ويُحفظ محليًا', () => {
-      // يعتمد على LabelSize (المرحلة 18).
+    beforeEach(() => {
+      SharedPreferences.setMockInitialValues({});
     });
 
-    // MISSING: lib/core/print/barcode_labels.dart
-    it.skip('قيمة تالفة أو خارج الحدود ⇒ الافتراضي', () => {
-      // يعتمد على LabelSize (المرحلة 18).
+    it('الافتراضي 35×25 ويُحفظ محليًا', async () => {
+      expect((await LabelSize.load()).equals(LabelSize.defaults)).toBe(true);
+      await LabelSize.save(new LabelSize(60, 40));
+      expect((await LabelSize.load()).equals(new LabelSize(60, 40))).toBe(true);
+      await LabelSize.save(new LabelSize(42.5, 28));
+      const s = await LabelSize.load();
+      expect(s.equals(new LabelSize(42.5, 28))).toBe(true);
+      expect(s.isPreset).toBe(false);
     });
 
-    // MISSING: lib/core/print/barcode_labels.dart
-    it.skip('PDF: صفحة لكل ملصق بحجمه', () => {
-      // يعتمد على BarcodeLabelsSheet.buildPdf و LabelSize (المرحلة 18).
+    it('قيمة تالفة أو خارج الحدود ⇒ الافتراضي', async () => {
+      SharedPreferences.setMockInitialValues({ [LabelSize.prefsKey]: '5x900' });
+      expect((await LabelSize.load()).equals(LabelSize.defaults)).toBe(true);
+      SharedPreferences.setMockInitialValues({ [LabelSize.prefsKey]: 'abc' });
+      expect((await LabelSize.load()).equals(LabelSize.defaults)).toBe(true);
+    });
+
+    it('PDF: صفحة لكل ملصق بحجمه', async () => {
+      const labels = [
+        { name: 'أرز', code: 'A1', barcode: '202610143001' },
+        { name: 'سكر', code: 'A2', barcode: '202610143002' },
+        { name: 'شاي', code: 'A3', barcode: '202610143003' },
+      ];
+      const bytes = await BarcodeLabelsSheet.buildPdf(labels, {
+        size: new LabelSize(35, 25),
+      });
+      const text = new TextDecoder('latin1').decode(bytes);
+      const pageMatches = [...text.matchAll(/\/Type\s*\/Page\b/g)];
+      expect(pageMatches.length).toBe(3);
+      const w = 35 * PdfPageFormat.mm;
+      const h = 25 * PdfPageFormat.mm;
+      const box = /\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)/.exec(text)!;
+      expect(box).not.toBeNull();
+      expect(Math.abs(Number.parseFloat(box[1]) - w)).toBeLessThanOrEqual(0.1);
+      expect(Math.abs(Number.parseFloat(box[2]) - h)).toBeLessThanOrEqual(0.1);
     });
   });
 });

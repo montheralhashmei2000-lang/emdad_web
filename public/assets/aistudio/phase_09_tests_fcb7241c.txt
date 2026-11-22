@@ -1,0 +1,1659 @@
+// المرحلة 9 — دفتر الحركات والأرصدة (قلب النظام) — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 12
+// فهرس الملفات:
+//   - test/balances_sql_test.dart (159 سطر)
+//   - test/quantity_guards_test.dart (172 سطر)
+//   - test/line_consolidation_test.dart (152 سطر)
+//   - test/issue_rules_test.dart (103 سطر)
+//   - test/document_edit_test.dart (99 سطر)
+//   - test/approval_flow_test.dart (186 سطر)
+//   - test/stock_freeze_guards_test.dart (100 سطر)
+//   - test/access_stock_test.dart (151 سطر)
+//   - test/supply_chain_test.dart (36 سطر)
+//   - test/stock_alerts_test.dart (175 سطر)
+//   - test/stock_forecast_test.dart (150 سطر)
+//   - test/ledger_scope_test.dart (136 سطر)
+
+
+// ==================== FILE: test/balances_sql_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+
+/// حساب الأرصدة انتقل من الذاكرة إلى SUM/GROUP BY داخل قاعدة البيانات.
+/// هذه الاختبارات تقارن المخرجين على البيانات نفسها: أي اختلاف بينهما خطأ،
+/// لأن `StockLedger` هو المرجع المنقول حرفيًا عن `stock-ledger.js`.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo mv;
+  late CatalogRepo catalog;
+
+  setUp(() {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    mv = MovementsRepo(db);
+    catalog = CatalogRepo(db);
+  });
+
+  tearDown(() => db.close());
+
+  Future<String> item(String code, String name) => catalog.saveItem(
+        code: code,
+        name: name,
+        baseUnit: 'كجم',
+        units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+      );
+
+  DocLineInput line(String id, String code, String name, double qty) => DocLineInput(
+        itemId: id,
+        itemCode: code,
+        itemName: name,
+        unitName: 'كجم',
+        factor: 1,
+        qty: qty,
+      );
+
+  /// يقارن الحساب داخل القاعدة بالحساب المرجعي في الذاكرة.
+  Future<void> expectSameAsLedger({String? warehouse, List<String>? scope}) async {
+    final sql = await mv.balances(warehouse: warehouse, scope: scope);
+    final memory = (await mv.ledger()).balances(warehouse: warehouse, scope: scope);
+    expect(sql, memory, reason: 'مستودع: $warehouse — نطاق: $scope');
+  }
+
+  group('تكافؤ حساب الأرصدة', () {
+    test('وارد وصادر ومرتجع وتحويل — المستودع والإجمالي والنطاق', () async {
+      final rice = await item('1001', 'أرز');
+      final oil = await item('1002', 'زيت');
+      await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+      await catalog.saveWarehouse(code: 'W2', name: 'الفرع');
+
+      await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'مؤسسة',
+        date: '2026-09-01',
+        lines: [line(rice, '1001', 'أرز', 100), line(oil, '1002', 'زيت', 50)],
+      );
+      await mv.saveIssue(
+        warehouse: 'الرئيسي',
+        recipientDisplay: 'سرية الإسناد',
+        date: '2026-09-02',
+        lines: [line(rice, '1001', 'أرز', 30)],
+      );
+      await mv.saveReturn(
+        warehouse: 'الرئيسي',
+        party: 'سرية الإسناد',
+        date: '2026-09-03',
+        lines: [line(rice, '1001', 'أرز', 5)],
+      );
+      await mv.saveTransfer(
+        fromWarehouse: 'الرئيسي',
+        toWarehouse: 'الفرع',
+        date: '2026-09-04',
+        lines: [line(oil, '1002', 'زيت', 20)],
+      );
+
+      await expectSameAsLedger(warehouse: 'الرئيسي');
+      await expectSameAsLedger(warehouse: 'الفرع');
+      await expectSameAsLedger();
+      await expectSameAsLedger(scope: const ['الرئيسي']);
+    });
+
+    test('المسودات والأوامر المعلقة لا تدخل الحساب في الطريقتين', () async {
+      final rice = await item('2001', 'طحين');
+      await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+
+      await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'مؤسسة',
+        date: '2026-09-01',
+        lines: [line(rice, '2001', 'طحين', 80)],
+      );
+      await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'مؤسسة',
+        date: '2026-09-02',
+        draft: true,
+        lines: [line(rice, '2001', 'طحين', 999)],
+      );
+
+      final sql = await mv.balances(warehouse: 'الرئيسي');
+      expect(sql[rice], 80);
+      await expectSameAsLedger(warehouse: 'الرئيسي');
+    });
+
+    test('المرتجع التالف لا يزيد الرصيد في الطريقتين', () async {
+      final rice = await item('3001', 'عدس');
+      await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+
+      await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'مؤسسة',
+        date: '2026-09-01',
+        lines: [line(rice, '3001', 'عدس', 40)],
+      );
+      await mv.saveReturn(
+        warehouse: 'الرئيسي',
+        party: 'سرية',
+        date: '2026-09-02',
+        condition: 'تالفة',
+        lines: [line(rice, '3001', 'عدس', 10)],
+      );
+
+      expect((await mv.balances(warehouse: 'الرئيسي'))[rice], 40);
+      await expectSameAsLedger(warehouse: 'الرئيسي');
+    });
+
+    test('قاعدة فارغة تعطي خريطة فارغة في الطريقتين', () async {
+      await expectSameAsLedger();
+      await expectSameAsLedger(warehouse: 'لا يوجد');
+    });
+
+    test('الصنف الذي خرج كل رصيده يبقى بصفر لا يختفي', () async {
+      final sugar = await item('4001', 'سكر');
+      await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+
+      await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'مؤسسة',
+        date: '2026-09-01',
+        lines: [line(sugar, '4001', 'سكر', 25)],
+      );
+      await mv.saveIssue(
+        warehouse: 'الرئيسي',
+        recipientDisplay: 'سرية الإسناد',
+        date: '2026-09-02',
+        lines: [line(sugar, '4001', 'سكر', 25)],
+      );
+
+      final sql = await mv.balances(warehouse: 'الرئيسي');
+      expect(sql[sugar], 0);
+      await expectSameAsLedger(warehouse: 'الرئيسي');
+    });
+  });
+}
+// ==================== END FILE: test/balances_sql_test.dart ====================
+
+// ==================== FILE: test/quantity_guards_test.dart ====================
+import 'package:drift/drift.dart';
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/migration/legacy_import.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+
+/// حواجز الكميات في القاعدة، وفحص الرصيد داخل معاملة الحفظ.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo mv;
+
+  setUp(() {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    mv = MovementsRepo(db);
+  });
+
+  tearDown(() => db.close());
+
+  DocLineInput line(String id, double qty) => DocLineInput(
+        itemId: id,
+        itemCode: 'X1',
+        itemName: 'دقيق',
+        unitName: 'كجم',
+        factor: 1,
+        qty: qty,
+      );
+
+  Future<String> seedItem() => CatalogRepo(db).saveItem(
+        code: 'X1',
+        name: 'دقيق',
+        baseUnit: 'كجم',
+        units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+      );
+
+  group('حواجز الكميات', () {
+    test('كمية سالبة في سند وارد تُرفض من القاعدة نفسها', () async {
+      final bad = ReceiptsCompanion.insert(
+        id: 'r1',
+        qty: const Value(-5),
+        baseQty: const Value(-5),
+      );
+      await expectLater(db.into(db.receipts).insert(bad), throwsA(anything));
+    });
+
+    test('تعديل كمية موجودة إلى سالبة يُرفض', () async {
+      await db.into(db.receipts).insert(ReceiptsCompanion.insert(
+            id: 'r1',
+            qty: const Value(5),
+            baseQty: const Value(5),
+          ));
+      await expectLater(
+        (db.update(db.receipts)..where((t) => t.id.equals('r1')))
+            .write(const ReceiptsCompanion(baseQty: Value(-1))),
+        throwsA(anything),
+      );
+    });
+
+    test('رصيد افتتاحي سالب يُرفض، والتسوية السالبة تبقى مسموحة', () async {
+      await expectLater(
+        db.into(db.openingBalances).insert(OpeningBalancesCompanion.insert(id: 'o1', itemId: 'i', qty: const Value(-1))),
+        throwsA(anything),
+      );
+      await db.into(db.adjustments).insert(AdjustmentsCompanion.insert(
+            id: 'a1',
+            qty: const Value(-3),
+            baseQty: const Value(-3),
+          ));
+    });
+  });
+
+  group('فحص الرصيد داخل المعاملة', () {
+    test('صرف يفوق الرصيد يُرفض ولا يُكتب منه شيء', () async {
+      final id = await seedItem();
+      await mv.saveReceipt(warehouse: 'م1', supplier: 's', date: '2026-01-01', lines: [line(id, 10)]);
+
+      final res = await mv.saveIssue(
+        warehouse: 'م1',
+        recipientDisplay: 'وحدة',
+        date: '2026-01-02',
+        lines: [line(id, 11)],
+      );
+      expect(res.ok, isFalse);
+      expect(await db.select(db.issues).get(), isEmpty);
+    });
+
+    test('صرفان متزامنان على رصيد يكفي أحدهما فقط: ينجح واحد ويفشل الآخر', () async {
+      final id = await seedItem();
+      await mv.saveReceipt(warehouse: 'م1', supplier: 's', date: '2026-01-01', lines: [line(id, 10)]);
+
+      final results = await Future.wait([
+        for (var i = 0; i < 2; i++)
+          mv.saveIssue(
+            warehouse: 'م1',
+            recipientDisplay: 'وحدة $i',
+            date: '2026-01-02',
+            lines: [line(id, 8)],
+          ),
+      ]);
+      expect(results.where((r) => r.ok), hasLength(1));
+      expect((await mv.ledger()).balanceOf(id, warehouse: 'م1'), 2);
+    });
+  });
+
+  group('تقريب الكميات إلى ثلاث خانات', () {
+    test('كسر عائم يُقرَّب فور كتابته', () async {
+      await db.into(db.receipts).insert(ReceiptsCompanion.insert(
+            id: 'r1',
+            qty: const Value(0.1 + 0.2),
+            baseQty: const Value(0.30000000000000004),
+          ));
+      final row = await (db.select(db.receipts)..where((t) => t.id.equals('r1'))).getSingle();
+      expect(row.qty, 0.3);
+      expect(row.baseQty, 0.3);
+    });
+
+    test('التعديل يُقرَّب كذلك، والتسويات تُقرَّب وتبقى سالبة', () async {
+      await db.into(db.adjustments).insert(AdjustmentsCompanion.insert(id: 'a1', qty: const Value(-1), baseQty: const Value(-1)));
+      await (db.update(db.adjustments)..where((t) => t.id.equals('a1')))
+          .write(const AdjustmentsCompanion(baseQty: Value(-2.00049)));
+      final row = await (db.select(db.adjustments)..where((t) => t.id.equals('a1'))).getSingle();
+      expect(row.baseQty, -2.0);
+    });
+
+    test('الرصيد المحسوب لا يحمل ضجيج الفاصلة العائمة', () async {
+      final id = await seedItem();
+      for (var i = 0; i < 10; i++) {
+        await mv.saveReceipt(warehouse: 'م1', supplier: 's', date: '2026-01-01', lines: [line(id, 0.1)]);
+      }
+      expect((await mv.ledger()).balanceOf(id, warehouse: 'م1'), 1.0);
+    });
+  });
+
+  group('حماية الأصناف ذات الحركات', () {
+    test('حذف صنف له حركات يُرفض برسالة واضحة', () async {
+      final id = await seedItem();
+      await mv.saveReceipt(warehouse: 'م1', supplier: 's', date: '2026-01-01', lines: [line(id, 1)]);
+      await expectLater(CatalogRepo(db).deleteItem(id), throwsA(isA<StateError>()));
+      expect(await db.select(db.items).get(), hasLength(1));
+    });
+
+    test('المشغّل يحرس القاعدة حتى لو تجاوز المسارُ المستودع', () async {
+      final id = await seedItem();
+      await mv.saveReceipt(warehouse: 'م1', supplier: 's', date: '2026-01-01', lines: [line(id, 1)]);
+      await expectLater(db.customStatement('DELETE FROM items WHERE id = ?', [id]), throwsA(anything));
+    });
+
+    test('صنف بلا حركات يُحذف عادةً', () async {
+      final id = await seedItem();
+      await CatalogRepo(db).deleteItem(id);
+      expect(await db.select(db.items).get(), isEmpty);
+    });
+  });
+
+  group('الاستيراد لا يُجهَض بسجل معيب', () {
+    test('سطر سالب يُتجاوز مع تحذير ويدخل السليم', () async {
+      final res = await LegacyImporter(db).importJson({
+        'receipts': [
+          {'id': 'bad', 'qty': -4, 'baseQty': -4, 'factor': 1, 'itemId': 'i'},
+          {'id': 'good', 'qty': 4, 'baseQty': 4, 'factor': 1, 'itemId': 'i'},
+        ],
+      });
+      final ids = (await db.select(db.receipts).get()).map((r) => r.id).toList();
+      expect(ids, ['good']);
+      expect(res.warnings.any((w) => w.contains('bad')), isTrue);
+    });
+  });
+}
+// ==================== END FILE: test/quantity_guards_test.dart ====================
+
+// ==================== FILE: test/line_consolidation_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/line_consolidation.dart';
+
+/// تكرار الصنف بوحدات مختلفة كان يبقى سطورًا منفصلة لا تُجمع. هذه الاختبارات
+/// تثبت أن الكميات تُردّ إلى الوحدة الأساسية ثم تُوزَّع: الأكبر أولًا والباقي
+/// على الأصغر.
+void main() {
+  LineQty line(String item, String unit, double factor, double qty) =>
+      LineQty(groupKey: item, unitName: unit, factor: factor, qty: qty);
+
+  group('إعادة التوزيع على الوحدات', () {
+    test('المثال المرجعي: ٥٠ كيس + ٩٠ كجم ⇒ ٥٢ كيس + ١٠ كجم', () {
+      final out = consolidateLines([
+        line('rice', 'كيس', 40, 50),
+        line('rice', 'كجم', 1, 90),
+      ]);
+
+      expect(out.length, 2);
+      expect(out[0].unitName, 'كيس');
+      expect(out[0].qty, 52);
+      expect(out[1].unitName, 'كجم');
+      expect(out[1].qty, 10);
+    });
+
+    test('الإجمالي بالوحدة الأساسية لا يتغيّر', () {
+      final input = [
+        line('oil', 'كرتون', 12, 7),
+        line('oil', 'لتر', 1, 30),
+        line('oil', 'كرتون', 12, 2),
+      ];
+      final before = input.fold<double>(0, (s, l) => s + l.baseQty);
+      final after = consolidateLines(input).fold<double>(0, (s, l) => s + l.baseQty);
+
+      expect(after, before);
+    });
+
+    test('وحدة واحدة فقط ⇒ جمع بسيط في سطر واحد', () {
+      final out = consolidateLines([
+        line('sugar', 'كجم', 1, 5),
+        line('sugar', 'كجم', 1, 7.5),
+      ]);
+
+      expect(out.length, 1);
+      expect(out.single.qty, 12.5);
+    });
+
+    test('أقل من الوحدة الكبرى ⇒ لا يظهر سطر بصفر', () {
+      final out = consolidateLines([
+        line('rice', 'كيس', 40, 0),
+        line('rice', 'كجم', 1, 30),
+      ]);
+
+      expect(out.length, 1);
+      expect(out.single.unitName, 'كجم');
+      expect(out.single.qty, 30);
+    });
+
+    test('الكمية مضاعفة تمامًا للوحدة الكبرى ⇒ لا بقية', () {
+      final out = consolidateLines([
+        line('rice', 'كيس', 40, 3),
+        line('rice', 'كجم', 1, 40),
+      ]);
+
+      expect(out.length, 1);
+      expect(out.single.unitName, 'كيس');
+      expect(out.single.qty, 4);
+    });
+
+    test('ثلاث وحدات تتدرّج من الأكبر إلى الأصغر', () {
+      // ٢ طبلية (٤٨٠) + ١ كرتون (١٢) + ٥ لتر = ٤٩٧ لترًا
+      // ⇒ ٢ طبلية (٤٨٠) + ١ كرتون (١٢) + ٥ لتر
+      final out = consolidateLines([
+        line('oil', 'طبلية', 240, 1),
+        line('oil', 'كرتون', 12, 20),
+        line('oil', 'لتر', 1, 17),
+      ]);
+
+      expect(out.map((l) => l.unitName).toList(), ['طبلية', 'كرتون', 'لتر']);
+      expect(out[0].qty, 2);
+      expect(out[1].qty, 1);
+      expect(out[2].qty, 5);
+      expect(out.fold<double>(0, (s, l) => s + l.baseQty), 497);
+    });
+
+    test('أصناف مختلفة لا تختلط ويبقى ترتيب ظهورها', () {
+      final out = consolidateLines([
+        line('rice', 'كيس', 40, 1),
+        line('oil', 'لتر', 1, 5),
+        line('rice', 'كجم', 1, 40),
+      ]);
+
+      expect(out.map((l) => l.groupKey).toList(), ['rice', 'oil']);
+      expect(out[0].qty, 2);
+      expect(out[1].qty, 5);
+    });
+
+    test('مفتاح المجموعة يفصل ما لا يصح خلطه (عملية الأسطوانات)', () {
+      final out = consolidateLines([
+        line('gas|EXCHANGE', 'أسطوانة', 1, 3),
+        line('gas|ISSUE_FULL', 'أسطوانة', 1, 2),
+      ]);
+
+      expect(out.length, 2);
+      expect(out.map((l) => l.qty).toList(), [3, 2]);
+    });
+
+    test('الكسور العائمة لا تُسقط وحدة كاملة', () {
+      // ٤٩٫٩٩٩٩٩٩٩٩ كيسًا × ٤٠ تقارب ٢٠٠٠ — يجب أن تُقرأ ٥٠ كيسًا لا ٤٩.
+      final out = consolidateLines([
+        line('rice', 'كيس', 40, 49.9999999999),
+        line('rice', 'كجم', 1, 0),
+      ]);
+
+      expect(out.single.unitName, 'كيس');
+      expect(out.single.qty, 50);
+    });
+
+    test('المثال المرجعي للتحويل: ١١٠٠ كجم ⇒ ٢٧٫٥ كيسًا', () {
+      expect(convertQty(1100, 1, 40), 27.5);
+    });
+
+    test('التحويل في الاتجاه المعاكس يعيد الأصل', () {
+      final toBags = convertQty(1100, 1, 40);
+      expect(convertQty(toBags, 40, 1), 1100);
+    });
+
+    test('التحويل بين وحدتين كبيرتين', () {
+      // ٣ طبليات (٢٤٠ لترًا لكل واحدة) ⇒ كراتين (١٢ لترًا) = ٦٠ كرتونًا.
+      expect(convertQty(3, 240, 12), 60);
+    });
+
+    test('معامل صفري أو سالب يُعامل كواحد فلا تنفجر القسمة', () {
+      expect(convertQty(10, 0, 0), 10);
+      expect(convertQty(10, -5, 1), 10);
+    });
+
+    test('قائمة فارغة تعطي قائمة فارغة', () {
+      expect(consolidateLines(const []), isEmpty);
+    });
+
+    test('المجموعة الصفرية تبقى سطرًا واحدًا بالصفر لا تختفي', () {
+      final out = consolidateLines([
+        line('rice', 'كيس', 40, 0),
+        line('rice', 'كجم', 1, 0),
+      ]);
+
+      expect(out.length, 1);
+      expect(out.single.qty, 0);
+    });
+  });
+}
+// ==================== END FILE: test/line_consolidation_test.dart ====================
+
+// ==================== FILE: test/issue_rules_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/issue_rules.dart';
+
+void main() {
+  final today = DateTime(2026, 9, 20);
+
+  IssueHeader header({
+    IssueTarget target = IssueTarget.unit,
+    String warehouse = 'الرئيسي',
+    String date = '2026-09-20',
+    String unitId = 'u1',
+    String facilityId = '',
+    String custom = '',
+  }) =>
+      IssueHeader(
+        target: target,
+        warehouse: warehouse,
+        date: date,
+        unitId: unitId,
+        unitName: 'السرية الأولى',
+        facilityId: facilityId,
+        facilityLabel: 'المطبخ المركزي (مطبخ)',
+        customRecipient: custom,
+      );
+
+  group('رأس السند', () {
+    test('سند مكتمل بلا ملاحظات', () {
+      expect(IssueRules.headerProblems(header(), today: today), isEmpty);
+    });
+
+    test('ترتيب الرسائل كما في زر التنفيذ: المستودع ثم التاريخ ثم الجهة', () {
+      final p = IssueRules.headerProblems(header(warehouse: '', date: '2026-09-21', unitId: ''), today: today);
+      expect([for (final x in p) x.message], [
+        '✖ اختر المستودع',
+        '✖ تاريخ الصرف لا يمكن أن يكون في المستقبل',
+        '✖ اختر الوحدة المستفيدة',
+      ]);
+      expect(p[1].isError, isTrue);
+      expect(p[0].isError, isFalse, reason: 'تنبيه في لوحة التحقق، لكنه يمنع التنفيذ');
+    });
+
+    test('كل نوع توجيه يطلب جهته ويعطي اسم المستلم', () {
+      expect(IssueRules.headerProblems(header(target: IssueTarget.facility), today: today).single.message,
+          '✖ اختر المطبخ أو الفرن');
+      expect(IssueRules.headerProblems(header(target: IssueTarget.custom, custom: '  '), today: today).single.message,
+          '✖ اكتب اسم المستلم');
+      expect(header(target: IssueTarget.custom, custom: ' أحمد ').recipient, 'أحمد');
+      expect(header(target: IssueTarget.facility, facilityId: 'f1').recipient, 'المطبخ المركزي (مطبخ)');
+      expect(header(target: IssueTarget.multiUnit).recipient, 'صرف لوحدات متعددة');
+      expect(IssueRules.headerProblems(header(target: IssueTarget.multiUnit, unitId: ''), today: today), isEmpty);
+    });
+  });
+
+  group('كفاية الرصيد', () {
+    test('يُجمع الخصم لكل صنف قبل المقارنة', () {
+      final bal = {'rice': 10.0};
+      expect(IssueRules.shortage([('rice', 6)], bal), isNull);
+      final s = IssueRules.shortage([('rice', 6), ('rice', 6)], bal)!;
+      expect((s.itemId, s.available, s.requested), ('rice', 10.0, 12.0));
+    });
+
+    test('الصنف بلا رصيد في المستودع رصيده صفر', () {
+      expect(IssueRules.shortage([('oil', 1)], const {})!.available, 0);
+    });
+  });
+
+  group('الاستحقاق', () {
+    test('(المقرر الشهري ÷ ٣٠) × القوة × الأيام بوحدة السطر', () {
+      // ٣ كجم شهريًا للفرد، ١٢٠ فردًا، ٥ أيام = ٦٠ كجم = ١٫٢ كيس (٥٠ كجم)
+      expect(
+        IssueRules.entitledQty(monthlyPerPerson: 3, measureFactor: 1, strength: 120, days: 5, lineFactor: 50),
+        1.2,
+      );
+    });
+
+    test('بلا قوة أو بلا مقرر لا احتساب', () {
+      expect(IssueRules.entitledQty(monthlyPerPerson: 3, measureFactor: 1, strength: 0, days: 5, lineFactor: 1), isNull);
+      expect(IssueRules.entitledQty(monthlyPerPerson: 0, measureFactor: 1, strength: 9, days: 5, lineFactor: 1), isNull);
+    });
+  });
+
+  group('موعد الصرف القادم', () {
+    test('بلا صرف سابق', () {
+      expect(IssueRules.nextDue(const [], today).hasHistory, isFalse);
+    });
+
+    test('أبعد نهاية تغطية بين الصرفيات', () {
+      final due = IssueRules.nextDue(const [
+        (date: '2026-09-18', durationDays: 3), // حتى 21
+        (date: '2026-09-10', durationDays: 15), // حتى 25
+      ], today);
+      expect(due.date, DateTime(2026, 9, 25));
+      expect(due.daysLeft, 5);
+      expect(due.overdue, isFalse);
+    });
+
+    test('متأخر واليوم', () {
+      expect(IssueRules.nextDue(const [(date: '2026-09-15', durationDays: 2)], today).overdue, isTrue);
+      expect(IssueRules.nextDue(const [(date: '2026-09-19', durationDays: 1)], today).dueToday, isTrue);
+    });
+  });
+}
+// ==================== END FILE: test/issue_rules_test.dart ====================
+
+// ==================== FILE: test/document_edit_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/document_edit.dart';
+
+void main() {
+  group('تعديل المستندات المحفوظة', () {
+    test('سند توريد معتمد: زيادة الكمية تضيف الفرق فقط', () {
+      const ctx = DocumentContext(type: DocumentType.receipt, status: 'COMPLETED');
+      final d = DocumentEdit.delta(
+        context: ctx,
+        before: const [DocumentLine(itemId: 'rice', baseQty: 80)],
+        after: const [DocumentLine(itemId: 'rice', baseQty: 120)],
+      );
+      expect(d, {'rice': 40});
+    });
+
+    test('سند صرف معتمد: زيادة الكمية تخصم الفرق', () {
+      const ctx = DocumentContext(type: DocumentType.issue, status: 'COMPLETED');
+      final d = DocumentEdit.delta(
+        context: ctx,
+        before: const [DocumentLine(itemId: 'rice', baseQty: 10)],
+        after: const [DocumentLine(itemId: 'rice', baseQty: 30)],
+      );
+      expect(d, {'rice': -20});
+    });
+
+    test('المسودة بلا أثر على الأرصدة', () {
+      const ctx = DocumentContext(type: DocumentType.receipt, status: 'DRAFT');
+      final d = DocumentEdit.delta(
+        context: ctx,
+        before: const [DocumentLine(itemId: 'rice', baseQty: 10)],
+        after: const [DocumentLine(itemId: 'rice', baseQty: 900)],
+      );
+      expect(d, isEmpty);
+    });
+
+    test('إلغاء مرتجع صالح يعكس أثره', () {
+      const ctx = DocumentContext(type: DocumentType.returnDoc, status: 'COMPLETED');
+      final c = DocumentEdit.cancellation(
+        context: ctx,
+        lines: const [DocumentLine(itemId: 'rice', baseQty: 5)],
+      );
+      expect(c, {'rice': -5});
+    });
+
+    test('مرتجع تالف لا يؤثر على الرصيد', () {
+      const ctx = DocumentContext(
+        type: DocumentType.returnDoc,
+        status: 'COMPLETED',
+        condition: 'تالفة',
+      );
+      expect(ctx.sign, 0);
+      expect(
+        DocumentEdit.cancellation(context: ctx, lines: const [DocumentLine(itemId: 'rice', baseQty: 5)]),
+        isEmpty,
+      );
+    });
+
+    test('التحويل يُعدَّل وهو قيد الاستلام فقط وبلا أثر على الإجمالي', () {
+      const pending = DocumentContext(type: DocumentType.transfer, status: 'PENDING');
+      const received = DocumentContext(type: DocumentType.transfer, status: 'RECEIVED');
+      expect(pending.editable, isTrue);
+      expect(received.editable, isFalse);
+      expect(
+        DocumentEdit.delta(
+          context: pending,
+          before: const [DocumentLine(itemId: 'rice', baseQty: 15)],
+          after: const [DocumentLine(itemId: 'rice', baseQty: 25)],
+        ),
+        isEmpty,
+      );
+    });
+
+    test('حذف صنف وإضافة آخر يظهران في الفرق', () {
+      const ctx = DocumentContext(type: DocumentType.receipt, status: 'COMPLETED');
+      final d = DocumentEdit.delta(
+        context: ctx,
+        before: const [DocumentLine(itemId: 'rice', baseQty: 40)],
+        after: const [DocumentLine(itemId: 'oil', baseQty: 20)],
+      );
+      expect(d, {'rice': -40, 'oil': 20});
+    });
+
+    test('منع التعديل الذي يجعل الرصيد سالبًا', () {
+      final bad = DocumentEdit.check(
+        delta: const {'rice': -150},
+        availableBaseQty: const {'rice': 100},
+      );
+      expect(bad.ok, isFalse);
+      expect(bad.available, 100);
+
+      final good = DocumentEdit.check(
+        delta: const {'rice': -80},
+        availableBaseQty: const {'rice': 100},
+      );
+      expect(good.ok, isTrue);
+    });
+  });
+}
+// ==================== END FILE: test/document_edit_test.dart ====================
+
+// ==================== FILE: test/approval_flow_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:imdad/core/security/auth_service.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+
+/// اعتماد أوامر الصرف ومسوداته ومسودات الوارد، وأثر الحفظ في سجل التدقيق.
+///
+/// كانت شاشتا «أوامر التوريد المعلقة» و«مسودات الصرف» تفحصان الرصيد الإجمالي
+/// لكل المستودعات، فيُعتمد صرف من مستودع فارغ برصيد مستودع آخر فيصير رصيده
+/// سالبًا، ولا تفحصان تجميد الجرد. وكانت كل شاشة حركة تكتب حدث الحفظ في سجل
+/// التدقيق مرة ثانية بعد أن كتبه المستودع، فتتضاعف إحصاءات النشاط.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo mv;
+  late String rice;
+
+  setUp(() async {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    mv = MovementsRepo(db);
+    final catalog = CatalogRepo(db);
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    await catalog.saveWarehouse(code: 'W2', name: 'الفرعي');
+    rice = await catalog.saveItem(
+      code: 'R1',
+      name: 'أرز',
+      baseUnit: 'كجم',
+      units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+    );
+  });
+
+  tearDown(() => db.close());
+
+  DocLineInput line(double qty) => DocLineInput(
+        itemId: rice,
+        itemCode: 'R1',
+        itemName: 'أرز',
+        unitName: 'كجم',
+        factor: 1,
+        qty: qty,
+      );
+
+  Future<void> receive(String wh, double qty) async {
+    final r = await mv.saveReceipt(warehouse: wh, supplier: 'المورد', date: '2026-09-20', lines: [line(qty)]);
+    expect(r.ok, isTrue, reason: r.error);
+  }
+
+  Future<List<Issue>> pendingIssue(String wh, double qty, {String status = 'ORDER'}) async {
+    final r = await mv.saveIssue(
+      warehouse: wh,
+      recipientDisplay: 'سرية الإسناد',
+      date: '2026-09-20',
+      lines: [line(qty)],
+      status: status,
+    );
+    expect(r.ok, isTrue, reason: r.error);
+    return (db.select(db.issues)..where((t) => t.refNo.equals(r.refNo))).get();
+  }
+
+  Future<void> freeze(String wh) => db.into(db.stocktakes).insert(
+        StocktakesCompanion.insert(id: 'st-1', orderNo: const Value('ج-000001'), warehouse: Value(wh)),
+      );
+
+  Future<int> auditCount(String action) async =>
+      (await (db.select(db.auditLogs)..where((t) => t.action.equals(action))).get()).length;
+
+  group('اعتماد أوامر الصرف ومسوداته', () {
+    test('رصيد مستودع آخر لا يغطي أمر صرف من مستودع فارغ', () async {
+      await receive('الفرعي', 100);
+      final order = await pendingIssue('الرئيسي', 10);
+
+      final res = await mv.approveIssues(order);
+
+      expect(res.ok, isFalse);
+      expect(res.error, contains('الرئيسي'));
+      final rows = await db.select(db.issues).get();
+      expect(rows.single.status, 'ORDER', reason: 'لا يُخصم شيء عند الرفض');
+      expect(await mv.balanceOf(rice, warehouse: 'الرئيسي'), 0);
+    });
+
+    test('يُعتمد الأمر من رصيد مستودعه ويُسجَّل المعتمِد', () async {
+      await receive('الرئيسي', 30);
+      final draft = await pendingIssue('الرئيسي', 12, status: 'DRAFT');
+
+      final res = await mv.approveIssues(draft, approvedBy: 'keeper@imdad.local');
+
+      expect(res.ok, isTrue, reason: res.error);
+      final row = (await db.select(db.issues).get()).single;
+      expect(row.status, 'COMPLETED');
+      expect(row.approvedBy, 'keeper@imdad.local');
+      expect(await mv.balanceOf(rice, warehouse: 'الرئيسي'), 18);
+      expect(await auditCount('ISSUE_DRAFT_APPROVED'), 1);
+    });
+
+    test('المستودع المجمّد بأمر جرد يرفض الاعتماد', () async {
+      await receive('الرئيسي', 30);
+      final order = await pendingIssue('الرئيسي', 5);
+      await freeze('الرئيسي');
+
+      final res = await mv.approveIssues(order);
+
+      expect(res.ok, isFalse);
+      expect(res.error, contains('مجمّد'));
+      expect((await db.select(db.issues).get()).single.status, 'ORDER');
+    });
+
+    test('أمر اعتُمد من قبل لا يُعتمد ثانية ولا يُخصم مرتين', () async {
+      await receive('الرئيسي', 30);
+      final order = await pendingIssue('الرئيسي', 10);
+      expect((await mv.approveIssues(order)).ok, isTrue);
+
+      // الشاشة ما زالت تعرض النسخة القديمة من الأمر.
+      final again = await mv.approveIssues(order);
+
+      expect(again.ok, isFalse);
+      expect(await mv.balanceOf(rice, warehouse: 'الرئيسي'), 20);
+      expect(await auditCount('ISSUE_DRAFT_APPROVED'), 1);
+    });
+
+    test('approveIssueOrder بالمرجع يمر بالقواعد نفسها', () async {
+      await receive('الفرعي', 100);
+      final order = await pendingIssue('الرئيسي', 10);
+
+      expect((await mv.approveIssueOrder(order.first.refNo)).ok, isFalse);
+    });
+  });
+
+  group('اعتماد مسودة الوارد', () {
+    test('يضيف الرصيد، ويُرفض على مستودع مجمّد', () async {
+      final r = await mv.saveReceipt(
+          warehouse: 'الرئيسي', supplier: 'المورد', date: '2026-09-20', lines: [line(40)], draft: true);
+      final draft = await (db.select(db.receipts)..where((t) => t.refNo.equals(r.refNo))).get();
+      await freeze('الرئيسي');
+
+      final blocked = await mv.approveReceiptDraft(draft);
+      expect(blocked.ok, isFalse);
+      expect(await mv.balanceOf(rice, warehouse: 'الرئيسي'), 0);
+
+      await db.delete(db.stocktakes).go();
+      expect((await mv.approveReceiptDraft(draft)).ok, isTrue);
+      expect(await mv.balanceOf(rice, warehouse: 'الرئيسي'), 40);
+    });
+  });
+
+  group('سجل التدقيق', () {
+    test('كل حفظ يُكتب مرة واحدة باسم منفّذه', () async {
+      await db.into(db.users).insert(UsersCompanion.insert(
+            id: 'u1',
+            username: 'keeper',
+            name: const Value('أمين المستودع'),
+            email: const Value('keeper@imdad.local'),
+          ));
+      final actor = await (db.select(db.users)..where((t) => t.id.equals('u1'))).getSingle();
+      await mv.saveReceipt(
+          warehouse: 'الرئيسي', supplier: 'المورد', date: '2026-09-20', lines: [line(10)], actor: actor);
+
+      final logs = await (db.select(db.auditLogs)..where((t) => t.action.equals('RECEIPT_COMPLETED'))).get();
+      expect(logs, hasLength(1));
+      expect(logs.single.actorName, 'أمين المستودع');
+    });
+  });
+
+  group('قفل الدخول', () {
+    setUp(() => SharedPreferences.setMockInitialValues({}));
+
+    test('تغيير حالة أحرف الاسم لا يمنح محاولات جديدة', () async {
+      final auth = AuthService(db);
+      await auth.createAdmin(username: 'admin', password: 'correct-horse');
+      await auth.logout();
+
+      for (final name in ['admin', 'Admin', 'ADMIN', 'aDmin', 'adMin']) {
+        await auth.login(name, 'wrong');
+      }
+      final res = await auth.login('ADMIn', 'correct-horse');
+
+      expect(res.status, AuthStatus.locked);
+    });
+  });
+}
+// ==================== END FILE: test/approval_flow_test.dart ====================
+
+// ==================== FILE: test/stock_freeze_guards_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/data/repos/settings_repo.dart';
+
+/// فحص العملية المخزنية (2026-10-25): ثلاث ثغراتٍ أُغلقت.
+///
+/// ١) تثبيت رصيدٍ افتتاحي في مستودعٍ مجمّد بأمر جرد كان يمرّ — وحده من بين الحركات.
+/// ٢) رفض تحويلٍ يُعيد الكمية إلى المستودع **المصدر** ولو كان مجمّدًا أثناء العدّ.
+/// ٣) اعتماد أمر صرفٍ أو مسودته كان يتخطّى قواعد الجهة (`block`/`lock`) التي يُطبّقها
+///    الصرف المباشر.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo mv;
+  late CatalogRepo catalog;
+  late String rice;
+
+  DocLineInput line(double qty) => DocLineInput(
+        itemId: rice,
+        itemCode: 'R1',
+        itemName: 'أرز',
+        unitName: 'كجم',
+        factor: 1,
+        qty: qty,
+      );
+
+  setUp(() async {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    mv = MovementsRepo(db);
+    catalog = CatalogRepo(db);
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    await catalog.saveWarehouse(code: 'W2', name: 'الفرعي');
+    rice = await catalog.saveItem(
+      code: 'R1',
+      name: 'أرز',
+      baseUnit: 'كجم',
+      units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+    );
+    final r = await mv.saveReceipt(warehouse: 'الرئيسي', supplier: 'المورد', date: '2026-09-20', lines: [line(100)]);
+    expect(r.ok, isTrue, reason: r.error);
+  });
+  tearDown(() => db.close());
+
+  Future<void> freeze(String wh) => db.into(db.stocktakes).insert(
+        StocktakesCompanion.insert(id: 'st-$wh', orderNo: const Value('ج-000009'), warehouse: Value(wh)),
+      );
+
+  Future<Item> item() async => (await catalog.items()).single;
+
+  test('الرصيد الافتتاحي لا يُثبَّت في مستودعٍ مجمّد، ويُثبَّت بعد رفع التجميد', () async {
+    await freeze('الرئيسي');
+    final it = await item();
+    await expectLater(
+      catalog.setOpeningBalances('الرئيسي', 'u', [(item: it, qty: 5)], date: '2026-09-21'),
+      throwsA(isA<OpeningBlocked>()),
+    );
+    expect(await db.select(db.openingBalances).get(), isEmpty);
+    await catalog.setOpeningBalances('الفرعي', 'u', [(item: it, qty: 5)], date: '2026-09-21');
+    expect((await db.select(db.openingBalances).get()).single.warehouse, 'الفرعي');
+  });
+
+  test('رفض تحويلٍ إلى مصدرٍ مجمّد يُرفض، والتحويل يبقى معلّقًا', () async {
+    final t = await mv.saveTransfer(fromWarehouse: 'الرئيسي', toWarehouse: 'الفرعي', date: '2026-09-21', lines: [line(10)]);
+    expect(t.ok, isTrue, reason: t.error);
+    await freeze('الرئيسي');
+    final rows = await (db.select(db.transfers)..where((x) => x.refNo.equals(t.refNo))).get();
+    await expectLater(mv.markTransfersRejected(rows, 'خطأ'), throwsA(isA<TransferBlocked>()));
+    expect((await (db.select(db.transfers)..where((x) => x.refNo.equals(t.refNo))).get()).single.status, 'PENDING');
+  });
+
+  test('اعتماد أمر صرفٍ يمرّ بقواعد الجهة كالصرف المباشر', () async {
+    final order = await mv.saveIssue(
+      warehouse: 'الرئيسي',
+      recipientDisplay: 'سرية',
+      date: '2026-09-21',
+      lines: [line(60)],
+      status: 'ORDER',
+    );
+    expect(order.ok, isTrue, reason: order.error);
+    await SettingsRepo(db).write('rules', {'text': "IF stock('أرز') < 50 THEN block('الأرز تحت حد الأمان')"});
+    final rows = await (db.select(db.issues)..where((x) => x.refNo.equals(order.refNo))).get();
+    final res = await mv.approveIssues(rows);
+    expect(res.ok, isFalse);
+    expect(res.error, contains('منعت قاعدة'));
+    expect((await (db.select(db.issues)..where((x) => x.refNo.equals(order.refNo))).get()).single.status, 'ORDER');
+  });
+
+  test('الصرف المباشر في مستودعٍ مجمّد مرفوض', () async {
+    await freeze('الرئيسي');
+    final r = await mv.saveIssue(warehouse: 'الرئيسي', recipientDisplay: 'سرية', date: '2026-09-21', lines: [line(1)]);
+    expect(r.ok, isFalse);
+  });
+}
+// ==================== END FILE: test/stock_freeze_guards_test.dart ====================
+
+// ==================== FILE: test/access_stock_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/access_control.dart';
+import 'package:imdad/domain/stock_ledger.dart';
+
+void main() {
+  group('الأدوار ونطاق المستودعات', () {
+    test('قالب أمين المخزن: اعتماد نعم، حذف لا', () {
+      final perms = AccessControl.permissionsForRoles(['storekeeper']);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'receive', action: PermAction.approve), isTrue);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'receive', action: PermAction.delete), isFalse);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'usersAccess'), isFalse);
+    });
+
+    test('قالب المطّلع: مشاهدة فقط في المستندات', () {
+      final perms = AccessControl.permissionsForRoles(['viewer']);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'documents'), isTrue);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'documents', action: PermAction.print), isFalse);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'documents', action: PermAction.edit), isFalse);
+    });
+
+    test('جمع دورين يوحّد صلاحياتهما', () {
+      final perms = AccessControl.permissionsForRoles(['data_entry', 'supply_officer']);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'issue', action: PermAction.create), isTrue);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'issue', action: PermAction.approve), isTrue);
+      expect(AccessControl.can(isAdmin: false, permissions: perms, page: 'ratios', action: PermAction.edit), isTrue);
+    });
+
+    test('مدير النظام يملك كل شيء بلا نطاق', () {
+      const empty = <String, Map<String, bool>>{};
+      expect(AccessControl.can(isAdmin: true, permissions: empty, page: 'usersAccess', action: PermAction.edit), isTrue);
+      expect(AccessControl.canUseWarehouse(isAdmin: true, scope: const ['أ'], warehouse: 'ب'), isTrue);
+    });
+
+    test('نطاق المستودعات يحصر الإدخال والقوائم', () {
+      const scope = ['مخزن المعسكر'];
+      expect(AccessControl.canUseWarehouse(isAdmin: false, scope: scope, warehouse: 'مخزن المعسكر'), isTrue);
+      expect(AccessControl.canUseWarehouse(isAdmin: false, scope: scope, warehouse: 'المخزن الرئيسي'), isFalse);
+      expect(
+        AccessControl.filterWarehouses(isAdmin: false, scope: scope, all: const ['المخزن الرئيسي', 'مخزن المعسكر']),
+        ['مخزن المعسكر'],
+      );
+      // null ⇒ كل المستودعات
+      expect(AccessControl.canUseWarehouse(isAdmin: false, scope: null, warehouse: 'أي مخزن'), isTrue);
+    });
+
+    test('canManage يكشف صلاحيات الإدارة', () {
+      final entry = AccessControl.permissionsForRoles(['data_entry']);
+      final viewer = AccessControl.permissionsForRoles(['viewer']);
+      expect(AccessControl.canManage(isAdmin: false, permissions: entry, page: 'receive'), isTrue);
+      expect(AccessControl.canManage(isAdmin: false, permissions: viewer, page: 'receive'), isFalse);
+    });
+  });
+
+  group('رصيد كل مستودع على حدة', () {
+    const w1 = 'المخزن الرئيسي';
+    const w2 = 'مخزن المعسكر';
+    const rice = 'rice';
+
+    final ledger = StockLedger(const [
+      MovementRecord(kind: MovementKind.opening, warehouse: w1, itemId: rice, baseQty: 200),
+      MovementRecord(kind: MovementKind.receipt, warehouse: w1, itemId: rice, baseQty: 100),
+      MovementRecord(kind: MovementKind.receipt, warehouse: w2, itemId: rice, baseQty: 60),
+      MovementRecord(kind: MovementKind.receipt, warehouse: w2, itemId: rice, baseQty: 999, status: 'DRAFT'),
+      MovementRecord(kind: MovementKind.issue, warehouse: w1, itemId: rice, baseQty: 50),
+      MovementRecord(kind: MovementKind.transferOut, warehouse: w1, destWarehouse: w2, itemId: rice, baseQty: 30, status: 'RECEIVED'),
+      MovementRecord(kind: MovementKind.transferOut, warehouse: w1, destWarehouse: w2, itemId: rice, baseQty: 20, status: 'PENDING'),
+      MovementRecord(kind: MovementKind.returnFromUnit, warehouse: w2, itemId: rice, baseQty: 10),
+      MovementRecord(kind: MovementKind.returnFromUnit, warehouse: w2, itemId: rice, baseQty: 7, condition: 'تالفة'),
+    ]);
+
+    test('الرصيد منفصل لكل مستودع، والإجمالي مجموعهما', () {
+      // W1 = 200 + 100 − 50 − 30 − 20 = 200 · W2 = 60 + 30 + 10 = 100
+      expect(ledger.balanceOf(rice, warehouse: w1), 200);
+      expect(ledger.balanceOf(rice, warehouse: w2), 100);
+      expect(ledger.balanceOf(rice), 300);
+    });
+
+    test('المسودات والتالف والتحويل المعلّق لا تُضاف للمستودع المستلم', () {
+      final all = ledger.build();
+      expect(all[w2]![rice], 100); // لا 999 ولا 7 ولا 20
+    });
+
+    test('الإجمالي يحترم نطاق المستخدم', () {
+      expect(ledger.balances(scope: const [w2])[rice], 100);
+    });
+
+    test('فحص الكفاية يمنع الصرف فوق رصيد المستودع', () {
+      final bad = ledger.check(warehouse: w2, requiredBaseQty: const {rice: 150});
+      expect(bad.ok, isFalse);
+      expect(bad.available, 100);
+      final good = ledger.check(warehouse: w2, requiredBaseQty: const {rice: 80});
+      expect(good.ok, isTrue);
+    });
+
+    test('المرتجع إلى المورد يخصم من المستودع', () {
+      final l = StockLedger(const [
+        MovementRecord(kind: MovementKind.receipt, warehouse: w1, itemId: rice, baseQty: 100),
+        MovementRecord(kind: MovementKind.returnToSupplier, warehouse: w1, itemId: rice, baseQty: 15),
+      ]);
+      expect(l.balanceOf(rice, warehouse: w1), 85);
+    });
+  });
+  
+  group('تسوية الجرد في دفتر الأرصدة', () {
+    test('الفرق الموجب يزيد رصيد المستودع والسالب ينقصه', () {
+      final ledger = StockLedger([
+        const MovementRecord(
+          kind: MovementKind.opening,
+          warehouse: 'الرئيسي',
+          itemId: 'rice',
+          baseQty: 100,
+        ),
+        const MovementRecord(
+          kind: MovementKind.adjustment,
+          warehouse: 'الرئيسي',
+          itemId: 'rice',
+          baseQty: -15,
+        ),
+        const MovementRecord(
+          kind: MovementKind.adjustment,
+          warehouse: 'الرئيسي',
+          itemId: 'sugar',
+          baseQty: 8,
+        ),
+      ]);
+      final balances = ledger.balances(warehouse: 'الرئيسي');
+      expect(balances['rice'], 85);
+      expect(balances['sugar'], 8);
+    });
+
+    test('تسوية ملغاة لا تمس الرصيد', () {
+      final ledger = StockLedger([
+        const MovementRecord(
+          kind: MovementKind.opening,
+          warehouse: 'الرئيسي',
+          itemId: 'rice',
+          baseQty: 50,
+        ),
+        const MovementRecord(
+          kind: MovementKind.adjustment,
+          warehouse: 'الرئيسي',
+          itemId: 'rice',
+          baseQty: -20,
+          status: 'CANCELLED',
+        ),
+      ]);
+      expect(ledger.balances(warehouse: 'الرئيسي')['rice'], 50);
+    });
+  });
+}
+// ==================== END FILE: test/access_stock_test.dart ====================
+
+// ==================== FILE: test/supply_chain_test.dart ====================
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+
+/// سلسلة التوريد: لا ثنائيَّ مجهول المصدر في المستودع.
+///
+/// كانت مكتبة Tesseract4Android المحزَّمة (قراءة الفواتير OCR) ثنائيًّا يُراقَب
+/// ببصمةٍ وسجلِّ مصدر؛ حُذفت الميزة كلها (قرار المالك 2026-10-25) فصار الحارس
+/// أبسط: **لا `.aar` ولا `.jar` ولا `.so` ولا حزمةٌ محلية** تدخل التطبيق بلا سجلّ،
+/// ولا أثر لـ Tesseract في التبعيات ولا في الأصول.
+void main() {
+  test('لا حزمة محلية ولا ثنائيّ مُحزَّم', () {
+    final packages = Directory('packages');
+    if (packages.existsSync()) {
+      expect(packages.listSync(), isEmpty, reason: 'حزمةٌ محلية جديدة تلزمها مراجعة مصدرها وسجلٌّ مثل ما كان لـ Tesseract');
+    }
+    for (final root in ['android/app/libs', 'windows/libs', 'assets']) {
+      final d = Directory(root);
+      if (!d.existsSync()) continue;
+      final bin = d
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => const ['.aar', '.jar', '.so', '.dll'].any(f.path.toLowerCase().endsWith));
+      expect(bin, isEmpty, reason: 'ثنائيٌّ مُحزَّم في $root بلا سجل مصدر');
+    }
+  });
+
+  test('لا Tesseract في التبعيات ولا في الأصول', () {
+    final pub = File('pubspec.yaml').readAsStringSync().toLowerCase();
+    expect(pub, isNot(contains('tesseract')));
+    expect(pub, isNot(contains('tessdata')));
+    expect(Directory('assets/tessdata').existsSync(), isFalse);
+    expect(Directory('lib/data/ocr').existsSync(), isFalse);
+  });
+}
+// ==================== END FILE: test/supply_chain_test.dart ====================
+
+// ==================== FILE: test/stock_alerts_test.dart ====================
+import 'dart:io';
+
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/alerts_repo.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/domain/stock_alerts.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final today = DateTime(2026, 9, 20);
+
+  ExpiryLot lot(String received, String expiry, double qty, {String wh = 'W'}) =>
+      ExpiryLot(warehouse: wh, itemId: 'milk', receivedOn: received, expiryDate: expiry, baseQty: qty);
+
+  group('الحد الأدنى', () {
+    test('الحد صفر = لا تنبيه، والرصيد عند الحد تمامًا ينبّه', () {
+      expect(StockAlerts.isLow(0, 0), isFalse);
+      expect(StockAlerts.isLow(10, 10), isTrue);
+      expect(StockAlerts.isLow(11, 10), isFalse);
+    });
+
+    test('الأشد نقصًا نسبةً إلى حده أولًا', () {
+      final out = StockAlerts.lowStock(
+        const [(id: 'a', minQty: 100), (id: 'b', minQty: 10), (id: 'c', minQty: 5)],
+        {'a': 50, 'b': 1, 'c': 20},
+      );
+      expect([for (final a in out) a.itemId], ['b', 'a']);
+      expect(out.first.shortfall, 9);
+    });
+  });
+
+  group('قرب انتهاء الصلاحية (الوارد أولًا يُصرف أولًا)', () {
+    test('الدفعة القديمة المستهلكة لا تنبّه', () {
+      // استُلم 10 قديمة و10 حديثة، والرصيد 10 ⇒ الباقي هو الحديثة.
+      final out = StockAlerts.expiring(
+        lots: [lot('2026-08-01', '2026-09-25', 10), lot('2026-09-10', '2027-01-01', 10)],
+        balances: {'W': {'milk': 10}},
+        today: today,
+      );
+      expect(out, isEmpty);
+    });
+
+    test('الجزء الباقي من دفعة قديمة ينبّه بكميته فقط', () {
+      final out = StockAlerts.expiring(
+        lots: [lot('2026-08-01', '2026-09-25', 10), lot('2026-09-10', '2027-01-01', 10)],
+        balances: {'W': {'milk': 14}},
+        today: today,
+      );
+      expect(out.single.remainingQty, 4);
+      expect(out.single.daysLeft, 5);
+    });
+
+    test('المنتهية تظهر بأيام سالبة، والأقرب انتهاءً أولًا', () {
+      final out = StockAlerts.expiring(
+        lots: [lot('2026-09-01', '2026-09-28', 5), lot('2026-08-01', '2026-09-18', 5)],
+        balances: {'W': {'milk': 10}},
+        today: today,
+      );
+      expect([for (final a in out) a.daysLeft], [-2, 8]);
+      expect(out.first.expired, isTrue);
+    });
+
+    test('وارد أحدث بلا صلاحية يأخذ نصيبه من الرصيد أولًا', () {
+      final out = StockAlerts.expiring(
+        lots: [lot('2026-08-01', '2026-09-25', 10), lot('2026-09-15', '', 10)],
+        balances: {'W': {'milk': 10}},
+        today: today,
+      );
+      expect(out, isEmpty);
+    });
+
+    test('خارج المدة لا ينبّه', () {
+      final out = StockAlerts.expiring(
+        lots: [lot('2026-09-01', '2026-12-01', 5)],
+        balances: {'W': {'milk': 5}},
+        today: today,
+        withinDays: 30,
+      );
+      expect(out, isEmpty);
+    });
+  });
+
+  group('AlertsRepo', () {
+    late AppDatabase db;
+    late MovementsRepo mv;
+    late String milk;
+
+    setUp(() async {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      mv = MovementsRepo(db);
+      final catalog = CatalogRepo(db);
+      await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+      await catalog.saveWarehouse(code: 'W2', name: 'الفرعي');
+      milk = await catalog.saveItem(
+        code: 'M1',
+        name: 'حليب',
+        baseUnit: 'علبة',
+        units: const [ItemUnit(name: 'علبة', factor: 1, isBase: true)],
+        minQty: 20,
+      );
+    });
+
+    tearDown(() => db.close());
+
+    DocLineInput line(double qty, {String expiry = ''}) => DocLineInput(
+        itemId: milk, itemCode: 'M1', itemName: 'حليب', unitName: 'علبة', factor: 1, qty: qty, expiryDate: expiry);
+
+    test('تاريخ الصلاحية يُحفظ مع السطر، والصرف يُنقص الدفعة الأقدم', () async {
+      await mv.saveReceipt(
+          warehouse: 'الرئيسي', supplier: 'م', date: '2026-08-01', lines: [line(30, expiry: '2026-09-25')]);
+      await mv.saveReceipt(
+          warehouse: 'الرئيسي', supplier: 'م', date: '2026-09-10', lines: [line(30, expiry: '2027-03-01')]);
+      expect((await db.select(db.receipts).get()).first.expiryDate, '2026-09-25');
+
+      var alerts = await AlertsRepo(db).expiring(today: today);
+      expect(alerts.single.remainingQty, 30);
+
+      await mv.saveIssue(warehouse: 'الرئيسي', recipientDisplay: 'س', date: '2026-09-15', lines: [line(25)]);
+      alerts = await AlertsRepo(db).expiring(today: today);
+      expect(alerts.single.remainingQty, 5, reason: 'صُرف 25 من الدفعة الأقدم');
+    });
+
+    test('نطاق المستخدم يحصر الحد الأدنى والصلاحية', () async {
+      await mv.saveReceipt(
+          warehouse: 'الفرعي', supplier: 'م', date: '2026-09-01', lines: [line(5, expiry: '2026-09-22')]);
+
+      expect((await AlertsRepo(db).lowStock()).single.balance, 5);
+      expect(await AlertsRepo(db).expiring(today: today), hasLength(1));
+      expect(await AlertsRepo(db).expiring(scope: ['الرئيسي'], today: today), isEmpty);
+      expect((await AlertsRepo(db).lowStock(scope: ['الرئيسي'])).single.outOfStock, isTrue);
+    });
+  });
+
+  test('الترقية من v11 تضيف أعمدة v12 وv13 وv14 ولا تمس السندات القائمة', () async {
+    final dir = await Directory.systemTemp.createTemp('imdad_mig');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/db.sqlite');
+
+    // قاعدة بصيغة v11: بلا العمود الجديد وبسند قائم.
+    final v8 = AppDatabase.forTesting(NativeDatabase(file));
+    await v8.customStatement("INSERT INTO receipts (id, ref_no, base_qty) VALUES ('r1', 'و-000001', 4)");
+    await v8.customStatement('ALTER TABLE receipts DROP COLUMN expiry_date');
+    // وأعمدة v13 (حالة الأسطوانات في التحويل والمرتجع): الترقية تمر بالخطوتين.
+    await v8.customStatement('ALTER TABLE transfers DROP COLUMN cylinder_action');
+    await v8.customStatement('ALTER TABLE "returns" DROP COLUMN cylinder_action');
+    // وأعمدة v14: نوع الطلبية وجهتها ومستند تنفيذها، ودليل الجهات.
+    // الفهرس يُسقط أولًا: عمودٌ يشير إليه فهرس لا يُحذف.
+    await v8.customStatement('DROP INDEX IF EXISTS ix_ration_kind');
+    for (final col in [
+      'order_kind',
+      'authority_id',
+      'authority_name',
+      'fulfill_ref',
+      'fulfill_kind',
+      'fulfill_date',
+    ]) {
+      await v8.customStatement('ALTER TABLE ration_orders DROP COLUMN $col');
+    }
+    await v8.customStatement('DROP TABLE supply_authorities');
+    await v8.customStatement('PRAGMA user_version = 11');
+    await v8.close();
+
+    final upgraded = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(upgraded.close);
+    final r = await upgraded.select(upgraded.receipts).getSingle();
+    expect(r.refNo, 'و-000001');
+    expect(r.expiryDate, '');
+    await upgraded.customStatement("INSERT INTO transfers (id, cylinder_action) VALUES ('t1', 'TRANSFER_FULL')");
+    expect((await upgraded.select(upgraded.transfers).getSingle()).cylinderAction, 'TRANSFER_FULL');
+  });
+}
+// ==================== END FILE: test/stock_alerts_test.dart ====================
+
+// ==================== FILE: test/stock_forecast_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/alerts_repo.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/domain/stock_forecast.dart';
+import 'package:imdad/domain/strength.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final today = DateTime(2026, 9, 20);
+
+  group('الحساب', () {
+    test('الأيام الباقية وتاريخ النفاد من الصرف الفعلي', () {
+      final f = StockForecasting.forecast(
+        const [ForecastInput(itemId: 'rice', balance: 100, consumed: 300, windowDays: 30)],
+        today,
+      ).single;
+      expect(f.actualDaily, 10);
+      expect(f.daysLeft, 10);
+      expect(f.stockoutDate, DateTime(2026, 9, 30));
+      expect(f.fromPlan, isFalse);
+    });
+
+    test('المقرر الأكبر من الصرف يُعتمد للتحذير المبكر', () {
+      final f = StockForecasting.forecast(
+        const [ForecastInput(itemId: 'rice', balance: 100, consumed: 30, windowDays: 30, plannedDaily: 25)],
+        today,
+      ).single;
+      expect(f.daily, 25);
+      expect(f.fromPlan, isTrue);
+      expect(f.daysLeft, 4);
+    });
+
+    test('بلا صرف ولا مقرر لا توقّع، والنافد يظهر أولًا', () {
+      final out = StockForecasting.forecast(const [
+        ForecastInput(itemId: 'idle', balance: 50, consumed: 0, windowDays: 30),
+        ForecastInput(itemId: 'slow', balance: 90, consumed: 30, windowDays: 30),
+        ForecastInput(itemId: 'gone', balance: 0, consumed: 30, windowDays: 30),
+      ], today);
+      expect([for (final f in out) f.itemId], ['gone', 'slow']);
+      expect(out.first.daysLeft, 0);
+    });
+
+    test('الحاجة المقررة: (الشهري × معامل وحدته) ÷ ٣٠ × القوة', () {
+      // كيس (٥٠ كجم) للفرد شهريًا، ٦٠ فردًا ⇒ ١٠٠ كجم يوميًا.
+      expect(StockForecasting.plannedDaily(monthlyPerPerson: 1, measureFactor: 50, strength: 60), 100);
+    });
+
+    test('القوة الحالية = مجموع المعسكرات في آخر يوم حُصر', () {
+      final calc = StrengthCalculator(
+        records: const [
+          StrengthRecord(unitId: 'c1', campId: 'c1', date: '2026-09-18', total: 100, mode: 'camp'),
+          StrengthRecord(unitId: 'c1', campId: 'c1', date: '2026-09-19', total: 120, mode: 'camp'),
+          StrengthRecord(unitId: 'c2', campId: 'c2', date: '2026-09-19', total: 80, mode: 'camp'),
+          StrengthRecord(unitId: 'c1', campId: 'c1', date: '2026-09-25', total: 999, mode: 'camp'),
+        ],
+        units: const [UnitNode(id: 'c1', isCamp: true), UnitNode(id: 'c2', isCamp: true)],
+      );
+      expect(StockForecasting.currentStrength(calc, '2026-09-20'), 200, reason: 'يوم المستقبل لا يُحسب');
+    });
+  });
+
+  group('AlertsRepo.forecast', () {
+    late AppDatabase db;
+    late MovementsRepo mv;
+    late String rice;
+
+    setUp(() async {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      mv = MovementsRepo(db);
+      final catalog = CatalogRepo(db);
+      await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+      await catalog.saveWarehouse(code: 'W2', name: 'الفرعي');
+      rice = await catalog.saveItem(
+        code: 'R1',
+        name: 'أرز',
+        baseUnit: 'كجم',
+        units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+      );
+    });
+
+    tearDown(() => db.close());
+
+    DocLineInput line(double qty) =>
+        DocLineInput(itemId: rice, itemCode: 'R1', itemName: 'أرز', unitName: 'كجم', factor: 1, qty: qty);
+
+    Future<void> issue(String date, double qty, {String status = 'COMPLETED', String wh = 'الرئيسي'}) async {
+      final r = await mv.saveIssue(warehouse: wh, recipientDisplay: 'س', date: date, lines: [line(qty)], status: status);
+      expect(r.ok, isTrue, reason: r.error);
+    }
+
+    test('المسودات والأوامر وما خارج الفترة لا تُحسب استهلاكًا', () async {
+      await mv.saveReceipt(warehouse: 'الرئيسي', supplier: 'م', date: '2026-07-01', lines: [line(1000)]);
+      await issue('2026-07-15', 300); // خارج آخر ٣٠ يومًا
+      await issue('2026-09-01', 150);
+      await issue('2026-09-10', 150);
+      await issue('2026-09-12', 500, status: 'DRAFT');
+      await issue('2026-09-13', 500, status: 'ORDER');
+
+      final f = (await AlertsRepo(db).forecast(today: today)).single;
+      expect(f.actualDaily, 10, reason: '300 في 30 يومًا');
+      expect(f.balance, 400);
+      expect(f.daysLeft, 40);
+    });
+
+    test('نظام حديث: القسمة على عمره لا على الفترة كلها', () async {
+      await mv.saveReceipt(warehouse: 'الرئيسي', supplier: 'م', date: '2026-09-11', lines: [line(500)]);
+      await issue('2026-09-11', 100);
+      final f = (await AlertsRepo(db).forecast(today: today)).single;
+      expect(f.actualDaily, 10, reason: '100 في 10 أيام، لا في 30');
+    });
+
+    test('المقرر مع القوة لمن نطاقه الكل، والصرف الفعلي وحده للنطاق المحدود', () async {
+      await mv.saveReceipt(warehouse: 'الرئيسي', supplier: 'م', date: '2026-09-01', lines: [line(600)]);
+      await issue('2026-09-10', 30);
+      await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+            id: 'camp1',
+            name: 'المعسكر',
+            isCamp: const Value(true),
+            type: const Value('camp'),
+          ));
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+            id: 's1',
+            unitId: 'camp1',
+            campId: const Value('camp1'),
+            strengthDate: '2026-09-19',
+            total: const Value(300),
+            mode: const Value('camp'),
+          ));
+      await db.into(db.entitlements).insert(EntitlementsCompanion.insert(
+            itemId: rice,
+            qtyPerPerson: const Value(3), // ٣ كجم للفرد شهريًا ⇒ ٣٠ كجم يوميًا لـ٣٠٠ فرد
+            measureUnitName: const Value('كجم'),
+          ));
+
+      final all = (await AlertsRepo(db).forecast(today: today)).single;
+      expect(all.plannedDaily, 30);
+      expect(all.fromPlan, isTrue);
+      expect(all.daysLeft, 19);
+
+      final scoped = (await AlertsRepo(db).forecast(scope: ['الرئيسي'], today: today)).single;
+      expect(scoped.plannedDaily, isNull);
+      expect(scoped.fromPlan, isFalse);
+    });
+  });
+}
+// ==================== END FILE: test/stock_forecast_test.dart ====================
+
+// ==================== FILE: test/ledger_scope_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/camp_ledger_repo.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/entitlement_account_repo.dart';
+import 'package:imdad/domain/date_span.dart';
+import 'package:imdad/domain/entitlement_actual.dart';
+import 'package:imdad/domain/entitlement_scope.dart';
+
+/// سجل حساب المعسكر وتصفيته بنطاق «الاستحقاق الفعلي» (قرار المالك 2026-10-25):
+/// معسكرٌ ومخزنه، أو وحدةٌ مستفيدة، أو مستودع — والتصفية لنطاقٍ واحد اختيارية.
+/// والكميات بوحدة تقارير الصنف الافتراضية.
+void main() {
+  late AppDatabase db;
+  late CampLedgerRepo repo;
+  // شهرٌ منقضٍ أيًّا كانت ساعة الجهاز: التصفية ترفض شهرًا لم ينتهِ.
+  const year = 2025, month = 9;
+
+  setUp(() async {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    repo = CampLedgerRepo(db);
+    final catalog = CatalogRepo(db);
+    await catalog.saveItem(
+      id: 'rice',
+      code: 'R1',
+      name: 'أرز',
+      baseUnit: 'كجم',
+      units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true), ItemUnit(name: 'كيس', factor: 50)],
+      reportUnit: 'كيس',
+    );
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+        id: 'A', name: 'المعسكر أ', type: const Value('camp'), isCamp: const Value(true)));
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+        id: 'A1', name: 'الكتيبة ١', type: const Value('unit'), parentId: const Value('A')));
+    await db.into(db.warehouses).insert(WarehousesCompanion.insert(id: 'w1', name: 'الرئيسي', isMain: const Value(true)));
+    await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+        id: 'w2', name: 'مخزن أ', feedsAllCamps: const Value(false), campIds: const Value('["A"]')));
+    for (final d in ['2025-09-01', '2025-09-02']) {
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+          id: 'st$d', unitId: 'A1', campId: const Value('A'), strengthDate: d, total: const Value(150)));
+    }
+    // ١٥ كجم للفرد شهريًّا ⇒ ٠٫٥ يوميًّا × ٣٠٠ فرد·يوم = ١٥٠ كجم = ٣ أكياس.
+    await DailyRepo(db).saveEntitlement(
+        itemId: 'rice', itemName: 'أرز', qtyPerPerson: 15, measureUnitName: 'كجم', measureFactor: 1);
+    await db.into(db.issues).insert(IssuesCompanion.insert(
+        id: 'i1', date: const Value('2025-09-02'), warehouse: const Value('الرئيسي'), unitId: const Value('A1'),
+        itemId: const Value('rice'), baseQty: const Value(100)));
+  });
+  tearDown(() => db.close());
+
+  test('مفاتيح النطاق: المعسكر بمعرّفه كما كان، والوحدة والمستودع ببادئتيهما', () {
+    expect(const LedgerScope(ScopeKind.camp, 'A').rowKey, 'A');
+    expect(const LedgerScope(ScopeKind.unit, 'A1').rowKey, 'unit:A1');
+    expect(const LedgerScope(ScopeKind.warehouse, 'مخزن أ').rowKey, 'wh:مخزن أ');
+    expect(LedgerScope.allCamps.settlementKey, '', reason: 'تصفيات ما قبل v29 كلها «كل المعسكرات»');
+    expect(const LedgerScope(ScopeKind.unit, 'A1').settlementKey, 'unit:A1');
+    expect(LedgerScope.ofRowKey('wh:مخزن أ'), const LedgerScope(ScopeKind.warehouse, 'مخزن أ'));
+    expect(LedgerScope.isCampRow('A'), isTrue);
+    expect(LedgerScope.isCampRow('unit:A1'), isFalse);
+  });
+
+  test('سجل الوحدة والمستودع يُبنيان بقاعدة الاستحقاق الفعلي ولا يمسّان سجل المعسكر', () async {
+    await repo.rebuild(year: year, month: month, campId: 'A');
+    await repo.rebuild(year: year, month: month, scope: const LedgerScope(ScopeKind.unit, 'A1'));
+    await repo.rebuild(year: year, month: month, scope: const LedgerScope(ScopeKind.warehouse, 'الرئيسي'));
+
+    final camp = await repo.ledgers(year: year, month: month, campId: 'A');
+    final unit = await repo.ledgers(year: year, month: month, campId: 'unit:A1');
+    final wh = await repo.ledgers(year: year, month: month, campId: 'wh:الرئيسي');
+    expect(camp.single.amounts.entitlementTotal, 150);
+    expect(unit.single.amounts.entitlementTotal, 150);
+    expect(unit.single.amounts.issuedDirect, 100);
+    expect(unit.single.ledger.campName, contains('الكتيبة ١'));
+    expect(wh.single.amounts.issuedDirect, 100, reason: 'ما خرج من المستودع');
+    expect(wh.single.ledger.campName, 'الرئيسي');
+
+    // يطابق «الاستحقاق الفعلي» للنطاق نفسه (بأساس القوة المسجّلة كالسجل).
+    final acc = await EntitlementAccountRepo(db).actual(
+        kind: ScopeKind.unit, id: 'A1', span: CampLedgerRepo.monthSpan(year, month), basis: StrengthBasis.recorded);
+    final rice = acc.rows.single;
+    expect((rice.entitled, rice.issued, rice.unitName), (3, 2, 'كيس'), reason: 'بوحدة التقارير: ١٥٠ و١٠٠ كجم');
+
+    expect((await repo.ledgers(year: year, month: month, campsOnly: true)).map((r) => r.ledger.campId), ['A']);
+  });
+
+  test('نطاقٌ مجهول لا يبني شيئًا', () async {
+    expect(await repo.rebuild(year: year, month: month, scope: const LedgerScope(ScopeKind.unit, 'nope')), 0);
+    expect(await repo.rebuild(year: year, month: month, scope: const LedgerScope(ScopeKind.camp, 'A1')), 0,
+        reason: 'الوحدة الفرعية ليست معسكرًا');
+  });
+
+  test('تصفية نطاقٍ واحد: تُغلق سطوره وحده وتُرحّلها، ولا تُكرَّر، ثم تصفية كل المعسكرات تبقى ممكنة', () async {
+    await repo.rebuild(year: year, month: month, campId: 'A');
+    const unit = LedgerScope(ScopeKind.unit, 'A1');
+    final res = await repo.closeMonth(year: year, month: month, scope: unit, actor: 'owner');
+    expect(res.ok, isTrue, reason: res.error);
+
+    final closed = await repo.ledgers(year: year, month: month, campId: unit.rowKey);
+    expect(closed.single.ledger.status, 'CLOSED');
+    expect((await repo.ledgers(year: year, month: month, campId: 'A')).single.ledger.status, 'OPEN',
+        reason: 'سجل المعسكر لم يُمسّ');
+    final next = await repo.ledgers(year: year, month: month + 1, campId: unit.rowKey);
+    expect(next.single.amounts.openingEntitled, 50, reason: 'رُحّل رصيد الاستحقاق ١٥٠ − ١٠٠');
+
+    final again = await repo.closeMonth(year: year, month: month, scope: unit);
+    expect(again.ok, isFalse);
+
+    final all = await repo.closeMonth(year: year, month: month, actor: 'owner');
+    expect(all.ok, isTrue, reason: all.error);
+    expect(all.camps, 1, reason: 'سطور المعسكرات وحدها');
+
+    final history = await repo.settlements();
+    expect({for (final h in history) h.scopeKey}, {'', 'unit:A1'});
+    expect(history.firstWhere((h) => h.scopeKey == 'unit:A1').scopeLabel, contains('الكتيبة ١'));
+  });
+
+  test('التصفية التلقائية لا تعدّ تصفية نطاقٍ تصفيةً للشهر كله', () async {
+    await repo.rebuild(year: year, month: month, campId: 'A');
+    await repo.closeMonth(year: year, month: month, scope: const LedgerScope(ScopeKind.unit, 'A1'));
+    final open = await repo.ledgers(year: year, month: month, status: 'OPEN', campsOnly: true);
+    expect(open, hasLength(1), reason: 'سطر المعسكر ما زال ينتظر تصفيته');
+  });
+
+  test('تقرير الاستحقاق الفعلي بوحدة التقارير الافتراضية للصنف', () async {
+    final acc = await EntitlementAccountRepo(db).actual(
+        kind: ScopeKind.camp, id: 'A', span: const DateSpan('2025-09-01', '2025-09-30'), basis: StrengthBasis.recorded);
+    final rice = acc.rows.single;
+    expect(rice.unitName, 'كيس');
+    expect(rice.entitled, 3);
+    expect(rice.issued, 2);
+  });
+}
+// ==================== END FILE: test/ledger_scope_test.dart ====================

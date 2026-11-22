@@ -1,4 +1,4 @@
-// ملف تجميع البدائل الصورية الدنيا لشاشات المراحل 8–27 (موسوم بـ // MISSING دون اختراع شاشات وهمية).
+// ملف تجميع البدائل الصورية الدنيا لشاشات المراحل 9–27 (موسوم بـ // MISSING دون اختراع شاشات وهمية).
 // يُستبدل كل مُصدَّر هنا بملفه الفعلي عند الوصول إلى مرحلته دون كسر القشرة.
 
 import { useImdColors } from '../../core/theme/imd_theme';
@@ -41,39 +41,7 @@ export function showSearchModal(_options: {
   showImdToast('// MISSING: lib/features/search/search_modal.dart');
 }
 
-// ═════════ المرحلة 8: البيانات الأساسية (٢) ═════════
-
-// MISSING: lib/features/catalog/assets_screen.dart
-export function AssetsScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/catalog/assets_screen.dart"
-      screenName="AssetsScreen"
-    />
-  );
-}
-
-// ═════════ المراحل 10–13: العمليات المخزنية والطلبيات والجرد ═════════
-
-// MISSING: lib/features/inventory/receive_screen.dart
-export function ReceiveScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/receive_screen.dart"
-      screenName="ReceiveScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/inventory/issue_screen.dart
-export function IssueScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/issue_screen.dart"
-      screenName="IssueScreen"
-    />
-  );
-}
+// ═════════ المراحل 11–13: العمليات المخزنية والطلبيات والجرد ═════════
 
 // MISSING: lib/features/inventory/transfer_screen.dart
 export function TransferScreen() {

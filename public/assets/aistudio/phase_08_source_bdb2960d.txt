@@ -1,0 +1,3444 @@
+// المرحلة 8 — البيانات الأساسية (٢): الأصول الثابتة والأسطوانات — الشيفرة المصدرية (Dart)
+// عدد الملفات: 13
+// فهرس الملفات:
+//   - lib/data/repos/assets_repo.dart (379 سطر)
+//   - lib/data/repos/asset_register_repo.dart (258 سطر)
+//   - lib/data/repos/cylinders_repo.dart (181 سطر)
+//   - lib/domain/assets.dart (272 سطر)
+//   - lib/domain/asset_register.dart (90 سطر)
+//   - lib/domain/cylinders.dart (320 سطر)
+//   - lib/features/catalog/assets_screen.dart (51 سطر)
+//   - lib/features/catalog/asset_register_view.dart (587 سطر)
+//   - lib/features/catalog/asset_barcode_sheet.dart (168 سطر)
+//   - lib/features/catalog/cylinders_view.dart (245 سطر)
+//   - lib/features/catalog/warehouse_dashboard_view.dart (559 سطر)
+//   - lib/core/print/barcode128.dart (93 سطر)
+//   - lib/core/print/barcode_labels.dart (198 سطر)
+
+
+// ==================== FILE: lib/data/repos/assets_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../../domain/assets.dart';
+import '../db/app_database.dart';
+import 'audit_repo.dart';
+
+/// الأصول الثابتة وعهدها.
+///
+/// مستودع مستقل لا إضافة إلى [CatalogRepo]: الأصول ليست أصنافًا تُصرف، ولها
+/// دورة حياة خاصة (اقتناء، عهدة، صيانة، استهلاك). خلطها بالأصناف يجعل كل
+/// استعلام كتالوج يحمل شرطًا لاستبعادها.
+class AssetsRepo {
+  AssetsRepo(this.db);
+
+  final AppDatabase db;
+
+  // ───────────────────────── قراءة
+
+  /// [scope] نطاق مستودعات المستخدم: `null` ⇒ كل المستودعات.
+  ///
+  /// الترشيح هنا لا في الشاشة: شاشةٌ تجلب كل شيء ثم تخفي بعضه تسرّب البيانات
+  /// إلى أي تصدير أو طباعة تُبنى من المصدر نفسه.
+  Future<List<Asset>> assets({
+    String query = '',
+    String type = '',
+    String status = '',
+    List<String>? scope,
+  }) async {
+    final q = db.select(db.assets);
+    if (type.isNotEmpty) q.where((t) => t.assetType.equals(type));
+    if (status.isNotEmpty) q.where((t) => t.status.equals(status));
+    if (scope != null) {
+      // مستودع فارغ يعني أصلًا غير مربوط بمستودع: يبقى ظاهرًا للجميع، وإخفاؤه
+      // يجعله أصلًا لا يراه أحد فلا يُجرد أبدًا.
+      q.where((t) => t.warehouse.isIn(scope) | t.warehouse.equals(''));
+    }
+    q.orderBy([(t) => OrderingTerm.desc(t.createdAt)]);
+    final rows = await q.get();
+
+    final s = query.trim().toLowerCase();
+    if (s.isEmpty) return rows;
+    return rows
+        .where((a) =>
+            a.name.toLowerCase().contains(s) ||
+            a.serialNumber.toLowerCase().contains(s) ||
+            a.beneficiaryUnitName.toLowerCase().contains(s) ||
+            a.facilityName.toLowerCase().contains(s))
+        .toList();
+  }
+
+  Future<Asset?> byId(String id) =>
+      (db.select(db.assets)..where((t) => t.id.equals(id))).getSingleOrNull();
+
+  /// بحث بالباركود: الرقم التسلسلي أولًا، ثم الرمز المشتقّ من المعرّف.
+  Future<Asset?> byBarcode(String code) async {
+    final c = code.trim();
+    if (c.isEmpty) return null;
+    final bySerial =
+        await (db.select(db.assets)..where((t) => t.serialNumber.equals(c))).get();
+    if (bySerial.isNotEmpty) return bySerial.first;
+    final all = await db.select(db.assets).get();
+    for (final a in all) {
+      if (AssetRules.barcodeOf(id: a.id, serialNumber: a.serialNumber) == c.toUpperCase()) {
+        return a;
+      }
+    }
+    return null;
+  }
+
+  /// هل الرقم التسلسلي مستعمل في أصل آخر؟ الفراغ لا يُعدّ تكرارًا.
+  Future<bool> serialTaken(String serial, {String exceptId = ''}) async {
+    final s = serial.trim();
+    if (s.isEmpty) return false;
+    final rows =
+        await (db.select(db.assets)..where((t) => t.serialNumber.equals(s))).get();
+    return rows.any((a) => a.id != exceptId);
+  }
+
+  // ───────────────────────── كتابة
+
+  /// حفظ دفعة أصول تتشارك بياناتها العامة وتختلف في الاسم والكمية.
+  ///
+  /// أكثر ما يُدخَل من الأصول يأتي دفعةً واحدة: فاتورةٌ واحدة، ومورّدٌ واحد،
+  /// وتاريخُ اقتناءٍ واحد، ومستودعٌ واحد — ويختلف السطور في الاسم والعدد.
+  /// فتُفصل البيانات المشتركة عن المتغيّرة بدل إعادة كتابتها في كل سطر.
+  ///
+  /// والدفعة تُحفظ كلّها أو لا شيء: نصفُ دفعةٍ محفوظ يترك المستخدم لا يدري
+  /// أيّ سطرٍ وصل، فيعيد إدخال الكل ويُضاعف ما حُفظ.
+  Future<({bool ok, String error, int saved})> saveBatch({
+    required List<AssetDraft> rows,
+    required String assetType,
+    String facilityId = '',
+    String facilityName = '',
+    String beneficiaryUnitId = '',
+    String beneficiaryUnitName = '',
+    String warehouse = '',
+    String status = AssetStatus.isNew,
+    String acquisitionDate = '',
+    String supplierId = '',
+    String supplierName = '',
+    String invoiceNumber = '',
+    String notes = '',
+    String actor = '',
+  }) async {
+    final error = AssetRules.validateBatch(rows);
+    if (error != null) return (ok: false, error: '✖ $error', saved: 0);
+
+    // الرقم التسلسلي يعرّف قطعة بعينها في النظام كلّه لا في الدفعة وحدها.
+    final serials = rows
+        .map((r) => r.serial.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (serials.isNotEmpty) {
+      final clash = await (db.select(db.assets)
+            ..where((t) => t.serialNumber.isIn(serials))
+            ..limit(1))
+          .getSingleOrNull();
+      if (clash != null) {
+        return (
+          ok: false,
+          error: '✖ الرقم التسلسلي «${clash.serialNumber}» مسجَّل سلفًا '
+              'للأصل «${clash.name}»',
+          saved: 0
+        );
+      }
+    }
+
+    final now = DateTime.now();
+    await db.transaction(() async {
+      for (final r in rows) {
+        await db.into(db.assets).insert(AssetsCompanion.insert(
+              id: Ids.next('ast'),
+              name: r.name.trim(),
+              quantity: Value(r.quantity),
+              assetType: Value(assetType),
+              serialNumber: Value(r.serial.trim()),
+              facilityId: Value(facilityId),
+              facilityName: Value(facilityName),
+              beneficiaryUnitId: Value(beneficiaryUnitId),
+              beneficiaryUnitName: Value(beneficiaryUnitName),
+              warehouse: Value(warehouse),
+              status: Value(status),
+              acquisitionDate: Value(acquisitionDate),
+              value: Value(r.value),
+              lifespanMonths: Value(r.lifespanMonths),
+              supplierId: Value(supplierId),
+              supplierName: Value(supplierName),
+              invoiceNumber: Value(invoiceNumber),
+              notes: Value(notes),
+              createdBy: Value(actor),
+              createdAt: Value(now),
+            ));
+      }
+    });
+
+    await AuditRepo(db).log(
+      action: 'asset.createBatch',
+      entityType: 'أصل ثابت',
+      summary: 'إضافة ${rows.length} أصلًا '
+          '(${AssetRules.totalPieces(rows).toInt()} قطعة) دفعةً واحدة',
+      details: {
+        'rows': rows.length,
+        'pieces': AssetRules.totalPieces(rows),
+        'value': AssetRules.totalValue(rows),
+        'type': assetType,
+      },
+      actorEmail: actor,
+    );
+    return (ok: true, error: '', saved: rows.length);
+  }
+
+  Future<String> save({
+    String? id,
+    required String name,
+    double quantity = 1,
+    required String assetType,
+    String serialNumber = '',
+    String facilityId = '',
+    String facilityName = '',
+    String beneficiaryUnitId = '',
+    String beneficiaryUnitName = '',
+    String warehouse = '',
+    String status = AssetStatus.isNew,
+    String acquisitionDate = '',
+    double value = 0,
+    int lifespanMonths = 0,
+    String supplierId = '',
+    String supplierName = '',
+    String invoiceNumber = '',
+    String notes = '',
+    String actor = '',
+  }) async {
+    final assetId = id ?? Ids.next('ast');
+    final now = DateTime.now();
+    await db.into(db.assets).insertOnConflictUpdate(AssetsCompanion.insert(
+          id: assetId,
+          name: name.trim(),
+          quantity: Value(quantity),
+          assetType: Value(assetType),
+          serialNumber: Value(serialNumber.trim()),
+          facilityId: Value(facilityId),
+          facilityName: Value(facilityName),
+          beneficiaryUnitId: Value(beneficiaryUnitId),
+          beneficiaryUnitName: Value(beneficiaryUnitName),
+          warehouse: Value(warehouse),
+          status: Value(status),
+          acquisitionDate: Value(acquisitionDate),
+          value: Value(value),
+          lifespanMonths: Value(lifespanMonths),
+          supplierId: Value(supplierId),
+          supplierName: Value(supplierName),
+          invoiceNumber: Value(invoiceNumber),
+          notes: Value(notes),
+          createdBy: Value(actor),
+          updatedAt: Value(id == null ? null : now),
+        ));
+    await AuditRepo(db).log(
+      action: id == null ? 'asset.create' : 'asset.update',
+      entityType: 'أصل ثابت',
+      summary: '${id == null ? 'إضافة' : 'تعديل'} الأصل «${name.trim()}»',
+      details: {'assetId': assetId, 'type': assetType, 'status': status},
+      actorEmail: actor,
+    );
+    return assetId;
+  }
+
+  /// كل العهد القائمة (لم تُرجَع بعد) دفعةً واحدة — استعلامٌ لكل صفٍّ يجعل قائمة المئة أصل مئة رحلة.
+  Future<List<AssetAssignment>> openAssignments() =>
+      (db.select(db.assetAssignments)..where((t) => t.returnedDate.equals(''))).get();
+
+  /// الحذف يُمنع ما دامت عليه عهدة قائمة: أصلٌ يُحذف وهو بيد وحدةٍ يضيع أثره
+  /// ولا يُسأل عنه أحد.
+  Future<({bool ok, String error})> delete(String id, {String actor = ''}) async {
+    final open = await (db.select(db.assetAssignments)
+          ..where((t) => t.assetId.equals(id) & t.returnedDate.equals('')))
+        .get();
+    if (open.isNotEmpty) {
+      final who = open.first.beneficiaryUnitName;
+      return (
+        ok: false,
+        error: 'الأصل في عهدة ${who.isEmpty ? 'وحدة' : who} — سلّمه أولًا ثم احذفه',
+      );
+    }
+    final asset = await byId(id);
+    await db.transaction(() async {
+      await (db.delete(db.assetAssignments)..where((t) => t.assetId.equals(id))).go();
+      await (db.delete(db.assets)..where((t) => t.id.equals(id))).go();
+    });
+    await AuditRepo(db).log(
+      action: 'asset.delete',
+      entityType: 'أصل ثابت',
+      summary: 'حذف الأصل «${asset?.name ?? id}»',
+      details: {'assetId': id},
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+    return (ok: true, error: '');
+  }
+
+  // ───────────────────────── العهد
+
+  Future<List<AssetAssignment>> assignments(String assetId) =>
+      (db.select(db.assetAssignments)
+            ..where((t) => t.assetId.equals(assetId))
+            ..orderBy([(t) => OrderingTerm.desc(t.assignedDate)]))
+          .get();
+
+  /// العهدة القائمة على أصل، إن وُجدت.
+  Future<AssetAssignment?> openAssignment(String assetId) async {
+    final rows = await (db.select(db.assetAssignments)
+          ..where((t) => t.assetId.equals(assetId) & t.returnedDate.equals('')))
+        .get();
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  /// تسليم عهدة. يُرفض إن كان الأصل خارج الخدمة أو في عهدة قائمة.
+  Future<({bool ok, String error})> assign({
+    required String assetId,
+    required String beneficiaryUnitId,
+    required String beneficiaryUnitName,
+    required String assignedDate,
+    String assignedTo = '',
+    String facilityId = '',
+    String facilityName = '',
+    String notes = '',
+    String actor = '',
+  }) async {
+    final asset = await byId(assetId);
+    if (asset == null) return (ok: false, error: 'الأصل غير موجود');
+    if (AssetStatus.outOfService.contains(asset.status)) {
+      return (
+        ok: false,
+        error: 'الأصل «${AssetStatus.label(asset.status)}» — لا يُسلَّم عهدةً',
+      );
+    }
+    if (await openAssignment(assetId) != null) {
+      return (ok: false, error: 'الأصل في عهدة قائمة — استرجعه أولًا');
+    }
+    await db.into(db.assetAssignments).insert(AssetAssignmentsCompanion.insert(
+          id: Ids.next('asg'),
+          assetId: assetId,
+          assetName: Value(asset.name),
+          beneficiaryUnitId: Value(beneficiaryUnitId),
+          beneficiaryUnitName: Value(beneficiaryUnitName),
+          assignedDate: Value(assignedDate),
+          assignedTo: Value(assignedTo),
+          facilityId: Value(facilityId),
+          facilityName: Value(facilityName),
+          notes: Value(notes),
+          createdBy: Value(actor),
+        ));
+    final who = facilityName.isNotEmpty ? facilityName : beneficiaryUnitName;
+    await AuditRepo(db).log(
+      action: 'asset.assign',
+      entityType: 'عهدة أصل',
+      summary: 'تسليم «${asset.name}» عهدةً إلى $who${assignedTo.isEmpty ? '' : ' (المستلم: $assignedTo)'}',
+      details: {'assetId': assetId, 'unit': beneficiaryUnitName, 'facility': facilityName},
+      actorEmail: actor,
+    );
+    return (ok: true, error: '');
+  }
+
+  Future<void> returnAssignment(
+    String assignmentId, {
+    required String returnedDate,
+    String actor = '',
+  }) async {
+    final rows = await (db.select(db.assetAssignments)
+          ..where((t) => t.id.equals(assignmentId)))
+        .get();
+    if (rows.isEmpty) return;
+    await (db.update(db.assetAssignments)..where((t) => t.id.equals(assignmentId)))
+        .write(AssetAssignmentsCompanion(returnedDate: Value(returnedDate)));
+    await AuditRepo(db).log(
+      action: 'asset.return',
+      entityType: 'عهدة أصل',
+      summary: 'استرجاع «${rows.first.assetName}» من ${rows.first.beneficiaryUnitName}',
+      details: {'assetId': rows.first.assetId},
+      actorEmail: actor,
+    );
+  }
+
+  // ───────────────────────── مؤشرات
+
+  /// عدّادات لوحة الأصول: الإجمالي، وما خرج من الخدمة، وما قارب عمره الانقضاء.
+  Future<({int total, int inService, int nearingEnd, int expired, double value})>
+      summary({List<String>? scope}) async {
+    final rows = await assets(scope: scope);
+    var inService = 0;
+    var nearing = 0;
+    var expired = 0;
+    var value = 0.0;
+    for (final a in rows) {
+      value += a.value;
+      if (!AssetStatus.outOfService.contains(a.status)) inService++;
+      switch (AssetRules.lifeOf(
+        acquisitionDate: a.acquisitionDate,
+        lifespanMonths: a.lifespanMonths,
+      )) {
+        case AssetLife.nearingEnd:
+          nearing++;
+        case AssetLife.expired:
+          expired++;
+        case AssetLife.healthy:
+        case AssetLife.unknown:
+          break;
+      }
+    }
+    return (
+      total: rows.length,
+      inService: inService,
+      nearingEnd: nearing,
+      expired: expired,
+      value: value,
+    );
+  }
+}
+// ==================== END FILE: lib/data/repos/assets_repo.dart ====================
+
+// ==================== FILE: lib/data/repos/asset_register_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../domain/asset_register.dart';
+import '../../domain/assets.dart';
+import '../../domain/destruction.dart';
+import '../db/app_database.dart';
+import 'movements_repo.dart';
+import 'settings_repo.dart';
+
+/// سطر صنفٍ «أصل ثابت» في السجل.
+class AssetItemRow {
+  AssetItemRow(this.item);
+
+  final Item item;
+
+  /// الموجود في المستودعات: المستودع ⇒ الكمية (وحدة الأساس).
+  final Map<String, double> byWarehouse = {};
+
+  /// في عهدة الوحدات والمطابخ والأفران.
+  double inCustody = 0;
+
+  /// أُتلف بمحاضر معتمدة.
+  double destroyed = 0;
+
+  /// تاريخ أول دخولٍ (توريد أو رصيد افتتاحي) — منه يُحسب العمر.
+  String firstDate = '';
+
+  double get inStock => byWarehouse.values.fold(0.0, (s, v) => s + v);
+
+  /// ما يملكه الجهاز من الأصل: في المستودعات وفي العهد.
+  double get total => inStock + inCustody;
+
+  double get value => total * item.unitValue;
+
+  AssetLife get life => AssetRules.lifeOf(acquisitionDate: firstDate, lifespanMonths: item.lifespanMonths);
+}
+
+/// حركة مستندٍ على أصل — لسجل حركات الأصول.
+class AssetMove {
+  const AssetMove({
+    required this.date,
+    required this.kind,
+    required this.ref,
+    required this.warehouse,
+    required this.party,
+    required this.itemId,
+    required this.itemName,
+    required this.unitName,
+    required this.qty,
+    required this.status,
+  });
+
+  final String date;
+
+  /// تسمية الحركة: توريد، صرف، تحويل، مرتجع، رصيد افتتاحي، إتلاف، تسوية جرد.
+  final String kind;
+  final String ref;
+  final String warehouse;
+  final String party;
+  final String itemId;
+  final String itemName;
+  final String unitName;
+
+  /// موجبٌ ما زاد في المستودع، سالبٌ ما خرج منه.
+  final double qty;
+  final String status;
+}
+
+/// السجل كاملًا: الأصول بأرصدتها، ومن في عهدته ماذا.
+class AssetRegister {
+  const AssetRegister(this.items, this.holdings);
+  final List<AssetItemRow> items;
+  final List<AssetHolding> holdings;
+}
+
+/// سجل الأصول الثابتة **مشتقًّا من السندات**: لا يُدخَل الأصل هنا بل بسند توريد،
+/// ولا يُسلَّم هنا بل بسند صرف — وهذا يقرأ ما صار.
+class AssetRegisterRepo {
+  AssetRegisterRepo(this.db);
+
+  final AppDatabase db;
+
+  static const String typesKey = 'assetTypes';
+
+  /// الحالات التي تمسّ الرصيد (بقية الحالات مسودةٌ أو ملغاة).
+  static bool _active(String s) => !const {'DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'}.contains(s);
+
+  Future<List<Item>> assetItems() async {
+    final rows = await (db.select(db.items)..where((t) => t.isAsset.equals(true))).get();
+    rows.sort((a, b) => a.name.compareTo(b.name));
+    return rows;
+  }
+
+  /// السجل: لكل أصلٍ موجوده في كل مستودع (من الأرصدة نفسها)، وما في العهد،
+  /// وما أُتلف. [scope] نطاق المستخدم (`null` ⇒ الكل): العهد تُحسب من صرف
+  /// مستودعات نطاقه وحدها.
+  Future<AssetRegister> load({List<String>? scope}) async {
+    final items = await assetItems();
+    if (items.isEmpty) return const AssetRegister([], []);
+    final ids = {for (final i in items) i.id};
+    final rows = {for (final i in items) i.id: AssetItemRow(i)};
+    bool inScope(String wh) => scope == null || scope.contains(wh);
+
+    final byWh = await MovementsRepo(db).balancesByWarehouse(scope: scope);
+    for (final e in byWh.entries) {
+      for (final b in e.value.entries) {
+        final r = rows[b.key];
+        if (r != null && b.value.abs() > 1e-9) r.byWarehouse[e.key] = b.value;
+      }
+    }
+
+    for (final r in await (db.select(db.receipts)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (_active(r.status) && inScope(r.warehouse)) _first(rows[r.itemId], r.date);
+    }
+    for (final o in await (db.select(db.openingBalances)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (inScope(o.warehouse)) _first(rows[o.itemId], o.date);
+    }
+
+    final destroyedIds = {
+      for (final d in await (db.select(db.destructions)..where((t) => t.status.equals(DestructionStatus.completed))).get()) d.id,
+    };
+    for (final a in await (db.select(db.adjustments)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (a.status == DestructionStatus.completed && destroyedIds.contains(a.sessionId) && inScope(a.warehouse)) {
+        rows[a.itemId]!.destroyed += -a.baseQty;
+      }
+    }
+
+    final holdings = assetHoldings(await _custodyMoves(ids, inScope));
+    for (final h in holdings) {
+      rows[h.itemId]?.inCustody += h.qty;
+    }
+    return AssetRegister(rows.values.toList(), holdings);
+  }
+
+  static void _first(AssetItemRow? r, String date) {
+    if (r == null || date.isEmpty) return;
+    if (r.firstDate.isEmpty || date.compareTo(r.firstDate) < 0) r.firstDate = date;
+  }
+
+  /// حركات العهدة: الصرف المعتمد للجهات، والمرتجع منها.
+  Future<List<AssetCustodyMove>> _custodyMoves(Set<String> ids, bool Function(String) inScope) async {
+    final facilities = {for (final f in await db.select(db.facilities).get()) f.id: f};
+    final units = {for (final u in await db.select(db.beneficiaryUnits).get()) u.id: u};
+    final out = <AssetCustodyMove>[];
+    for (final i in await (db.select(db.issues)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (i.status != 'COMPLETED' || !inScope(i.warehouse)) continue;
+      final (kind, id, name) = switch (i.targetType) {
+        1 => (
+            AssetHolderKind.facility,
+            i.facilityId,
+            facilities[i.facilityId] == null ? i.recipientDisplay : facilityLabel(facilities[i.facilityId]!),
+          ),
+        0 => (AssetHolderKind.unit, i.unitId, units[i.unitId]?.name ?? i.recipientDisplay),
+        3 => (AssetHolderKind.unit, i.beneficiaryUnitId, i.beneficiaryUnitName),
+        _ => (AssetHolderKind.other, '', i.recipientDisplay),
+      };
+      out.add(AssetCustodyMove(
+          itemId: i.itemId, holderKind: kind, holderId: id, holderName: name, baseQty: i.baseQty, receiver: i.receiverName, date: i.date, ref: i.refNo));
+    }
+    for (final r in await (db.select(db.returns)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (r.type != 'FROM_UNIT' || !_active(r.status) || !inScope(r.warehouse)) continue;
+      final unit = units[r.beneficiaryUnitId];
+      out.add(AssetCustodyMove(
+        itemId: r.itemId,
+        holderKind: unit != null ? AssetHolderKind.unit : AssetHolderKind.other,
+        holderId: unit != null ? r.beneficiaryUnitId : '',
+        holderName: unit?.name ?? (r.beneficiaryUnitName.isNotEmpty ? r.beneficiaryUnitName : r.party),
+        baseQty: -r.baseQty,
+        date: r.date,
+        ref: r.refNo,
+      ));
+    }
+    return out;
+  }
+
+  /// «مطبخ الأولى (مطبخ)» / «فرن …(فرن)».
+  static String facilityLabel(Facility f) => '${f.name} (${f.fType.toUpperCase() == 'KITCHEN' ? 'مطبخ' : 'فرن'})';
+
+  /// كل حركات الأصول (أو أصلٍ واحد [itemId]) بكل حالاتها، الأحدث أولًا.
+  Future<List<AssetMove>> moves({String itemId = '', List<String>? scope}) async {
+    final items = await assetItems();
+    final ids = itemId.isNotEmpty ? {itemId} : {for (final i in items) i.id};
+    if (ids.isEmpty) return const [];
+    bool inScope(String wh) => scope == null || scope.contains(wh);
+    final destructions = {for (final d in await db.select(db.destructions).get()) d.id: d};
+    final out = <AssetMove>[];
+    for (final r in await (db.select(db.receipts)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(r.warehouse)) continue;
+      out.add(AssetMove(date: r.date, kind: 'توريد', ref: r.refNo, warehouse: r.warehouse, party: r.supplier, itemId: r.itemId,
+          itemName: r.itemName, unitName: r.unitName, qty: r.qty, status: r.status));
+    }
+    for (final i in await (db.select(db.issues)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(i.warehouse)) continue;
+      final who = [i.recipientDisplay, if (i.receiverName.isNotEmpty) 'المستلم: ${i.receiverName}'].join(' — ');
+      out.add(AssetMove(date: i.date, kind: 'صرف', ref: i.refNo, warehouse: i.warehouse, party: who, itemId: i.itemId,
+          itemName: i.itemName, unitName: i.unitName, qty: -i.qty, status: i.status));
+    }
+    for (final t in await (db.select(db.transfers)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(t.warehouse) && !inScope(t.destWarehouse)) continue;
+      out.add(AssetMove(date: t.date, kind: 'تحويل', ref: t.refNo, warehouse: t.warehouse, party: 'إلى ${t.destWarehouse}', itemId: t.itemId,
+          itemName: t.itemName, unitName: t.unitName, qty: -t.qty, status: t.status));
+    }
+    for (final r in await (db.select(db.returns)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(r.warehouse)) continue;
+      final fromUnit = r.type == 'FROM_UNIT';
+      out.add(AssetMove(date: r.date, kind: fromUnit ? 'مرتجع من جهة' : 'مرتجع لمورد', ref: r.refNo, warehouse: r.warehouse, party: r.party,
+          itemId: r.itemId, itemName: r.itemName, unitName: r.unitName, qty: fromUnit ? r.qty : -r.qty, status: r.status));
+    }
+    for (final o in await (db.select(db.openingBalances)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(o.warehouse)) continue;
+      out.add(AssetMove(date: o.date, kind: 'رصيد افتتاحي', ref: '', warehouse: o.warehouse, party: '', itemId: o.itemId,
+          itemName: o.itemName, unitName: '', qty: o.qty, status: 'COMPLETED'));
+    }
+    for (final a in await (db.select(db.adjustments)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(a.warehouse)) continue;
+      final d = destructions[a.sessionId];
+      out.add(AssetMove(date: a.date, kind: d != null ? 'إتلاف' : 'تسوية جرد', ref: a.refNo, warehouse: a.warehouse,
+          party: d?.reason ?? a.reason, itemId: a.itemId, itemName: a.itemName, unitName: a.unitName, qty: a.qty, status: a.status));
+    }
+    out.sort((a, b) => b.date.compareTo(a.date));
+    return out;
+  }
+
+  // ───────── أنواع الأصول المضافة (إعدادٌ مزامَن: معيار الجهة كلها)
+
+  Future<List<String>> customTypes() async {
+    final raw = (await SettingsRepo(db).read(typesKey))['custom'];
+    return raw is List ? [for (final e in raw) if ('$e'.trim().isNotEmpty) '$e'.trim()] : const [];
+  }
+
+  /// كل الأنواع: المضمَّنة ثم المضافة.
+  Future<List<String>> allTypes() async => [...AssetType.all, ...(await customTypes()).where((t) => !AssetType.all.contains(t))];
+
+  Future<void> addType(String name) async {
+    final n = name.trim();
+    if (n.isEmpty || AssetType.all.contains(n) || AssetType.labels.containsValue(n)) return;
+    await SettingsRepo(db).update<void>(typesKey, (m) {
+      final list = [for (final e in (m['custom'] as List? ?? const [])) '$e'];
+      if (!list.contains(n)) list.add(n);
+      m['custom'] = list;
+    });
+  }
+
+  /// حذف نوعٍ مضاف من القائمة — الأصناف التي تحمله تبقى عليه وتعرضه كما كُتب.
+  Future<void> removeType(String name) => SettingsRepo(db).update<void>(typesKey, (m) {
+        m['custom'] = [for (final e in (m['custom'] as List? ?? const [])) if ('$e' != name) '$e'];
+      });
+
+  /// أصنافٌ مخزنية بعد: تعيين صنفٍ أصلًا ثابتًا (أو العكس) من السجل نفسه.
+  Future<void> markAsset(String itemId, {required bool isAsset, String assetType = '', int? lifespanMonths, double? unitValue}) =>
+      (db.update(db.items)..where((t) => t.id.equals(itemId))).write(ItemsCompanion(
+        isAsset: Value(isAsset),
+        assetType: Value(isAsset ? (assetType.isEmpty ? AssetType.equipment : assetType) : ''),
+        lifespanMonths: lifespanMonths == null ? const Value.absent() : Value(lifespanMonths),
+        unitValue: unitValue == null ? const Value.absent() : Value(unitValue),
+      ));
+}
+// ==================== END FILE: lib/data/repos/asset_register_repo.dart ====================
+
+// ==================== FILE: lib/data/repos/cylinders_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../domain/cylinders.dart';
+import '../../domain/opening_breakdown.dart';
+import '../db/app_database.dart';
+
+/// موقف الأسطوانات من السندات: المستودعات بحالاتها، والعهد لدى الوحدات والمطابخ.
+class CylindersRepo {
+  CylindersRepo(this.db);
+
+  final AppDatabase db;
+
+  /// الأصناف القابلة للتعبئة.
+  Future<List<Item>> items() => (db.select(db.items)
+        ..where((t) => t.isRefillable.equals(true))
+        ..orderBy([(t) => OrderingTerm.asc(t.code)]))
+      .get();
+
+  /// [scope] نطاق مستودعات المستخدم (`null` ⇒ الكل): تُحسب حركات مستودعاته وحدها،
+  /// ومنها ما صرفته عهدةً.
+  Future<CylinderPosition> position({List<String>? scope}) async {
+    final ids = [for (final i in await items()) i.id];
+    if (ids.isEmpty) return CylinderPosition.from(const []);
+    bool inScope(String wh) => scope == null || scope.contains(wh);
+
+    final units = await db.select(db.beneficiaryUnits).get();
+    final facilities = await db.select(db.facilities).get();
+    final unitByName = {for (final u in units) u.name.trim(): u};
+    final facilityByName = {for (final f in facilities) f.name.trim(): f};
+
+    final moves = <CylMove>[];
+    for (final o in await (db.select(db.openingBalances)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(o.warehouse)) continue;
+      // الافتتاحي المفصَّل: الممتلئة والفارغة بحالتيهما، وما زاد عنهما «غير مسجلة».
+      final b = OpeningBreakdown.decode(o.breakdown);
+      final parts = <(String, double)>[
+        if (b.hasCylinders) ...[
+          (CylAction.receiveFull, b.full ?? 0),
+          (CylAction.receiveEmpty, b.empty ?? 0),
+          ('', o.qty - b.cylinderTotal),
+        ] else
+          ('', o.qty),
+      ];
+      for (final (action, q) in parts) {
+        if (q.abs() < 1e-9) continue;
+        moves.add(CylMove(
+            kind: CylMoveKind.opening,
+            itemId: o.itemId,
+            warehouse: o.warehouse,
+            qty: q,
+            action: action,
+            date: o.date,
+            at: o.createdAt));
+      }
+    }
+    for (final a in await (db.select(db.adjustments)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(a.warehouse)) continue;
+      moves.add(CylMove(
+          kind: CylMoveKind.adjustment,
+          itemId: a.itemId,
+          warehouse: a.warehouse,
+          qty: a.baseQty,
+          status: a.status,
+          date: a.date,
+          at: a.createdAt));
+    }
+    for (final r in await (db.select(db.receipts)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(r.warehouse)) continue;
+      moves.add(CylMove(
+        kind: CylMoveKind.receipt,
+        itemId: r.itemId,
+        warehouse: r.warehouse,
+        qty: r.baseQty,
+        action: r.cylinderAction,
+        status: r.status,
+        date: r.date,
+        at: r.createdAt,
+      ));
+    }
+    for (final i in await (db.select(db.issues)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(i.warehouse)) continue;
+      final h = _issueHolder(i);
+      moves.add(CylMove(
+        kind: CylMoveKind.issue,
+        itemId: i.itemId,
+        warehouse: i.warehouse,
+        qty: i.baseQty,
+        action: i.cylinderAction,
+        status: i.status,
+        date: i.date,
+        at: i.createdAt,
+        holderKey: h.key,
+        holderName: h.name,
+        holderKind: h.kind,
+      ));
+    }
+    for (final t in await (db.select(db.transfers)..where((t) => t.itemId.isIn(ids))).get()) {
+      final from = inScope(t.warehouse), to = inScope(t.destWarehouse);
+      if (!from && !to) continue;
+      moves.add(CylMove(
+        kind: CylMoveKind.transfer,
+        itemId: t.itemId,
+        // مستودع خارج النطاق يُحسب باسمه ثم يُحذف من العرض: حركة واحدة تمس الطرفين.
+        warehouse: t.warehouse,
+        destWarehouse: t.destWarehouse,
+        qty: t.baseQty,
+        action: t.cylinderAction,
+        status: t.status,
+        date: t.date,
+        at: t.createdAt,
+      ));
+    }
+    for (final r in await (db.select(db.returns)..where((t) => t.itemId.isIn(ids))).get()) {
+      if (!inScope(r.warehouse)) continue;
+      if (r.type == 'TO_SUPPLIER') {
+        moves.add(CylMove(
+          kind: CylMoveKind.returnToSupplier,
+          itemId: r.itemId,
+          warehouse: r.warehouse,
+          qty: r.baseQty,
+          action: r.cylinderAction,
+          status: r.status,
+          date: r.date,
+          at: r.createdAt,
+        ));
+        continue;
+      }
+      // صاحب العهدة: بمعرّف الوحدة إن حُفظ (v11)، وإلا بمطابقة الاسم مطبخًا أو وحدةً.
+      var key = 'name:${r.party.trim()}';
+      var kind = CylHolderKind.other;
+      var name = r.party;
+      if (r.beneficiaryUnitId.isNotEmpty) {
+        key = 'unit:${r.beneficiaryUnitId}';
+        kind = CylHolderKind.unit;
+        name = r.beneficiaryUnitName.isNotEmpty ? r.beneficiaryUnitName : r.party;
+      } else if (facilityByName[r.party.trim()] case final f?) {
+        key = 'facility:${f.id}';
+        kind = CylHolderKind.facility;
+      } else if (unitByName[r.party.trim()] case final u?) {
+        key = 'unit:${u.id}';
+        kind = CylHolderKind.unit;
+      }
+      moves.add(CylMove(
+        kind: CylMoveKind.returnFromUnit,
+        itemId: r.itemId,
+        warehouse: r.warehouse,
+        qty: r.baseQty,
+        action: r.cylinderAction,
+        status: r.status,
+        date: r.date,
+        at: r.createdAt,
+        holderKey: key,
+        holderName: name,
+        holderKind: kind,
+        damaged: r.condition == 'تالفة',
+      ));
+    }
+
+    final p = CylinderPosition.from(moves);
+    if (scope != null) {
+      for (final byWh in p.stock.values) {
+        byWh.removeWhere((wh, _) => !scope.contains(wh));
+      }
+    }
+    return p;
+  }
+
+  static ({String key, String name, CylHolderKind kind}) _issueHolder(Issue i) {
+    if (i.targetType == 3 && i.beneficiaryUnitId.isNotEmpty) {
+      return (key: 'unit:${i.beneficiaryUnitId}', name: i.beneficiaryUnitName, kind: CylHolderKind.unit);
+    }
+    if (i.targetType == 0 && i.unitId.isNotEmpty) {
+      return (key: 'unit:${i.unitId}', name: i.recipientDisplay, kind: CylHolderKind.unit);
+    }
+    if (i.targetType == 1 && i.facilityId.isNotEmpty) {
+      return (key: 'facility:${i.facilityId}', name: i.recipientDisplay, kind: CylHolderKind.facility);
+    }
+    return (key: 'name:${i.recipientDisplay.trim()}', name: i.recipientDisplay, kind: CylHolderKind.other);
+  }
+}
+// ==================== END FILE: lib/data/repos/cylinders_repo.dart ====================
+
+// ==================== FILE: lib/domain/assets.dart ====================
+/// قواعد الأصول الثابتة — التحقق والتسميات وحساب العمر.
+///
+/// منطق خالص بلا قاعدة بيانات ولا واجهة، فيُختبر وحده كما تُختبر [StockLedger]
+/// و[AccessControl]: القاعدة التي لا تُختبر تُخرق.
+library;
+
+class AssetType {
+  static const String kitchen = 'kitchen';
+  static const String oven = 'oven';
+  static const String warehouse = 'warehouse';
+  static const String equipment = 'equipment';
+  static const String vehicle = 'vehicle';
+  static const String office = 'office';
+  static const String furniture = 'furniture';
+  static const String electronics = 'electronics';
+  static const String tools = 'tools';
+
+  /// الأنواع المضمَّنة. ويضيف المستخدم أنواعه (إعدادٌ مزامَن `assetTypes`):
+  /// **اسم النوع المضاف هو مفتاحه**، فيُعرض كما كُتب ولا يتيه لو حُذف من القائمة.
+  static const List<String> all = [kitchen, oven, warehouse, equipment, vehicle, office, furniture, electronics, tools];
+
+  static const Map<String, String> labels = {
+    kitchen: 'أدوات ومعدات مطابخ',
+    oven: 'أفران ومعداتها',
+    warehouse: 'تجهيزات مستودعات',
+    equipment: 'معدات',
+    vehicle: 'آليات',
+    office: 'أدوات مكتبية',
+    furniture: 'أثاث',
+    electronics: 'أجهزة إلكترونية',
+    tools: 'عدد وأدوات',
+  };
+
+  /// أيقونة من مكتبة النظام لكل نوع.
+  static const Map<String, String> icons = {
+    kitchen: 'utensils',
+    oven: 'flame',
+    warehouse: 'warehouse',
+    equipment: 'wrench',
+    vehicle: 'truck',
+    office: 'clipboard',
+    furniture: 'package',
+    electronics: 'zap',
+    tools: 'wrench',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+  static String icon(String v) => icons[v] ?? 'package';
+}
+
+class AssetStatus {
+  static const String isNew = 'NEW';
+  static const String used = 'USED';
+  static const String maintenance = 'MAINTENANCE';
+  static const String damaged = 'DAMAGED';
+  static const String consumed = 'CONSUMED';
+
+  static const List<String> all = [isNew, used, maintenance, damaged, consumed];
+
+  static const Map<String, String> labels = {
+    isNew: 'جديد',
+    used: 'مستعمل',
+    maintenance: 'تحت الصيانة',
+    damaged: 'تالف',
+    consumed: 'مستهلك',
+  };
+
+  /// الحالات التي يخرج بها الأصل من الخدمة — لا يُسلَّم عهدةً وهو كذلك.
+  static const List<String> outOfService = [damaged, consumed];
+
+  static String label(String v) => labels[v] ?? v;
+}
+
+/// حالة عمر الأصل مقارنةً بعمره الافتراضي.
+enum AssetLife {
+  /// لا تاريخ اقتناء أو لا عمر افتراضي — لا حكم.
+  unknown,
+
+  /// في نصف عمره الأول.
+  healthy,
+
+  /// بقي أقل من [AssetRules.warnWithin].
+  nearingEnd,
+
+  /// انقضى عمره الافتراضي.
+  expired,
+}
+
+class AssetRules {
+  const AssetRules._();
+
+  /// يُنبَّه على الأصل قبل انقضاء عمره بشهر: مدةٌ تكفي لطلب بديل واستلامه،
+  /// ولا تطول فيصير التنبيه ضجيجًا يُتجاهل.
+  static const Duration warnWithin = Duration(days: 30);
+
+  // ───────────────────────── التحقق
+
+  static String? validateDraft(AssetDraft d) {
+    if (d.name.trim().isEmpty) return 'اسم الأصل مطلوب';
+    if (d.quantity <= 0) return 'الكمية أكبر من صفر';
+    if (d.quantity != d.quantity.roundToDouble()) {
+      return 'الكمية عدد صحيح — الأصول تُعدّ لا تُوزن';
+    }
+    if (d.value < 0) return 'القيمة لا تكون سالبة';
+    if (d.lifespanMonths < 0) return 'العمر الافتراضي لا يكون سالبًا';
+    // الرقم التسلسلي يعرّف **قطعة واحدة**. فسطرٌ بعشر قطع ورقمٍ واحد يجعل
+    // عشرة أصول تحمل الرقم نفسه، فلا يُعرف أيّها المقصود في أي عهدة.
+    if (d.serial.trim().isNotEmpty && d.quantity != 1) {
+      return 'الرقم التسلسلي لقطعة واحدة — اجعل الكمية ١ أو امسح الرقم';
+    }
+    return null;
+  }
+
+  /// تحقّق من دفعة: الأرقام التسلسلية لا تتكرر.
+  static String? validateBatch(List<AssetDraft> rows) {
+    if (rows.isEmpty) return 'أضف سطرًا واحدًا على الأقل';
+    for (final d in rows) {
+      final error = validateDraft(d);
+      if (error != null) return error;
+    }
+    final serials = <String>{};
+    for (final d in rows) {
+      final s = d.serial.trim();
+      if (s.isEmpty) continue;
+      if (!serials.add(s)) return 'رقم تسلسلي مكرر في الدفعة: $s';
+    }
+    return null;
+  }
+
+  /// إجمالي القطع في دفعة — ما يُعرض في الملخّص قبل الحفظ.
+  static double totalPieces(List<AssetDraft> rows) =>
+      rows.fold<double>(0, (sum, d) => sum + d.quantity);
+
+  /// إجمالي القيمة: القيمة في السطر **للقطعة الواحدة**، فتُضرب في كميتها.
+  static double totalValue(List<AssetDraft> rows) =>
+      rows.fold<double>(0, (sum, d) => sum + d.value * d.quantity);
+
+  static String? validateName(String? value) {
+    final v = (value ?? '').trim();
+    if (v.isEmpty) return 'اسم الأصل مطلوب';
+    if (v.length < 3) return 'اسم الأصل ثلاثة أحرف على الأقل';
+    return null;
+  }
+
+  /// النوع مطلوب؛ وما ليس من المضمَّنة نوعٌ أضافه المستخدم فيُقبل.
+  static String? validateType(String? value) {
+    if (value == null || value.trim().isEmpty) return 'نوع الأصل مطلوب';
+    return null;
+  }
+
+  static String? validateValue(String? value) {
+    final v = (value ?? '').trim();
+    if (v.isEmpty) return null;
+    final d = double.tryParse(v);
+    if (d == null) return 'القيمة يجب أن تكون رقمًا';
+    if (d < 0) return 'القيمة لا تكون سالبة';
+    return null;
+  }
+
+  static String? validateLifespan(String? value) {
+    final v = (value ?? '').trim();
+    if (v.isEmpty) return null;
+    final n = int.tryParse(v);
+    if (n == null) return 'العمر الافتراضي يجب أن يكون عدد أشهر';
+    if (n <= 0) return 'العمر الافتراضي أكبر من صفر';
+    if (n > 1200) return 'العمر الافتراضي لا يتجاوز مئة سنة';
+    return null;
+  }
+
+  /// [date] بصيغة yyyy-MM-dd. الفراغ مقبول، والمستقبل مرفوض.
+  static String? validateAcquisitionDate(String? date, {DateTime? now}) {
+    final v = (date ?? '').trim();
+    if (v.isEmpty) return null;
+    final parsed = DateTime.tryParse(v);
+    if (parsed == null) return 'تاريخ الاقتناء غير صالح';
+    final today = now ?? DateTime.now();
+    if (parsed.isAfter(DateTime(today.year, today.month, today.day))) {
+      return 'تاريخ الاقتناء لا يكون في المستقبل';
+    }
+    return null;
+  }
+
+  /// الأصل يقف في مكان: مرفق أو وحدة مستفيدة أو مستودع. أصلٌ بلا موضع لا
+  /// يُجرد ولا يُسأل عنه أحد.
+  static String? validatePlacement({
+    String facilityId = '',
+    String beneficiaryUnitId = '',
+    String warehouse = '',
+  }) {
+    if (facilityId.trim().isEmpty &&
+        beneficiaryUnitId.trim().isEmpty &&
+        warehouse.trim().isEmpty) {
+      return 'حدّد موضع الأصل: مرفق أو وحدة مستفيدة أو مستودع';
+    }
+    return null;
+  }
+
+  // ───────────────────────── العمر
+
+  /// تاريخ انتهاء العمر الافتراضي، أو `null` إن لم يكن محسوبًا.
+  static DateTime? expiryOf({required String acquisitionDate, required int lifespanMonths}) {
+    if (lifespanMonths <= 0) return null;
+    final start = DateTime.tryParse(acquisitionDate.trim());
+    if (start == null) return null;
+    // الشهور تُضاف بالبناء لا بالأيام: `DateTime` يعالج تجاوز الشهر والسنة،
+    // وإضافة ٣٠ يومًا لكل شهر تنحرف أسبوعًا كاملًا في السنة الواحدة.
+    return DateTime(start.year, start.month + lifespanMonths, start.day);
+  }
+
+  static AssetLife lifeOf({
+    required String acquisitionDate,
+    required int lifespanMonths,
+    DateTime? now,
+  }) {
+    final expiry = expiryOf(
+      acquisitionDate: acquisitionDate,
+      lifespanMonths: lifespanMonths,
+    );
+    if (expiry == null) return AssetLife.unknown;
+    final today = now ?? DateTime.now();
+    if (!expiry.isAfter(today)) return AssetLife.expired;
+    if (expiry.difference(today) <= warnWithin) return AssetLife.nearingEnd;
+    return AssetLife.healthy;
+  }
+
+  /// الأيام المتبقية على انقضاء العمر — سالبة إن انقضى، و`null` إن لم يُحسب.
+  static int? daysLeft({
+    required String acquisitionDate,
+    required int lifespanMonths,
+    DateTime? now,
+  }) {
+    final expiry = expiryOf(
+      acquisitionDate: acquisitionDate,
+      lifespanMonths: lifespanMonths,
+    );
+    if (expiry == null) return null;
+    final today = now ?? DateTime.now();
+    return expiry.difference(DateTime(today.year, today.month, today.day)).inDays;
+  }
+
+  /// الباركود المطبوع على الأصل: رقمه التسلسلي إن وُجد، وإلا معرّف مشتقّ ثابت.
+  ///
+  /// لا يُترك بلا رمز: أصلٌ بلا باركود لا يُجرد بالماسح، وإدخال اسمه يدويًا في
+  /// جردٍ ميداني هو ما يجعل الجرد يستغرق يومًا بدل ساعة.
+  static String barcodeOf({required String id, required String serialNumber}) {
+    final serial = serialNumber.trim();
+    if (serial.isNotEmpty) return serial;
+    // المعرّف الداخلي طويل؛ يُختصر بآخر ثمانية محارف وهي الأكثر تمايزًا.
+    final tail = id.length <= 8 ? id : id.substring(id.length - 8);
+    return 'AST-${tail.toUpperCase()}';
+  }
+}
+
+/// سطر أصل في دفعة إدخال — بلا ارتباط بجدول، فيُختبر وحده.
+class AssetDraft {
+  const AssetDraft({
+    required this.name,
+    this.quantity = 1,
+    this.serial = '',
+    this.value = 0,
+    this.lifespanMonths = 0,
+  });
+
+  final String name;
+  final double quantity;
+  final String serial;
+  final double value;
+  final int lifespanMonths;
+}
+
+/// قواعد إدخال الأصول.
+// ==================== END FILE: lib/domain/assets.dart ====================
+
+// ==================== FILE: lib/domain/asset_register.dart ====================
+/// سجل الأصول الثابتة مشتقًّا من حركات المخزون: الأصل صنفٌ «أصل ثابت» يدخل
+/// بسند توريد، ويخرج بسند صرفٍ إلى وحدةٍ أو مطبخٍ أو فرن (فيصير عهدةً لديها)،
+/// ويعود بمرتجع، ويُتلف بمحضر. فلا يُكتب في السجل شيءٌ باليد يختلف عن السندات.
+///
+/// نقيٌّ بلا قاعدة ولا واجهة.
+library;
+
+/// نوع الجهة التي في عهدتها الأصل.
+class AssetHolderKind {
+  static const String unit = 'unit';
+  static const String facility = 'facility';
+  static const String other = 'other';
+
+  static const Map<String, String> labels = {unit: 'وحدة مستفيدة', facility: 'مطبخ / فرن', other: 'جهة أخرى'};
+
+  static String label(String k) => labels[k] ?? k;
+}
+
+/// حركة عهدة: صرفٌ يزيد ما لدى الجهة، ومرتجعٌ ينقصه — بوحدة الأساس.
+class AssetCustodyMove {
+  const AssetCustodyMove({
+    required this.itemId,
+    required this.holderKind,
+    required this.holderName,
+    required this.baseQty,
+    this.holderId = '',
+    this.receiver = '',
+    this.date = '',
+    this.ref = '',
+  });
+
+  final String itemId;
+  final String holderKind;
+  final String holderId;
+  final String holderName;
+
+  /// موجبٌ للصرف، سالبٌ للمرتجع.
+  final double baseQty;
+
+  /// اسم المستلم بشخصه (من سند الصرف).
+  final String receiver;
+  final String date;
+  final String ref;
+}
+
+/// ما في عهدة جهةٍ من صنفٍ واحد.
+class AssetHolding {
+  AssetHolding({required this.holderKind, required this.holderId, required this.holderName, required this.itemId});
+
+  final String holderKind;
+  final String holderId;
+  final String holderName;
+  final String itemId;
+  double qty = 0;
+  String lastDate = '';
+
+  /// مراجع سندات الصرف والمرتجع بالترتيب.
+  final List<String> refs = [];
+
+  /// المستلمون بأسمائهم كما قُيّدوا في سندات الصرف.
+  final Set<String> receivers = {};
+
+  /// مفتاح الجهة: نوعها ومعرّفها، وإلا اسمها.
+  String get holderKey => '$holderKind|${holderId.isNotEmpty ? holderId : holderName.trim()}';
+}
+
+/// يجمع حركات العهدة إلى ما لدى كل جهةٍ من كل صنف (ما بقي منه موجبًا).
+///
+/// المرتجع بلا معرّف جهةٍ يُنسب إلى الجهة **باسمها** إن كانت في عهدتها من
+/// الصنف نفسه، وإلا إلى «جهة أخرى» بالاسم (فيظهر سالبًا لا يُخفى ويُراجع).
+List<AssetHolding> assetHoldings(Iterable<AssetCustodyMove> moves) {
+  final by = <String, AssetHolding>{};
+  final sorted = [...moves]..sort((a, b) => a.date.compareTo(b.date));
+  for (final m in sorted) {
+    var key = '${m.holderKind}|${m.holderId.isNotEmpty ? m.holderId : m.holderName.trim()}|${m.itemId}';
+    if (m.baseQty < 0 && m.holderId.isEmpty) {
+      final same = by.values.where((h) => h.itemId == m.itemId && h.holderName.trim() == m.holderName.trim()).firstOrNull;
+      if (same != null) key = '${same.holderKey}|${m.itemId}';
+    }
+    final h = by[key] ??= AssetHolding(holderKind: m.holderKind, holderId: m.holderId, holderName: m.holderName, itemId: m.itemId);
+    h.qty = ((h.qty + m.baseQty) * 1000).round() / 1000;
+    if (m.date.compareTo(h.lastDate) > 0) h.lastDate = m.date;
+    if (m.ref.isNotEmpty && !h.refs.contains(m.ref)) h.refs.add(m.ref);
+    if (m.receiver.trim().isNotEmpty) h.receivers.add(m.receiver.trim());
+  }
+  final out = [for (final h in by.values) if (h.qty.abs() > 1e-9) h]
+    ..sort((a, b) => a.holderName.compareTo(b.holderName) != 0 ? a.holderName.compareTo(b.holderName) : a.itemId.compareTo(b.itemId));
+  return out;
+}
+// ==================== END FILE: lib/domain/asset_register.dart ====================
+
+// ==================== FILE: lib/domain/cylinders.dart ====================
+/// الأسطوانات (والأصناف القابلة للتعبئة عمومًا): أين كل أسطوانة، وهل هي ممتلئة أم فارغة.
+///
+/// الأسطوانة **صنف** يُعدّ بالكمية، لا أصل ثابت برقم تسلسلي: تُشترى بالعشرات،
+/// وتتنقل بين المستودعات، وتُصرف عهدةً وتُسترجع، وتذهب للتعبئة وتعود. هذا كله
+/// عمل سندات الحركة. لكنها **ليست مادة تُستهلك**: ما يُستهلك هو الغاز، والأسطوانة
+/// تبقى — ممتلئة أو فارغة، في مستودع أو عند مورد أو عهدةً لدى مطبخ أو وحدة.
+///
+/// عدد أسطوانات المستودع يحسبه دفتر الأرصدة (`StockLedger`) كأي صنف. هذا الملف
+/// يقسّم ذلك العدد على حالاته، ويتتبع ما خرج منه عهدةً، من السندات نفسها.
+library;
+
+/// عمليات الأسطوانات كما تُحفظ في `cylinder_action` لكل سطر سند.
+class CylAction {
+  const CylAction._();
+
+  // ── الوارد
+  /// شراء أسطوانات جديدة ممتلئة.
+  static const receiveFull = 'RECEIVE_FULL';
+
+  /// شراء أسطوانات جديدة فارغة.
+  static const receiveEmpty = 'RECEIVE_EMPTY';
+
+  /// عودة أسطوانات المستودع من التعبئة ممتلئة — العدد لا يتغير.
+  static const refill = 'REFILL';
+
+  // ── الصرف
+  /// تسليم أسطوانات ممتلئة عهدةً (لوحدة أو مطبخ) — تخرج من عدد المستودع إلى عهدته.
+  static const issueFull = 'ISSUE_FULL';
+
+  /// تسليم أسطوانات فارغة عهدةً.
+  static const issueEmpty = 'ISSUE_EMPTY';
+
+  /// استبدال: المستلم يعيد فارغة ويأخذ ممتلئة — العدد لا يتغير في الطرفين.
+  static const exchange = 'EXCHANGE';
+
+  /// إرسال الفارغة إلى المورد لتعبئتها — تبقى ملك المستودع حتى تعود.
+  static const sendRefill = 'SEND_REFILL';
+
+  /// استهلاك داخلي (صرف نهائي): تخرج الأسطوانة من رصيد المستودع دون عهدة.
+  static const consume = 'CONSUME';
+
+  // ── التحويل والمرتجع
+  static const transferFull = 'TRANSFER_FULL';
+  static const transferEmpty = 'TRANSFER_EMPTY';
+  static const returnFull = 'RETURN_FULL';
+  static const returnEmpty = 'RETURN_EMPTY';
+
+  /// عمليات لا تغيّر **عدد** أسطوانات المستودع (تغيّر حالتها أو مكانها المؤقت فقط).
+  static const countNeutral = {refill, exchange, sendRefill};
+
+  static const receiveOptions = [
+    (receiveFull, 'شراء جديد — ممتلئة'),
+    (receiveEmpty, 'شراء جديد — فارغة'),
+    (refill, 'عودة من التعبئة (فارغة ← ممتلئة)'),
+  ];
+
+  static const issueOptions = [
+    (exchange, 'استبدال: يعيد فارغة ويأخذ ممتلئة'),
+    (issueFull, 'تسليم عهدة — ممتلئة'),
+    (issueEmpty, 'تسليم عهدة — فارغة'),
+    (sendRefill, 'إرسال الفارغة للمورد للتعبئة'),
+    (consume, 'استهلاك داخلي — صرف نهائي'),
+  ];
+
+  static const transferOptions = [(transferFull, 'ممتلئة'), (transferEmpty, 'فارغة')];
+  static const returnOptions = [(returnEmpty, 'فارغة'), (returnFull, 'ممتلئة')];
+
+  static const Map<String, String> labels = {
+    receiveFull: 'شراء ممتلئة',
+    receiveEmpty: 'شراء فارغة',
+    refill: 'عودة من التعبئة',
+    issueFull: 'عهدة ممتلئة',
+    issueEmpty: 'عهدة فارغة',
+    exchange: 'استبدال',
+    sendRefill: 'إرسال للتعبئة',
+    consume: 'استهلاك داخلي',
+    transferFull: 'تحويل ممتلئة',
+    transferEmpty: 'تحويل فارغة',
+    returnFull: 'إرجاع ممتلئة',
+    returnEmpty: 'إرجاع فارغة',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+}
+
+/// حالات الأسطوانة داخل المستودع.
+enum CylState {
+  full,
+  empty,
+
+  /// أُرسلت للمورد لتعبئتها ولم تعد بعد — ما زالت ملك المستودع.
+  atRefill,
+
+  /// حالتها غير مسجلة: رصيد افتتاحي بلا تفصيل، أو تسوية جرد، أو سندات قبل تتبع الحالة.
+  unknown,
+}
+
+/// حركة واحدة تمس أسطوانات، مجرّدة من جداولها.
+class CylMove {
+  const CylMove({
+    required this.kind,
+    required this.itemId,
+    required this.warehouse,
+    required this.qty,
+    this.action = '',
+    this.status = 'COMPLETED',
+    this.destWarehouse = '',
+    this.holderKey = '',
+    this.holderName = '',
+    this.holderKind = CylHolderKind.unit,
+    this.damaged = false,
+    this.date = '',
+    this.at,
+  });
+
+  final CylMoveKind kind;
+  final String itemId;
+  final String warehouse;
+  final double qty;
+  final String action;
+  final String status;
+  final String destWarehouse;
+
+  /// صاحب العهدة (للصرف والمرتجع من وحدة): مفتاح ثابت واسم للعرض.
+  final String holderKey;
+  final String holderName;
+  final CylHolderKind holderKind;
+
+  /// مرتجع تالف: يخرج من العهدة ولا يدخل رصيد المستودع.
+  final bool damaged;
+
+  /// تاريخ السند (yyyy-MM-dd) ولحظة إنشائه — بهما تُرتّب الحركات.
+  final String date;
+  final DateTime? at;
+}
+
+enum CylMoveKind { opening, adjustment, receipt, issue, transfer, returnFromUnit, returnToSupplier }
+
+enum CylHolderKind { unit, facility, other }
+
+/// أسطوانات صنف في مستودع، موزعة على حالاتها.
+class CylStock {
+  double full = 0, empty = 0, atRefill = 0, unknown = 0;
+
+  /// محوَّلة من هذا المستودع ولم يؤكَّد استلامها بعد (خرجت من عدده).
+  double inTransit = 0;
+
+  /// ما يطابق رصيد المستودع في دفتر الأرصدة.
+  double get total => full + empty + atRefill + unknown;
+
+  double _get(CylState s) => switch (s) {
+        CylState.full => full,
+        CylState.empty => empty,
+        CylState.atRefill => atRefill,
+        CylState.unknown => unknown,
+      };
+
+  void _add(CylState s, double q) {
+    switch (s) {
+      case CylState.full:
+        full += q;
+      case CylState.empty:
+        empty += q;
+      case CylState.atRefill:
+        atRefill += q;
+      case CylState.unknown:
+        unknown += q;
+    }
+  }
+
+  /// يأخذ [q] من الحالة [s]، وما نقص منها يؤخذ من «غير المسجلة»: أسطوانات ما
+  /// قبل تتبع الحالة تُستهلك أولًا دون أن يختل المجموع عن دفتر الأرصدة.
+  void _take(CylState s, double q) {
+    final have = _get(s);
+    if (s == CylState.unknown || have >= q) {
+      _add(s, -q);
+      return;
+    }
+    final fromS = have > 0 ? have : 0.0;
+    _add(s, -fromS);
+    unknown -= q - fromS;
+  }
+}
+
+/// عهدة لدى جهة (وحدة أو مطبخ): **عدد** الأسطوانات بيدها.
+///
+/// لا تُتتبع حالتها هناك: الغاز يُستهلك عند الجهة بلا سند، فالممتلئة تصير
+/// فارغة ولا يعلم النظام متى. حالة ممتلئة/فارغة تُعرف حيث تمر الأسطوانة بسند —
+/// في المستودعات. أما العهدة فعددٌ يُسلَّم ويُسترجع.
+class CylCustody {
+  CylCustody(this.kind, this.name);
+
+  final CylHolderKind kind;
+  final String name;
+  double count = 0;
+}
+
+/// موقف الأسطوانات: لكل صنف، في كل مستودع وعند كل صاحب عهدة.
+class CylinderPosition {
+  CylinderPosition._();
+
+  final Map<String, Map<String, CylStock>> stock = {};
+  final Map<String, Map<String, CylCustody>> custody = {};
+
+  static const _inactive = {'DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'};
+
+  CylStock _wh(String item, String wh) => stock.putIfAbsent(item, () => {}).putIfAbsent(wh, CylStock.new);
+
+  CylCustody _holder(CylMove m) => custody
+      .putIfAbsent(m.itemId, () => {})
+      .putIfAbsent(m.holderKey, () => CylCustody(m.holderKind, m.holderName));
+
+  static CylState _stateOf(String action) => switch (action) {
+        CylAction.receiveFull || CylAction.issueFull || CylAction.transferFull || CylAction.returnFull =>
+          CylState.full,
+        CylAction.receiveEmpty || CylAction.issueEmpty || CylAction.transferEmpty || CylAction.returnEmpty =>
+          CylState.empty,
+        _ => CylState.unknown,
+      };
+
+  /// الحركات تُرتّب زمنيًا أولًا: عدد المستودع لا يتأثر بالترتيب، أما توزيعه على
+  /// الحالات فيتأثر — صرفٌ من مستودع فرعي قبل احتساب التحويل الذي أوصل إليه
+  /// أسطواناته يأخذ من «غير المسجّلة» بدل الممتلئة.
+  factory CylinderPosition.from(Iterable<CylMove> moves) {
+    final p = CylinderPosition._();
+    final ordered = moves.toList()
+      ..sort((a, b) {
+        final byDate = a.date.compareTo(b.date);
+        if (byDate != 0) return byDate;
+        return (a.at ?? DateTime(0)).compareTo(b.at ?? DateTime(0));
+      });
+    for (final m in ordered) {
+      if (m.qty == 0 || m.itemId.isEmpty) continue;
+      final q = m.qty;
+      switch (m.kind) {
+        case CylMoveKind.opening:
+        case CylMoveKind.adjustment:
+          if (m.kind == CylMoveKind.adjustment && _inactive.contains(m.status)) break;
+          if (q >= 0) {
+            // الافتتاحي المفصَّل (v31) يحمل حالته: شراء ممتلئة/فارغة؛ وإلا «غير مسجلة».
+            p._wh(m.itemId, m.warehouse)._add(_stateOf(m.action), q);
+          } else {
+            p._wh(m.itemId, m.warehouse)._take(CylState.unknown, -q);
+          }
+        case CylMoveKind.receipt:
+          if (_inactive.contains(m.status)) break;
+          final s = p._wh(m.itemId, m.warehouse);
+          if (m.action == CylAction.refill) {
+            // تعود ممتلئة: من «عند المورد» أولًا، ثم من الفارغة (تعبئة لم يُسجَّل إرسالها).
+            var left = q;
+            final fromRefill = s.atRefill.clamp(0, left).toDouble();
+            s.atRefill -= fromRefill;
+            left -= fromRefill;
+            if (left > 0) s._take(CylState.empty, left);
+            s.full += q;
+          } else {
+            s._add(_stateOf(m.action), q);
+          }
+        case CylMoveKind.issue:
+          if (_inactive.contains(m.status)) break;
+          final s = p._wh(m.itemId, m.warehouse);
+          switch (m.action) {
+            case CylAction.exchange:
+              // المستلم يعيد فارغة ويأخذ ممتلئة: عدد عهدته لا يتغير.
+              s._take(CylState.full, q);
+              s.empty += q;
+            case CylAction.consume:
+              // صرف نهائي: تخرج من المستودع ولا تصير عهدة لأحد.
+              s._take(CylState.full, q);
+            case CylAction.sendRefill:
+              s._take(CylState.empty, q);
+              s.atRefill += q;
+            default:
+              // تسليم عهدة (والسندات القديمة بلا عملية تُعدّ تسليمًا ممتلئًا).
+              final st = m.action == CylAction.issueEmpty ? CylState.empty : CylState.full;
+              s._take(st, q);
+              if (m.holderKey.isNotEmpty) p._holder(m).count += q;
+          }
+        case CylMoveKind.transfer:
+          if (m.status == 'REJECTED' || m.status == 'CANCELLED') break;
+          final st = _stateOf(m.action);
+          p._wh(m.itemId, m.warehouse)._take(st, q);
+          if (m.status == 'RECEIVED') {
+            p._wh(m.itemId, m.destWarehouse)._add(st, q);
+          } else {
+            p._wh(m.itemId, m.warehouse).inTransit += q;
+          }
+        case CylMoveKind.returnFromUnit:
+          if (_inactive.contains(m.status)) break;
+          // المرتجع يصل فارغًا ما لم يُذكر غير ذلك: هذا حال العهدة العائدة غالبًا.
+          final st = m.action == CylAction.returnFull ? CylState.full : CylState.empty;
+          if (!m.damaged) p._wh(m.itemId, m.warehouse)._add(st, q);
+          if (m.holderKey.isNotEmpty) p._holder(m).count -= q;
+        case CylMoveKind.returnToSupplier:
+          if (_inactive.contains(m.status)) break;
+          p._wh(m.itemId, m.warehouse)._take(
+              m.action == CylAction.returnFull ? CylState.full : CylState.empty, q);
+      }
+    }
+    return p;
+  }
+
+  /// إجمالي حالة في كل المستودعات لصنف.
+  CylStock totalFor(String itemId) {
+    final t = CylStock();
+    for (final s in (stock[itemId] ?? const <String, CylStock>{}).values) {
+      t.full += s.full;
+      t.empty += s.empty;
+      t.atRefill += s.atRefill;
+      t.unknown += s.unknown;
+      t.inTransit += s.inTransit;
+    }
+    return t;
+  }
+
+  /// إجمالي العهد لصنف.
+  double custodyTotal(String itemId) =>
+      (custody[itemId] ?? const <String, CylCustody>{}).values.fold(0.0, (a, c) => a + c.count);
+}
+// ==================== END FILE: lib/domain/cylinders.dart ====================
+
+// ==================== FILE: lib/features/catalog/assets_screen.dart ====================
+import 'package:flutter/material.dart';
+
+import '../../core/ui/imd_widgets.dart';
+import 'asset_register_view.dart';
+import 'cylinders_view.dart';
+
+/// الأصول الثابتة: سجل الأصول وعهدها المشتقّ من السندات، وتبويب «الأسطوانات».
+///
+/// الأصل الثابت صنفٌ موسومٌ في بطاقته، يُستلم بسند توريد ويُصرف بسند صرف
+/// ويُحوَّل ويُجرد ويُتلف بمحضر ([AssetRegisterView]). كان هنا تبويبٌ ثالث
+/// «القطع المسجَّلة سابقًا» لقطعٍ أُدخلت يدويًّا قبل ربط الأصول بالمخزون؛ أُزيل
+/// (قرار المالك 2026-10-23) — جدولُ تلك القطع باقٍ في القاعدة ويُزامَن كما هو،
+/// ولا يُقرأ في الشاشة.
+///
+/// الأسطوانات ليست أصولًا بأرقام تسلسلية: تُعدّ بالكمية وتدور بين الامتلاء
+/// والفراغ والمستودعات والعهد عبر سندات الحركة، فلها تبويب يعرض موقفها
+/// المحسوب من تلك السندات ([CylindersView]) لا سجلٌّ يدوي ثانٍ.
+class AssetsScreen extends StatefulWidget {
+  const AssetsScreen({super.key});
+
+  @override
+  State<AssetsScreen> createState() => _AssetsScreenState();
+}
+
+class _AssetsScreenState extends State<AssetsScreen> {
+  /// register | cylinders
+  String _tab = 'register';
+
+  static const _tabs = [
+    ImdTab('register', 'سجل الأصول والعهد', icon: 'package'),
+    ImdTab('cylinders', 'الأسطوانات', icon: 'database'),
+  ];
+
+  static const _title = ImdPageTitle(
+    title: 'الأصول الثابتة',
+    icon: 'package',
+    subtitle: 'أصنافٌ «أصل ثابت» تُستلم بسند توريد وتُصرف بسند صرف لوحدةٍ أو مطبخٍ أو فرن، '
+        'وتُحوَّل وتُجرد وتُتلف بمحضر — وموقف الأسطوانات ممتلئةً وفارغةً وعهدةً',
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final tabs = ImdPillTabs<String>(value: _tab, onChanged: (t) => setState(() => _tab = t), tabs: _tabs);
+    return ImdPage(children: [
+      _title,
+      tabs,
+      if (_tab == 'cylinders') const CylindersView() else const AssetRegisterView(),
+    ]);
+  }
+}
+// ==================== END FILE: lib/features/catalog/assets_screen.dart ====================
+
+// ==================== FILE: lib/features/catalog/asset_register_view.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/print/document_pdf.dart';
+import '../../core/print/print_format.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_shimmer.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/asset_register_repo.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/settings_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/asset_register.dart';
+import '../../domain/assets.dart';
+import '../../domain/print_forms.dart';
+
+/// سجل الأصول الثابتة — **مشتقٌّ من السندات المخزنية**.
+///
+/// الأصل صنفٌ موسومٌ «أصل ثابت» في بطاقة الصنف: يدخل بسند توريد، ويُصرف بسند
+/// صرفٍ رسمي (باسم المستلم وجهته: وحدة أو مطبخ أو فرن)، ويُحوَّل ويُرتجع ويُجرد،
+/// ويُتلف بمحضر. وهنا يُقرأ ما صار: الموجود في كل مستودع، وما في عهدة كل جهة،
+/// وحركات كل أصل — فلا رقمَ يُكتب باليد يخالف سنداته.
+class AssetRegisterView extends StatefulWidget {
+  const AssetRegisterView({super.key});
+
+  @override
+  State<AssetRegisterView> createState() => _AssetRegisterViewState();
+}
+
+class _AssetRegisterViewState extends State<AssetRegisterView> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final AssetRegisterRepo _repo = AssetRegisterRepo(_db);
+
+  /// register | custody | moves | types
+  String _sub = 'register';
+  AssetRegister? _reg;
+  List<AssetMove>? _moves;
+  List<String> _types = AssetType.all;
+  List<String> _custom = const [];
+
+  final _q = TextEditingController();
+  final _newType = TextEditingController();
+  String _type = '';
+  String _holderKind = '';
+  String _moveItem = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _q.dispose();
+    _newType.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final scope = Perm.of(context).scope;
+    final reg = await _repo.load(scope: scope);
+    final types = await _repo.allTypes();
+    final custom = await _repo.customTypes();
+    if (!mounted) return;
+    setState(() {
+      _reg = reg;
+      _types = types;
+      _custom = custom;
+    });
+    if (_sub == 'moves') await _loadMoves();
+  }
+
+  Future<void> _loadMoves() async {
+    setState(() => _moves = null);
+    final m = await _repo.moves(itemId: _moveItem, scope: Perm.of(context).scope);
+    if (mounted) setState(() => _moves = m);
+  }
+
+  String _qty(Item it, double base) {
+    final d = displayBalance(it, base);
+    return '${nf(d.qty)} ${d.unit}';
+  }
+
+  Map<String, Item> get _itemsById => {for (final r in _reg?.items ?? const <AssetItemRow>[]) r.item.id: r.item};
+
+  // ───────────────────────── سجل الأصول ─────────────────────────
+
+  List<AssetItemRow> get _filtered {
+    final q = _q.text.trim().toLowerCase();
+    return [
+      for (final r in _reg?.items ?? const <AssetItemRow>[])
+        if ((_type.isEmpty || r.item.assetType == _type) &&
+            (q.isEmpty || '${r.item.name} ${r.item.code}'.toLowerCase().contains(q)))
+          r,
+    ];
+  }
+
+  Widget _lifeChip(AssetItemRow r) {
+    final left = AssetRules.daysLeft(acquisitionDate: r.firstDate, lifespanMonths: r.item.lifespanMonths);
+    if (left == null) return Text('—', style: TextStyle(color: context.imd.faint));
+    if (left < 0) return ImdChip('انقضى منذ ${nf(-left)} يوم', tone: ImdTone.err);
+    if (left <= AssetRules.warnWithin.inDays) return ImdChip('يتبقى ${nf(left)} يوم', tone: ImdTone.pend);
+    return Text('${nf(left)} يوم', style: TextStyle(color: context.imd.muted));
+  }
+
+  /// بيانات الأصل في بطاقة صنفه: النوع والعمر والقيمة — أو إلغاء كونه أصلًا.
+  Future<void> _editAsset(Item it) async {
+    if (!Perm.of(context).guard(context, 'items', PermAction.edit)) return;
+    var type = it.assetType.isEmpty ? AssetType.equipment : it.assetType;
+    final life = TextEditingController(text: it.lifespanMonths > 0 ? '${it.lifespanMonths}' : '');
+    final value = TextEditingController(text: it.unitValue > 0 ? '${it.unitValue}' : '');
+    final res = await showImdModal<String>(
+      context,
+      title: 'بيانات الأصل: ${it.name}',
+      icon: 'package',
+      maxWidth: 560,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setL) => ImdGrid(columns: 3, minItemWidth: 150, gap: 10, children: [
+          ImdLabeled(
+              'نوع الأصل',
+              ImdSelect<String>(
+                value: type,
+                items: [for (final t in {..._types, type}) (t, AssetType.label(t))],
+                onChanged: (v) => setL(() => type = v ?? type),
+              )),
+          ImdLabeled('العمر الافتراضي (أشهر)', ImdFld(controller: life, number: true)),
+          ImdLabeled('القيمة الدفترية للوحدة الأساسية', ImdFld(controller: value, number: true)),
+        ]),
+      ),
+      actions: (ctx) => [
+        ImdButton.outline(label: 'ليس أصلًا ثابتًا', icon: 'x', onPressed: () => Navigator.of(ctx).pop('unmark')),
+        ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop()),
+        ImdButton(label: 'حفظ', icon: 'save', onPressed: () => Navigator.of(ctx).pop('save')),
+      ],
+    );
+    final l = int.tryParse(life.text.trim()) ?? 0;
+    final v = double.tryParse(value.text.trim().replaceAll(',', '')) ?? 0;
+    life.dispose();
+    value.dispose();
+    if (res == null || !mounted) return;
+    await _repo.markAsset(it.id, isAsset: res == 'save', assetType: type, lifespanMonths: l, unitValue: v);
+    await _load();
+  }
+
+  /// صنفٌ في الكتالوج يُعيَّن أصلًا ثابتًا (أصناف أُدخلت قبل وسم الأصول).
+  Future<void> _markExisting() async {
+    if (!Perm.of(context).guard(context, 'items', PermAction.edit)) return;
+    final items = [for (final i in await CatalogRepo(_db).items()) if (!i.isAsset) i];
+    if (!mounted) return;
+    var id = '';
+    var type = AssetType.equipment;
+    final ok = await showImdModal<bool>(
+      context,
+      title: 'تعيين صنفٍ أصلًا ثابتًا',
+      icon: 'package',
+      maxWidth: 560,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setL) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdLabeled(
+              'الصنف',
+              ImdSelect<String>(
+                value: id,
+                items: [('', '— اختر الصنف —'), for (final i in items) (i.id, '${i.code} — ${i.name}')],
+                onChanged: (v) => setL(() => id = v ?? ''),
+              )),
+          const SizedBox(height: 8),
+          ImdLabeled(
+              'نوع الأصل',
+              ImdSelect<String>(
+                value: type,
+                items: [for (final t in _types) (t, AssetType.label(t))],
+                onChanged: (v) => setL(() => type = v ?? type),
+              )),
+          const SizedBox(height: 6),
+          const ImdNote('رصيده وحركاته السابقة تدخل السجل كما هي؛ وما صُرف منه سابقًا لجهةٍ يظهر في عهدتها.'),
+        ]),
+      ),
+      actions: (ctx) => [
+        ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+        ImdButton(label: 'تعيين', icon: 'check', onPressed: () => Navigator.of(ctx).pop(true)),
+      ],
+    );
+    if (ok != true || id.isEmpty || !mounted) return;
+    await _repo.markAsset(id, isAsset: true, assetType: type);
+    await _load();
+    if (mounted) showImdToast(context, '✔ صار الصنف أصلًا ثابتًا');
+  }
+
+  Future<void> _printRegister() async {
+    if (!Perm.of(context).guard(context, 'assets', PermAction.view)) return;
+    final rows = _filtered;
+    await DocumentPdf.printDoc(
+      layout: await SettingsRepo(_db).printLayoutFor(PrintForms.assetRegister),
+      doc: PrintDoc(
+        title: 'سجل الأصول الثابتة',
+        landscape: true,
+        leftValues: {'date': isoDay(DateTime.now())},
+        headers: const ['م', 'الكود', 'الأصل', 'النوع', 'في المستودعات', 'في العهد', 'المتلف', 'الإجمالي', 'القيمة', 'تاريخ الاقتناء'],
+        columnFlex: const [1, 2, 5, 3, 3, 3, 2, 3, 3, 2],
+        rows: [
+          for (final (i, r) in rows.indexed)
+            [
+              '${i + 1}',
+              r.item.code,
+              r.item.name,
+              AssetType.label(r.item.assetType),
+              _qty(r.item, r.inStock),
+              _qty(r.item, r.inCustody),
+              r.destroyed == 0 ? '' : _qty(r.item, r.destroyed),
+              _qty(r.item, r.total),
+              r.value == 0 ? '' : printMoney(r.value),
+              r.firstDate.isEmpty ? '' : printDate(r.firstDate),
+            ],
+        ],
+        footerNote: 'إجمالي القيمة الدفترية: ${printMoney(rows.fold<double>(0, (s, r) => s + r.value))}',
+        signatureLines: const ['أمين المستودع\n....................', 'ركن الإمداد\n....................'],
+      ),
+    );
+  }
+
+  Widget _registerTab(BuildContext context) {
+    final c = context.imd;
+    final rows = _filtered;
+    final perm = Perm.of(context);
+    final nearing = rows.where((r) => r.life == AssetLife.nearingEnd).length;
+    final expired = rows.where((r) => r.life == AssetLife.expired).length;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdKpis(children: [
+        ImdKpi(label: 'الأصول', value: nf(rows.length), icon: 'package', color: c.accent),
+        ImdKpi(label: 'جهات في عهدتها أصول', value: nf({for (final h in _reg?.holdings ?? const <AssetHolding>[]) h.holderKey}.length), icon: 'users', color: c.info),
+        ImdKpi(label: 'القيمة الدفترية', value: nfMoney(rows.fold<double>(0, (s, r) => s + r.value)), icon: 'dollar', color: c.success),
+        if (nearing > 0) ImdKpi(label: 'قارب عمرها الانتهاء', value: nf(nearing), icon: 'hourglass', color: c.warn),
+        if (expired > 0) ImdKpi(label: 'انقضى عمرها', value: nf(expired), icon: 'alert', color: c.danger),
+      ]),
+      const SizedBox(height: 10),
+      // الأصول تتحرك بالسندات القائمة — من بنودها في «العمليات المخزنية» لا من هنا.
+      const ImdNote('الأصول تُستلم وتُصرف وتُحوَّل وتُرتجع وتُتلف وتُجرد بسندات «العمليات المخزنية» و«إدارة الجرد».'),
+      const SizedBox(height: 10),
+      ImdSearchBar(
+        controller: _q,
+        hint: 'بحث باسم الأصل أو كوده…',
+        onChanged: (_) => setState(() {}),
+        actions: [
+          ImdFit(
+            width: 210,
+            child: ImdSelect<String>(
+              value: _type,
+              items: [('', 'كل الأنواع'), for (final t in _types) (t, AssetType.label(t))],
+              onChanged: (v) => setState(() => _type = v ?? ''),
+            ),
+          ),
+          if (perm.has('items', PermAction.edit))
+            ImdButton.outline(label: 'تعيين صنفٍ أصلًا', icon: 'plus', small: true, onPressed: _markExisting),
+          ImdButton.outline(label: 'طباعة السجل', icon: 'printer', small: true, onPressed: _printRegister),
+          ImdButton.outline(label: 'تحديث', icon: 'refresh', small: true, onPressed: _load),
+        ],
+      ),
+      if (rows.isEmpty)
+        const ImdEmptyBox('لا أصول بعد — علِّم الصنف «أصل ثابت» في بطاقة الصنف، ثم استلمه بسند توريد')
+      else
+        ImdTable(
+          pageSize: 50,
+          cards: true,
+          columns: const [
+            ImdCol('الأصل', flex: 2),
+            ImdCol('النوع'),
+            ImdCol('في المستودعات', numeric: true),
+            ImdCol('في العهد', numeric: true),
+            ImdCol('المتلف', numeric: true),
+            ImdCol('الإجمالي', numeric: true),
+            ImdCol('القيمة', numeric: true),
+            ImdCol('العمر'),
+            ImdCol(''),
+          ],
+          values: [
+            for (final r in rows)
+              [r.item.name, AssetType.label(r.item.assetType), r.inStock, r.inCustody, r.destroyed, r.total, r.value, r.firstDate, ''],
+          ],
+          rows: [
+            for (final r in rows)
+              [
+                Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                  Text(r.item.name, style: TextStyle(fontWeight: FontWeight.w700, color: c.text)),
+                  Text(r.item.code, style: TextStyle(fontSize: 11.5, color: c.muted)),
+                ]),
+                ImdChip(AssetType.label(r.item.assetType), tone: ImdTone.code),
+                Tooltip(
+                  message: r.byWarehouse.isEmpty
+                      ? 'لا شيء في المستودعات'
+                      : [for (final e in r.byWarehouse.entries) '${e.key}: ${_qty(r.item, e.value)}'].join('\n'),
+                  child: Text(_qty(r.item, r.inStock)),
+                ),
+                Text(r.inCustody == 0 ? '—' : _qty(r.item, r.inCustody)),
+                Text(r.destroyed == 0 ? '—' : _qty(r.item, r.destroyed), style: TextStyle(color: r.destroyed == 0 ? c.faint : c.danger)),
+                Text(_qty(r.item, r.total), style: TextStyle(fontWeight: FontWeight.w700, color: c.text)),
+                Text(r.value == 0 ? '—' : nfMoney(r.value)),
+                _lifeChip(r),
+                Wrap(spacing: 6, runSpacing: 6, children: [
+                  ImdIconButton(
+                    icon: 'list',
+                    tooltip: 'حركات الأصل',
+                    onPressed: () {
+                      setState(() {
+                        _sub = 'moves';
+                        _moveItem = r.item.id;
+                      });
+                      _loadMoves();
+                    },
+                  ),
+                  if (perm.has('items', PermAction.edit))
+                    ImdIconButton(icon: 'edit', tooltip: 'بيانات الأصل', onPressed: () => _editAsset(r.item)),
+                ]),
+              ],
+          ],
+          empty: 'لا أصول مطابقة',
+          onRowTap: null,
+        ),
+    ]);
+  }
+
+  // ───────────────────────── العهد ─────────────────────────
+
+  List<AssetHolding> get _holdings {
+    final q = _q.text.trim().toLowerCase();
+    final items = _itemsById;
+    return [
+      for (final h in _reg?.holdings ?? const <AssetHolding>[])
+        if ((_holderKind.isEmpty || h.holderKind == _holderKind) &&
+            (q.isEmpty || '${h.holderName} ${items[h.itemId]?.name ?? ''} ${h.receivers.join(' ')}'.toLowerCase().contains(q)))
+          h,
+    ];
+  }
+
+  /// كشف عهدة جهةٍ واحدة ([key]) أو كل الجهات المعروضة.
+  Future<void> _printCustody({String? key}) async {
+    if (!Perm.of(context).guard(context, 'assets', PermAction.view)) return;
+    final items = _itemsById;
+    final rows = [for (final h in _holdings) if (key == null || h.holderKey == key) h];
+    if (rows.isEmpty) return;
+    final by = <String, List<AssetHolding>>{};
+    for (final h in rows) {
+      (by[h.holderKey] ??= []).add(h);
+    }
+    await DocumentPdf.printDoc(
+      layout: await SettingsRepo(_db).printLayoutFor(PrintForms.assetCustody),
+      doc: PrintDoc(
+        title: key == null ? 'كشف عهد الأصول الثابتة' : 'كشف عهدة أصول — ${rows.first.holderName}',
+        leftValues: {'date': isoDay(DateTime.now())},
+        fieldValues: {if (key != null) 'party': rows.first.holderName},
+        sections: [
+          for (final e in by.entries)
+            PrintSection(
+              title: '${e.value.first.holderName} (${AssetHolderKind.label(e.value.first.holderKind)})',
+              headers: const ['م', 'الأصل', 'النوع', 'الكمية', 'المستلم', 'آخر صرف', 'مراجع السندات'],
+              columnFlex: const [1, 5, 3, 2, 4, 2, 4],
+              rows: [
+                for (final (i, h) in e.value.indexed)
+                  [
+                    '${i + 1}',
+                    items[h.itemId]?.name ?? h.itemId,
+                    AssetType.label(items[h.itemId]?.assetType ?? ''),
+                    items[h.itemId] == null ? printNum(h.qty) : _qty(items[h.itemId]!, h.qty),
+                    h.receivers.join('، '),
+                    h.lastDate.isEmpty ? '' : printDate(h.lastDate),
+                    h.refs.join('، '),
+                  ],
+              ],
+            ),
+        ],
+        footerNote: 'الجهة المستلمة مسؤولةٌ عن الأصول المبيّنة أعلاه وعن المحافظة عليها وإعادتها عند الطلب.',
+        signatureLines: const ['المستلم (صاحب العهدة)\n....................', 'أمين المستودع\n....................', 'ركن الإمداد\n....................'],
+      ),
+    );
+  }
+
+  Widget _custodyTab(BuildContext context) {
+    final c = context.imd;
+    final rows = _holdings;
+    final items = _itemsById;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      const ImdNote('العهدة تُنشأ بسند صرفٍ معتمد لوحدةٍ مستفيدة أو مطبخٍ أو فرن (واسم المستلم في السند)، وتُغلق بمرتجعٍ منها.'),
+      const SizedBox(height: 8),
+      ImdSearchBar(
+        controller: _q,
+        hint: 'بحث بالجهة أو الأصل أو اسم المستلم…',
+        onChanged: (_) => setState(() {}),
+        actions: [
+          ImdSegmented<String>(
+            value: _holderKind,
+            onChanged: (v) => setState(() => _holderKind = v),
+            tabs: const [
+              ImdTab('', 'الكل'),
+              ImdTab(AssetHolderKind.unit, 'الوحدات'),
+              ImdTab(AssetHolderKind.facility, 'المطابخ والأفران'),
+              ImdTab(AssetHolderKind.other, 'جهات أخرى'),
+            ],
+          ),
+          ImdButton.outline(label: 'طباعة العهد', icon: 'printer', small: true, onPressed: rows.isEmpty ? null : () => _printCustody()),
+        ],
+      ),
+      if (rows.isEmpty)
+        const ImdEmptyBox('لا عهد أصولٍ قائمة')
+      else
+        ImdTable(
+          pageSize: 50,
+          cards: true,
+          columns: const [
+            ImdCol('الجهة', flex: 2),
+            ImdCol('نوعها'),
+            ImdCol('الأصل', flex: 2),
+            ImdCol('الكمية', numeric: true),
+            ImdCol('المستلم', flex: 2),
+            ImdCol('آخر صرف'),
+            ImdCol('السندات', flex: 2),
+            ImdCol(''),
+          ],
+          rows: [
+            for (final h in rows)
+              [
+                Text(h.holderName, style: TextStyle(fontWeight: FontWeight.w700, color: c.text)),
+                ImdChip(AssetHolderKind.label(h.holderKind), tone: h.holderKind == AssetHolderKind.facility ? ImdTone.pend : ImdTone.info),
+                Text(items[h.itemId]?.name ?? h.itemId),
+                Text(items[h.itemId] == null ? nf(h.qty) : _qty(items[h.itemId]!, h.qty),
+                    style: TextStyle(fontWeight: FontWeight.w700, color: h.qty < 0 ? c.danger : c.text)),
+                Text(h.receivers.isEmpty ? '—' : h.receivers.join('، ')),
+                Text(h.lastDate.isEmpty ? '—' : arDay(h.lastDate)),
+                Text(h.refs.join('، '), style: TextStyle(fontSize: 12, color: c.muted)),
+                ImdIconButton(icon: 'printer', tooltip: 'كشف عهدة الجهة', onPressed: () => _printCustody(key: h.holderKey)),
+              ],
+          ],
+          empty: 'لا عهد مطابقة',
+          onRowTap: null,
+        ),
+    ]);
+  }
+
+  // ───────────────────────── الحركات ─────────────────────────
+
+  Widget _movesTab(BuildContext context) {
+    final c = context.imd;
+    final moves = _moves;
+    final items = _reg?.items ?? const <AssetItemRow>[];
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdLabeled(
+        'الأصل',
+        ImdSelect<String>(
+          value: _moveItem,
+          items: [('', 'كل الأصول'), for (final r in items) (r.item.id, '${r.item.code} — ${r.item.name}')],
+          onChanged: (v) {
+            setState(() => _moveItem = v ?? '');
+            _loadMoves();
+          },
+        ),
+      ),
+      const SizedBox(height: 10),
+      if (moves == null)
+        const ImdLd('جارٍ تحميل الحركات…')
+      else
+        ImdTable(
+          pageSize: 50,
+          columns: const [
+            ImdCol('التاريخ'),
+            ImdCol('الحركة'),
+            ImdCol('المرجع'),
+            ImdCol('المستودع'),
+            ImdCol('الجهة / البيان', flex: 2),
+            ImdCol('الأصل', flex: 2),
+            ImdCol('الكمية', numeric: true),
+            ImdCol('الحالة'),
+          ],
+          values: [
+            for (final m in moves) [m.date, m.kind, m.ref, m.warehouse, m.party, m.itemName, m.qty, m.status],
+          ],
+          rows: [
+            for (final m in moves)
+              [
+                Text(arDay(m.date)),
+                ImdChip(m.kind, tone: m.qty >= 0 ? ImdTone.ok : ImdTone.err),
+                Text(m.ref.isEmpty ? '—' : m.ref),
+                Text(m.warehouse),
+                Text(m.party.isEmpty ? '—' : m.party),
+                Text(m.itemName),
+                Text('${m.qty >= 0 ? '+' : '−'}${nf(m.qty.abs())} ${m.unitName}',
+                    style: TextStyle(fontWeight: FontWeight.w700, color: m.qty >= 0 ? c.success : c.danger)),
+                Text(_statusLabel(m.status), style: TextStyle(fontSize: 12, color: c.muted)),
+              ],
+          ],
+          empty: 'لا حركات',
+          onRowTap: null,
+        ),
+    ]);
+  }
+
+  static String _statusLabel(String s) => const {
+        'COMPLETED': 'معتمد',
+        'DRAFT': 'مسودة',
+        'ORDER': 'أمر',
+        'PENDING': 'بانتظار الاستلام',
+        'RECEIVED': 'مستلم',
+        'CANCELLED': 'ملغى',
+        'REJECTED': 'مرفوض',
+      }[s] ??
+      s;
+
+  // ───────────────────────── أنواع الأصول ─────────────────────────
+
+  Widget _typesTab(BuildContext context) {
+    final c = context.imd;
+    final canEdit = Perm.of(context).has('assets', PermAction.edit);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text('الأنواع المضمَّنة', style: TextStyle(fontWeight: FontWeight.w700, color: c.text)),
+      const SizedBox(height: 6),
+      Wrap(spacing: 6, runSpacing: 6, children: [
+        for (final t in AssetType.all) ImdChip(AssetType.label(t), tone: ImdTone.code, icon: AssetType.icon(t)),
+      ]),
+      const SizedBox(height: 14),
+      Text('الأنواع المضافة', style: TextStyle(fontWeight: FontWeight.w700, color: c.text)),
+      const SizedBox(height: 6),
+      if (_custom.isEmpty)
+        Text('لا أنواع مضافة بعد.', style: TextStyle(color: c.muted))
+      else
+        Wrap(spacing: 6, runSpacing: 6, children: [
+          for (final t in _custom)
+            ImdChip(t, tone: ImdTone.info, icon: canEdit ? 'x' : null, onTap: !canEdit
+                ? null
+                : () async {
+                    await _repo.removeType(t);
+                    await _load();
+                  }),
+        ]),
+      if (canEdit) ...[
+        const SizedBox(height: 10),
+        Row(children: [
+          Expanded(child: ImdFld(controller: _newType, hint: 'نوعٌ جديد: أدوات نظافة، أجهزة اتصال…')),
+          const SizedBox(width: 8),
+          ImdButton(
+            label: 'إضافة',
+            icon: 'plus',
+            small: true,
+            onPressed: () async {
+              await _repo.addType(_newType.text);
+              _newType.clear();
+              await _load();
+            },
+          ),
+        ]),
+      ],
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_reg == null) return const ImdShimmerTable();
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdItabs(
+        value: _sub,
+        onChanged: (v) {
+          setState(() {
+            _sub = v;
+            _q.clear();
+          });
+          if (v == 'moves') _loadMoves();
+        },
+        tabs: const [
+          ImdTab('register', 'سجل الأصول', icon: 'package'),
+          ImdTab('custody', 'العهد لدى الجهات', icon: 'users'),
+          ImdTab('moves', 'حركات الأصول', icon: 'list'),
+          ImdTab('types', 'أنواع الأصول', icon: 'sliders'),
+        ],
+      ),
+      const SizedBox(height: 12),
+      switch (_sub) {
+        'custody' => _custodyTab(context),
+        'moves' => _movesTab(context),
+        'types' => _typesTab(context),
+        _ => _registerTab(context),
+      },
+    ]);
+  }
+}
+// ==================== END FILE: lib/features/catalog/asset_register_view.dart ====================
+
+// ==================== FILE: lib/features/catalog/asset_barcode_sheet.dart ====================
+import 'package:barcode/barcode.dart' as bc;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
+
+import '../../core/ui/imd_fonts.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../domain/assets.dart';
+
+/// بطاقة باركود الأصل: تُعرض وتُطبع وتُلصق عليه.
+///
+/// **لماذا باركود لا رمز QR:** الملصق يُلصق على جانب فرن أو خزان، ويُقرأ بماسح
+/// USB خطّي كالذي في المستودعات — وهو لا يقرأ QR. والباركود الخطي يُقرأ من
+/// مسافة أبعد على سطح منحنٍ.
+Future<void> showAssetBarcodeSheet(BuildContext context, Asset asset) {
+  final code = AssetRules.barcodeOf(id: asset.id, serialNumber: asset.serialNumber);
+  return showImdModal<void>(
+    context,
+    title: 'باركود: ${asset.name}',
+    icon: 'qr-code',
+    maxWidth: 460,
+    builder: (ctx) => Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
+          decoration: BoxDecoration(
+            color: ImdFixedColors.paper,
+            border: Border.all(color: ctx.imd.ring),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(children: [
+            Text(
+              asset.name,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF111111),
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              AssetType.label(asset.assetType),
+              style: const TextStyle(fontSize: 12, color: Color(0xFF666666)),
+            ),
+            const SizedBox(height: 14),
+            AssetBarcode(code: code),
+            const SizedBox(height: 6),
+            Text(
+              code,
+              textDirection: TextDirection.ltr,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 14,
+                letterSpacing: 2,
+                color: Color(0xFF111111),
+              ),
+            ),
+          ]),
+        ),
+        const SizedBox(height: 12),
+        ImdNote(asset.serialNumber.isEmpty
+            ? 'لا رقم تسلسلي لهذا الأصل، فالرمز مشتقّ من معرّفه ويبقى ثابتًا ما بقي. '
+                'أدخل الرقم التسلسلي إن وُجد على لوحة الصنع ليُطبع بدله.'
+            : 'الرمز هو الرقم التسلسلي نفسه المدوَّن على لوحة صنع الأصل.'),
+      ],
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إغلاق', onPressed: () => Navigator.of(ctx).pop()),
+      ImdButton(
+        label: 'طباعة الملصق',
+        icon: 'printer',
+        onPressed: () => printAssetLabel(asset),
+      ),
+    ],
+  );
+}
+
+/// رسم Code 128 على الشاشة.
+class AssetBarcode extends StatelessWidget {
+  const AssetBarcode({super.key, required this.code, this.width = 300, this.height = 74});
+
+  final String code;
+  final double width;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: width,
+        height: height,
+        child: CustomPaint(painter: _Code128Painter(code)),
+      );
+}
+
+class _Code128Painter extends CustomPainter {
+  const _Code128Painter(this.code);
+
+  final String code;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // الخلفية بيضاء دائمًا ولو كانت الواجهة داكنة: الماسح يقرأ التباين، وباركود
+    // أبيض على أسود لا يُقرأ بأكثر الأجهزة.
+    canvas.drawRect(Offset.zero & size, Paint()..color = ImdFixedColors.paper);
+    final paint = Paint()..color = const Color(0xFF000000);
+    try {
+      for (final e in bc.Barcode.code128().make(code, width: size.width, height: size.height)) {
+        if (e is bc.BarcodeBar && e.black) {
+          canvas.drawRect(Rect.fromLTWH(e.left, e.top, e.width, e.height), paint);
+        }
+      }
+    } catch (_) {
+      // رمز لا يقبله Code128 (محارف عربية مثلًا) — يبقى الإطار فارغًا والنص
+      // أسفله مقروءًا، فلا تنهار الشاشة.
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _Code128Painter old) => old.code != code;
+}
+
+/// ملصق بحجم بطاقة (٧×٤ سم) يُطبع ويُلصق على الأصل.
+Future<void> printAssetLabel(Asset asset) async {
+  final code = AssetRules.barcodeOf(id: asset.id, serialNumber: asset.serialNumber);
+  // الخط من أصول التطبيق لا من الإنترنت: النظام يعمل في مواقع بلا شبكة،
+  // و`PdfGoogleFonts` تُنزّل الخط عند أول طباعة فتفشل هناك بلا سبب ظاهر.
+  final family = ImdPrintFonts.of(ImdPrintFonts.defaultFamily);
+  final font = pw.Font.ttf(await rootBundle.load(family.regular));
+  final bold = pw.Font.ttf(await rootBundle.load(family.bold));
+  final doc = pw.Document();
+
+  doc.addPage(
+    pw.Page(
+      pageFormat: const PdfPageFormat(7 * PdfPageFormat.cm, 4 * PdfPageFormat.cm,
+          marginAll: 3 * PdfPageFormat.mm),
+      theme: pw.ThemeData.withFont(base: font, bold: bold),
+      textDirection: pw.TextDirection.rtl,
+      build: (context) => pw.Column(
+        mainAxisAlignment: pw.MainAxisAlignment.center,
+        children: [
+          pw.Text(asset.name,
+              textAlign: pw.TextAlign.center,
+              style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
+          pw.Text(AssetType.label(asset.assetType),
+              style: const pw.TextStyle(fontSize: 7, color: PdfColors.grey700)),
+          pw.SizedBox(height: 4),
+          pw.BarcodeWidget(
+            barcode: pw.Barcode.code128(),
+            data: code,
+            width: 5.4 * PdfPageFormat.cm,
+            height: 1.4 * PdfPageFormat.cm,
+            drawText: false,
+          ),
+          pw.SizedBox(height: 2),
+          pw.Text(code, style: const pw.TextStyle(fontSize: 8, letterSpacing: 1.2)),
+        ],
+      ),
+    ),
+  );
+  await Printing.layoutPdf(onLayout: (_) => doc.save());
+}
+// ==================== END FILE: lib/features/catalog/asset_barcode_sheet.dart ====================
+
+// ==================== FILE: lib/features/catalog/cylinders_view.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_icon.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/cylinders_repo.dart';
+import '../../domain/cylinders.dart';
+
+/// تبويب «الأسطوانات» في شاشة الأصول الثابتة: موقف كل صنف قابل للتعبئة —
+/// ممتلئة وفارغة وعند المورد في كل مستودع، وعُهد المطابخ والوحدات.
+///
+/// لا إدخال هنا: الموقف يُحسب من السندات نفسها (استلام، صرف، تحويل، مرتجع)،
+/// فلا سجل ثانٍ يُحدَّث يدويًا فيختلف عن الأرصدة.
+class CylindersView extends StatefulWidget {
+  const CylindersView({super.key});
+
+  @override
+  State<CylindersView> createState() => _CylindersViewState();
+}
+
+class _CylindersViewState extends State<CylindersView> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final CylindersRepo _repo = CylindersRepo(_db);
+
+  List<Item> _items = const [];
+  CylinderPosition? _pos;
+  String _itemId = '';
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final scope = Perm.of(context).scope;
+    final items = await _repo.items();
+    final pos = await _repo.position(scope: scope);
+    if (!mounted) return;
+    setState(() {
+      _items = items;
+      _pos = pos;
+      if (!items.any((i) => i.id == _itemId)) _itemId = items.isEmpty ? '' : items.first.id;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const ImdLd('⏳ جارٍ حساب موقف الأسطوانات…');
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      _CycleGuide(onRefresh: _load),
+      if (_items.isEmpty)
+        const ImdEmptyBox('لا أصناف قابلة للتعبئة بعد — عرّف «أسطوانة غاز» في «إدارة الأصناف» '
+            'وفعّل خيار «صنف قابل للتعبئة»، ثم سجّل شراءها من «استلام بضاعة».')
+      else
+        ..._position(context),
+    ]);
+  }
+
+  List<Widget> _position(BuildContext context) {
+    final pos = _pos!;
+    final total = pos.totalFor(_itemId);
+    final byWh = (pos.stock[_itemId] ?? const <String, CylStock>{}).entries.where((e) => e.value.total != 0 || e.value.inTransit != 0).toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    final holders = (pos.custody[_itemId] ?? const <String, CylCustody>{}).values.where((c) => c.count != 0).toList()
+      ..sort((a, b) => b.count.compareTo(a.count));
+    final custody = pos.custodyTotal(_itemId);
+
+    return [
+      if (_items.length > 1)
+        ImdICard(
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ImdFit(
+              width: 280,
+              child: ImdLabeled(
+                'الصنف',
+                ImdSelect<String>(
+                  items: [for (final i in _items) (i.id, i.code.isEmpty ? i.name : '${i.code} — ${i.name}')],
+                  value: _itemId,
+                  onChanged: (v) => setState(() => _itemId = v ?? _itemId),
+                ),
+                size: 11,
+              ),
+            ),
+          ),
+        ),
+      ImdKpis(children: [
+        ImdKpi(label: 'ممتلئة في المستودعات', value: nf(total.full)),
+        ImdKpi(label: 'فارغة في المستودعات', value: nf(total.empty)),
+        ImdKpi(label: 'عند المورد للتعبئة', value: nf(total.atRefill)),
+        ImdKpi(label: 'عهدة لدى الجهات', value: nf(custody)),
+        ImdKpi(
+          label: 'الإجمالي المملوك',
+          value: nf(total.total + total.inTransit + custody),
+          extra: total.inTransit > 0 ? ImdChip('منها ${nf(total.inTransit)} في الطريق', tone: ImdTone.pend) : null,
+        ),
+      ]),
+      if (total.unknown.abs() > 1e-9)
+        ImdNote(
+          '${nf(total.unknown)} أسطوانة حالتها غير مسجلة (رصيد افتتاحي أو تسوية جرد أو سندات قبل تتبع '
+          'الحالة). تصحّحها أول عملية استلام أو صرف بحالة محددة، أو جرد يُثبت الممتلئ والفارغ.',
+        ),
+      ImdGrid2(children: [
+        ImdPanel(
+          margin: EdgeInsets.zero,
+          title: 'في المستودعات',
+          icon: 'warehouse',
+          child: ImdTable(
+            columns: const [
+              ImdCol('المستودع'),
+              ImdCol('ممتلئة', numeric: true),
+              ImdCol('فارغة', numeric: true),
+              ImdCol('عند المورد', numeric: true),
+              ImdCol('غير مسجلة', numeric: true),
+              ImdCol('الرصيد', numeric: true),
+            ],
+            empty: 'لا أسطوانات في مستودعات نطاقك',
+            rows: [
+              for (final e in byWh)
+                [
+                  Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(e.key, style: const TextStyle(fontWeight: FontWeight.w700)),
+                    if (e.value.inTransit > 0)
+                      Text('${nf(e.value.inTransit)} محوّلة بانتظار الاستلام',
+                          style: TextStyle(fontSize: 11, color: context.imd.muted)),
+                  ]),
+                  Text(nf(e.value.full), style: const TextStyle(fontWeight: FontWeight.w900)),
+                  Text(nf(e.value.empty)),
+                  Text(e.value.atRefill == 0 ? '—' : nf(e.value.atRefill)),
+                  Text(e.value.unknown == 0 ? '—' : nf(e.value.unknown)),
+                  Text(nf(e.value.total), style: const TextStyle(fontWeight: FontWeight.w700)),
+                ],
+            ],
+          ),
+        ),
+        ImdPanel(
+          margin: EdgeInsets.zero,
+          title: 'العهد لدى المطابخ والوحدات',
+          icon: 'users',
+          child: ImdTable(
+            pageSize: 50,
+            columns: const [ImdCol('الجهة'), ImdCol('النوع'), ImdCol('العدد', numeric: true)],
+            empty: 'لا عهد قائمة — تُسجَّل من «صرف بضاعة» بعملية «تسليم عهدة»',
+            rows: [
+              for (final h in holders)
+                [
+                  Text(h.name.isEmpty ? '—' : h.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                  Text(switch (h.kind) {
+                    CylHolderKind.unit => 'وحدة مستفيدة',
+                    CylHolderKind.facility => 'مطبخ / فرن',
+                    CylHolderKind.other => 'جهة أخرى',
+                  }),
+                  h.count < 0
+                      // إرجاع أكثر مما سُلِّم: عهدة سُلِّمت قبل النظام أو إرجاعٌ لغير صاحبه.
+                      ? ImdChip('${nf(h.count)} — راجِع', tone: ImdTone.err)
+                      : Text(nf(h.count), style: const TextStyle(fontWeight: FontWeight.w900)),
+                ],
+            ],
+          ),
+        ),
+      ]),
+    ];
+  }
+}
+
+/// دليل مختصر: أيّ سند لأيّ مرحلة من دورة الأسطوانة.
+class _CycleGuide extends StatefulWidget {
+  const _CycleGuide({required this.onRefresh});
+
+  final VoidCallback onRefresh;
+
+  @override
+  State<_CycleGuide> createState() => _CycleGuideState();
+}
+
+class _CycleGuideState extends State<_CycleGuide> {
+  bool _open = false;
+
+  static const _steps = <(String, String, String)>[
+    ('التعريف', 'إدارة الأصناف', 'صنف واحد «أسطوانة غاز» مع تفعيل «صنف قابل للتعبئة» — لا يُسجَّل أصلًا ثابتًا.'),
+    ('الشراء', 'استلام بضاعة', '«شراء جديد — ممتلئة» أو «شراء جديد — فارغة»: تُضاف إلى عدد المستودع.'),
+    ('إلى مستودع آخر', 'تحويل مخزني', 'اختر حالتها (ممتلئة/فارغة): تنتقل إلى المستودع المستلم عند تأكيد الاستلام.'),
+    ('عهدة لمطبخ أو وحدة', 'صرف بضاعة', 'وجّه الصرف للمطبخ أو الوحدة واختر «تسليم عهدة — ممتلئة/فارغة»: تخرج من المستودع إلى عهدة الجهة.'),
+    ('الاستبدال', 'صرف بضاعة', '«استبدال»: الجهة تعيد فارغة وتأخذ ممتلئة — عهدتها وعدد المستودع ثابتان.'),
+    ('إلى المورد للتعبئة', 'صرف بضاعة', 'مستلم «جهة أخرى» باسم المورد و«إرسال الفارغة للمورد للتعبئة»: تبقى ملك المستودع.'),
+    ('العودة من التعبئة', 'استلام بضاعة', '«عودة من التعبئة»: تعود ممتلئة إلى المستودع نفسه، دون زيادة عددها.'),
+    ('إرجاع العهدة', 'المرتجعات', 'مرتجع من الوحدة مع حالة الأسطوانة: تُسقط من عهدتها وتعود للمستودع (والتالفة لا تعود للرصيد).'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.imd;
+    return ImdICard(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(
+            child: InkWell(
+              onTap: () => setState(() => _open = !_open),
+              child: Row(children: [
+                ImdIcon(_open ? 'chevron-down' : 'chevron-left', size: 14, color: c.accent),
+                const SizedBox(width: 6),
+                const Text('دورة الأسطوانة: أيّ سند لكل مرحلة', style: TextStyle(fontWeight: FontWeight.w700)),
+                const SizedBox(width: 8),
+                Text(_open ? 'إخفاء' : 'عرض', style: TextStyle(color: c.accent, fontWeight: FontWeight.w600)),
+              ]),
+            ),
+          ),
+          ImdButton.outline(label: 'تحديث', icon: 'refresh', small: true, onPressed: widget.onRefresh),
+        ]),
+        if (_open) ...[
+          const SizedBox(height: 10),
+          for (final (i, s) in _steps.indexed)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                ImdChip(nf(i + 1), tone: ImdTone.code),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text.rich(
+                    TextSpan(children: [
+                      TextSpan(text: '${s.$1} — ', style: const TextStyle(fontWeight: FontWeight.w700)),
+                      TextSpan(text: '«${s.$2}»: ', style: TextStyle(color: c.accent, fontWeight: FontWeight.w600)),
+                      TextSpan(text: s.$3),
+                    ]),
+                    style: const TextStyle(fontSize: 13, height: 1.6),
+                  ),
+                ),
+              ]),
+            ),
+        ],
+      ]),
+    );
+  }
+}
+// ==================== END FILE: lib/features/catalog/cylinders_view.dart ====================
+
+// ==================== FILE: lib/features/catalog/warehouse_dashboard_view.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_bulk.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/warehouse_limits_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/warehouse_limits.dart';
+import '../inventory/doc_kit.dart';
+
+/// لوحة المستودع: ما تحت حدّه الأدنى وما فوق أعلاه، ومنها تُضبط الحدود دفعةً.
+///
+/// كانت لوحةَ معسكرات، والمعسكر جهةٌ مستفيدة لا مكان تخزين: الرصيد الذي
+/// يُقارَن بالحد يقع في مستودع، ومن المستودع يُطلب التعويض. فصارت اللوحة
+/// حيث يقع الرصيد، تبويبًا داخل شاشة المستودعات لا شاشةً منفصلة يُبحث عنها.
+class WarehouseDashboardView extends StatefulWidget {
+  const WarehouseDashboardView({super.key, required this.warehouses});
+
+  final List<Warehouse> warehouses;
+
+  @override
+  State<WarehouseDashboardView> createState() => _WarehouseDashboardViewState();
+}
+
+/// سطر حدود قيد الإدخال.
+class _LimitDraft {
+  _LimitDraft({this.itemId = '', this.unit = '', double? min, double? max})
+      : min = TextEditingController(text: _num(min)),
+        max = TextEditingController(text: _num(max));
+
+  String itemId;
+
+  /// وحدة الإدخال — فارغة تعني وحدة الأساس.
+  String unit;
+  final TextEditingController min;
+  final TextEditingController max;
+
+  static String _num(double? v) =>
+      v == null || v == 0 ? '' : (v == v.roundToDouble() ? '${v.toInt()}' : '$v');
+
+  double get minV => double.tryParse(min.text.trim()) ?? 0;
+  double get maxV => double.tryParse(max.text.trim()) ?? 0;
+
+  void dispose() {
+    min.dispose();
+    max.dispose();
+  }
+}
+
+class _WarehouseDashboardViewState extends State<WarehouseDashboardView> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final WarehouseLimitsRepo _repo = WarehouseLimitsRepo(_db);
+
+  List<Item> _items = const [];
+  List<WarehouseLimitRow> _rows = const [];
+  final List<_LimitDraft> _drafts = [];
+
+  String _warehouse = '';
+  String _statusFilter = '';
+  bool _loading = true;
+  bool _busy = false;
+  bool _editing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _boot();
+  }
+
+  @override
+  void dispose() {
+    for (final d in _drafts) {
+      d.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _boot() async {
+    final items = await CatalogRepo(_db).items();
+    if (!mounted) return;
+    final main = widget.warehouses.where((w) => w.isMain).firstOrNull;
+    setState(() {
+      _items = items;
+      _warehouse = main?.name ?? (widget.warehouses.firstOrNull?.name ?? '');
+      _loading = false;
+    });
+    await _load();
+  }
+
+  Future<void> _load() async {
+    if (_warehouse.isEmpty) {
+      setState(() => _rows = const []);
+      return;
+    }
+    setState(() => _busy = true);
+    final rows = await _repo.dashboard(_warehouse);
+    if (!mounted) return;
+    setState(() {
+      _rows = rows;
+      _busy = false;
+    });
+  }
+
+  Item? _item(String id) => _items.where((i) => i.id == id).firstOrNull;
+
+  /// وحدات الصنف: وحدة الأساس أولًا ثم بقية وحدات التعامل.
+  List<ItemUnit> _unitsOf(String itemId) {
+    final it = _item(itemId);
+    if (it == null) return const [];
+    final units = unitsOfItem(it);
+    if (units.isEmpty) {
+      return [ItemUnit(name: it.baseUnit, factor: 1, isBase: true)];
+    }
+    return units;
+  }
+
+  double _factorOf(String itemId, String unit) {
+    final units = _unitsOf(itemId);
+    final match = units.where((u) => u.name == unit).firstOrNull;
+    return match?.factor ?? 1;
+  }
+
+  // ───────────────────────── الإدخال الجماعي
+
+  void _startEditing() {
+    for (final d in _drafts) {
+      d.dispose();
+    }
+    _drafts.clear();
+    // الحدود القائمة تُفتح للتعديل بالوحدة التي أُدخلت بها، لا بوحدة الأساس:
+    // من ضبط «٤ شوالات» يراها أربعة لا مئتين.
+    for (final r in _rows) {
+      _drafts.add(_LimitDraft(
+        itemId: r.limit.itemId,
+        unit: r.unitName,
+        min: r.min,
+        max: r.max,
+      ));
+    }
+    if (_drafts.isEmpty) _drafts.add(_LimitDraft());
+    setState(() => _editing = true);
+  }
+
+  void _cancelEditing() {
+    for (final d in _drafts) {
+      d.dispose();
+    }
+    _drafts.clear();
+    setState(() => _editing = false);
+  }
+
+  void _addRow() => setState(() => _drafts.add(_LimitDraft()));
+
+  void _removeRow(int i) => setState(() => _drafts.removeAt(i).dispose());
+
+  void _duplicateRow(int i) {
+    final src = _drafts[i];
+    setState(() => _drafts.insert(
+          i + 1,
+          _LimitDraft(unit: src.unit, min: src.minV, max: src.maxV),
+        ));
+  }
+
+  /// خطأ كل سطر على حدة — يُعرض تحته لا في رسالة واحدة أعلى الشاشة.
+  Map<int, String> get _rowErrors {
+    final out = <int, String>{};
+    final seen = <String, int>{};
+    for (var i = 0; i < _drafts.length; i++) {
+      final d = _drafts[i];
+      final error = WarehouseLimits.validate(
+          itemId: d.itemId, min: d.minV, max: d.maxV);
+      if (error != null) {
+        out[i] = error;
+        continue;
+      }
+      final first = seen[d.itemId];
+      if (first != null) {
+        out[i] = 'مكرر مع السطر ${first + 1} — ادمجهما';
+      } else {
+        seen[d.itemId] = i;
+      }
+    }
+    return out;
+  }
+
+  Future<void> _save() async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'stores', PermAction.edit)) return;
+    final errors = _rowErrors;
+    if (errors.isNotEmpty) {
+      showImdToast(context, '✖ راجع ${nf(errors.length)} سطرًا فيه خطأ',
+          error: true);
+      return;
+    }
+    final wh = widget.warehouses.where((w) => w.name == _warehouse).firstOrNull;
+    if (wh == null) return;
+
+    setState(() => _busy = true);
+    final res = await _repo.saveBatch(
+      warehouseId: wh.id,
+      warehouseName: wh.name,
+      rows: [
+        for (final d in _drafts)
+          LimitInput(
+            itemId: d.itemId,
+            itemName: _item(d.itemId)?.name ?? '',
+            unitName: d.unit.isEmpty ? (_item(d.itemId)?.baseUnit ?? '') : d.unit,
+            factor: _factorOf(d.itemId, d.unit),
+            min: d.minV,
+            max: d.maxV,
+          ),
+      ],
+      actor: context.read<AuthService>().currentUser?.email ?? '',
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showImdToast(context, res.ok ? '✔ حُفظ ${nf(res.saved)} حدًّا' : res.error,
+        error: !res.ok);
+    if (res.ok) {
+      _cancelEditing();
+      await _load();
+    }
+  }
+
+  Future<void> _delete(WarehouseLimitRow row) async {
+    if (!Perm.of(context).guard(context, 'stores', PermAction.delete)) return;
+    if (!await imdConfirm(context, 'حذف حد «${row.limit.itemName}»؟',
+        ok: 'حذف', danger: true)) {
+      return;
+    }
+    if (!mounted) return;
+    final res = await _repo.delete(row.limit.id,
+        actor: context.read<AuthService>().currentUser?.email ?? '');
+    if (!mounted) return;
+    showImdToast(context, res.ok ? '✔ حُذف الحد' : res.error, error: !res.ok);
+    if (res.ok) await _load();
+  }
+
+  // ───────────────────────── العرض
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const ImdLd('⏳ جارٍ التحميل…');
+    if (widget.warehouses.isEmpty) {
+      return const ImdEmptyBox('عرّف مستودعًا أولًا لتضبط حدوده');
+    }
+    final can = Perm.of(context).writable('stores');
+    final low = _rows.where((r) => r.status == LimitStatus.low).length;
+    final over = _rows.where((r) => r.status == LimitStatus.over).length;
+    final ok = _rows.where((r) => r.status == LimitStatus.ok).length;
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdKpis(large: true, children: [
+        ImdKpi(label: 'أصناف لها حدود', value: nf(_rows.length)),
+        ImdKpi(
+          label: 'تحت الأدنى',
+          value: nf(low),
+          extra: low == 0
+              ? null
+              : const ImdChip('يحتاج تعويضًا', tone: ImdTone.err),
+        ),
+        ImdKpi(
+          label: 'فوق الأعلى',
+          value: nf(over),
+          extra: over == 0
+              ? null
+              : const ImdChip('مخزون راكد', tone: ImdTone.pend),
+        ),
+        ImdKpi(label: 'ضمن الحدود', value: nf(ok)),
+      ]),
+      ImdICard(
+        child: ImdF2(children: [
+          ImdLabeled(
+            'المستودع',
+            ImdSelect<String>(
+              items: [
+                for (final w in widget.warehouses)
+                  (w.name, w.isMain ? '${w.name} — رئيسي' : w.name),
+              ],
+              value: _warehouse,
+              onChanged: (v) {
+                setState(() => _warehouse = v ?? '');
+                _cancelEditing();
+                _load();
+              },
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            'الحالة',
+            ImdSelect<String>(
+              items: const [
+                ('', 'الكل'),
+                ('low', 'تحت الأدنى'),
+                ('over', 'فوق الأعلى'),
+                ('ok', 'ضمن الحدود'),
+              ],
+              value: _statusFilter,
+              onChanged: (v) => setState(() => _statusFilter = v ?? ''),
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            ' ',
+            Wrap(spacing: 10, runSpacing: 8, children: [
+              ImdButton.outline(
+                  label: 'تحديث', icon: 'refresh', small: true, onPressed: _load),
+              if (can && !_editing)
+                ImdButton.outline(
+                  label: _rows.isEmpty ? 'ضبط الحدود' : 'تعديل الحدود دفعةً',
+                  icon: 'sliders',
+                  small: true,
+                  onPressed: _startEditing,
+                ),
+            ]),
+            size: 11,
+          ),
+        ]),
+      ),
+      if (_editing) _editor(),
+      ImdPanel(
+        title: 'حدود مخزون «$_warehouse»',
+        icon: 'package',
+        child: _busy ? const ImdLd('⏳ جارٍ الحساب…') : _table(can),
+      ),
+    ]);
+  }
+
+  Widget _editor() {
+    final errors = _rowErrors;
+    final ready = _drafts.length - errors.length;
+    return ImdPanel(
+      title: 'ضبط الحدود دفعةً — «$_warehouse»',
+      icon: 'sliders',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const ImdPrintTip(
+            'الحدّان يُكتبان بالوحدة التي تختارها لكل صنف — شوالًا أو كرتونًا '
+            'أو حبة — ويُحوّلان لوحدة الأساس عند الحفظ. فتضبط الحد كما تتعامل '
+            'به، وتُقارن الأرصدة بلغة واحدة. واترك حدًّا فارغًا إن لم ترد ضبطه.'),
+        const SizedBox(height: 12),
+        ImdBulkGrid(
+          columns: const [
+            ImdBulkCol('الصنف', flex: 5, hint: 'ابحث بالكود أو الاسم'),
+            ImdBulkCol('وحدة الإدخال', flex: 2),
+            ImdBulkCol('الحد الأدنى', flex: 2, hint: 'دونه يُنبَّه'),
+            ImdBulkCol('الحد الأعلى', flex: 2, hint: 'فوقه مخزون راكد'),
+            ImdBulkCol('الرصيد الآن', flex: 2),
+          ],
+          rows: [
+            for (var i = 0; i < _drafts.length; i++)
+              _draftRow(i, errors[i] ?? ''),
+          ],
+          onAdd: _addRow,
+          onRemove: _removeRow,
+          onDuplicate: _duplicateRow,
+          addLabel: 'إضافة صنف',
+          empty: 'أضف صنفًا لتضبط حدوده',
+          summary: [
+            ImdChip('السطور: ${nf(_drafts.length)}', tone: ImdTone.code),
+            if (errors.isEmpty)
+              ImdChip('جاهز للحفظ: ${nf(ready)}', tone: ImdTone.ok)
+            else
+              ImdChip('أخطاء: ${nf(errors.length)}', tone: ImdTone.err),
+          ],
+          actions: [
+            ImdButton(
+              label: 'حفظ الحدود',
+              icon: 'check',
+              small: true,
+              busy: _busy,
+              onPressed: errors.isEmpty && _drafts.isNotEmpty ? _save : null,
+            ),
+            ImdButton.outline(
+                label: 'إلغاء', icon: 'x', small: true, onPressed: _cancelEditing),
+          ],
+        ),
+      ]),
+    );
+  }
+
+  ImdBulkRow _draftRow(int i, String error) {
+    final d = _drafts[i];
+    final units = _unitsOf(d.itemId);
+    final current = _rows.where((r) => r.limit.itemId == d.itemId).firstOrNull;
+    final factor = _factorOf(d.itemId, d.unit);
+    final balance = current == null
+        ? null
+        : WarehouseLimits.fromBase(current.balanceBase, factor);
+
+    return ImdBulkRow(
+      error: error,
+      badge: d.itemId.isEmpty
+          ? null
+          : ImdChip(_item(d.itemId)?.code ?? '', tone: ImdTone.code),
+      cells: [
+        ImdItemPicker(
+          items: _items,
+          value: d.itemId,
+          labelOf: (it) => '${it.code} — ${it.name} (${it.baseUnit})',
+          onChanged: (v) => setState(() {
+            d.itemId = v;
+            // الوحدة تعود للأساس عند تبديل الصنف: وحدة صنفٍ آخر لا تعنيه.
+            d.unit = '';
+          }),
+        ),
+        ImdSelect<String>(
+          items: [
+            for (final u in units)
+              (u.name, u.isBase ? '${u.name} (أساس)' : '${u.name} ×${nf(u.factor)}'),
+          ],
+          value: units.any((u) => u.name == d.unit)
+              ? d.unit
+              : (units.firstOrNull?.name ?? ''),
+          onChanged: (v) => setState(() => d.unit = v ?? ''),
+        ),
+        ImdFld(
+            controller: d.min,
+            number: true,
+            hint: '—',
+            onChanged: (_) => setState(() {})),
+        ImdFld(
+            controller: d.max,
+            number: true,
+            hint: '—',
+            onChanged: (_) => setState(() {})),
+        ImdReadonlyField(
+          text: balance == null ? '—' : '${nf(balance)} ${d.unit.isEmpty ? (_item(d.itemId)?.baseUnit ?? '') : d.unit}',
+        ),
+      ],
+    );
+  }
+
+  Widget _table(bool can) {
+    final c = context.imd;
+    final rows = _rows.where((r) {
+      return switch (_statusFilter) {
+        'low' => r.status == LimitStatus.low,
+        'over' => r.status == LimitStatus.over,
+        'ok' => r.status == LimitStatus.ok,
+        _ => true,
+      };
+    }).toList();
+
+    return ImdTable(
+      empty: _rows.isEmpty
+          ? 'لا حدود مضبوطة في هذا المستودع — اضغط «ضبط الحدود»'
+          : 'لا صنف بهذه الحالة',
+      minWidth: 880,
+      columns: const [
+        ImdCol('الكود'),
+        ImdCol('الصنف'),
+        ImdCol('الوحدة'),
+        ImdCol('الأدنى', numeric: true),
+        ImdCol('الرصيد', numeric: true),
+        ImdCol('الأعلى', numeric: true),
+        ImdCol('الامتلاء'),
+        ImdCol('الحالة'),
+        ImdCol('الإجراء المطلوب'),
+        ImdCol('', center: true),
+      ],
+      pageSize: 50,
+      rows: [
+        for (final r in rows)
+          [
+            Text(r.item?.code ?? '—',
+                style: TextStyle(color: c.muted, fontSize: 12.5)),
+            Text(r.limit.itemName,
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            Text(r.unitName),
+            Text(r.limit.minStock > 0 ? nf(r.min) : '—'),
+            Text(nf(r.balance),
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: switch (r.status) {
+                    LimitStatus.low => c.danger,
+                    LimitStatus.over => c.warn,
+                    _ => c.text,
+                  },
+                )),
+            Text(r.limit.maxStock > 0 ? nf(r.max) : '—'),
+            _fillBar(r),
+            ImdChip(r.status.label, tone: _tone(r.status)),
+            // الرقم وحده لا يقول ماذا أفعل: «ينقصه ٨ شوالات» يقوله.
+            Text(
+              switch (r.status) {
+                LimitStatus.low => 'حوّل ${nf(r.shortfall)} ${r.unitName}',
+                LimitStatus.over => 'فائض ${nf(r.surplus)} ${r.unitName}',
+                _ => '—',
+              },
+              style: TextStyle(
+                  fontSize: 12.5,
+                  color: r.status == LimitStatus.low ? c.danger : c.muted),
+            ),
+            if (_canDel)
+              ImdIconButton(
+                  icon: 'trash',
+                  tooltip: 'حذف الحد',
+                  onPressed: () => _delete(r))
+            else
+              const SizedBox.shrink(),
+          ],
+      ],
+    );
+  }
+
+  /// شريط الامتلاء: الفرق بين «قارب الامتلاء» و«تجاوز» لا يظهر في رقم.
+  /// صلاحية الحذف وحدها: [Perm.writable] يصدق بالإضافة أو التعديل أو
+  /// الاعتماد، فكان زرُّ الحذف يظهر لمن لا يملك الحذف.
+  bool get _canDel => Perm.of(context).canDelete('stores');
+
+  Widget _fillBar(WarehouseLimitRow r) {
+    final c = context.imd;
+    final ratio = r.fillRatio;
+    if (ratio == null) {
+      return Text('—', style: TextStyle(color: c.muted));
+    }
+    final clamped = ratio.clamp(0.0, 1.0);
+    final color = switch (r.status) {
+      LimitStatus.low => c.danger,
+      LimitStatus.over => c.warn,
+      _ => c.success,
+    };
+    return SizedBox(
+      width: 96,
+      child: Row(children: [
+        Expanded(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              value: clamped,
+              minHeight: 7,
+              backgroundColor: c.subtle,
+              valueColor: AlwaysStoppedAnimation<Color>(color),
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text('${(ratio * 100).round()}%',
+            style: TextStyle(fontSize: 11, color: c.muted)),
+      ]),
+    );
+  }
+
+  static ImdTone _tone(LimitStatus s) => switch (s) {
+        LimitStatus.low => ImdTone.err,
+        LimitStatus.over => ImdTone.pend,
+        LimitStatus.ok => ImdTone.ok,
+        LimitStatus.none => ImdTone.off,
+      };
+}
+// ==================== END FILE: lib/features/catalog/warehouse_dashboard_view.dart ====================
+
+// ==================== FILE: lib/core/print/barcode128.dart ====================
+import 'package:flutter/material.dart';
+import '../ui/imd_tokens.dart';
+
+/// باركود Code 128-B — الجداول والمجموع الاختباري وفق المواصفة.
+class Barcode128 {
+  static const _p = [
+    '212222', '222122', '222221', '121223', '121322', '131222', '122213', '122312', '132212', '221213',
+    '221312', '231212', '112232', '122132', '122231', '113222', '123122', '123221', '223211', '221132',
+    '221231', '213212', '223112', '312131', '311222', '321122', '321221', '312212', '322112', '322211',
+    '212123', '212321', '232121', '111323', '131123', '131321', '112313', '132113', '132311', '211313',
+    '231113', '231311', '112133', '112331', '132131', '113123', '113321', '133121', '313121', '211331',
+    '231131', '213113', '213311', '213131', '311123', '311321', '331121', '312113', '312311', '332111',
+    '314111', '221411', '431111', '111224', '111422', '121124', '121421', '141122', '141221', '112214',
+    '112412', '122114', '122411', '142112', '142211', '241211', '221114', '413111', '241112', '134111',
+    '111242', '121142', '121241', '114212', '124112', '124211', '411212', '421112', '421211', '212141',
+    '214121', '412121', '111143', '111341', '131141', '114113', '114311', '411113', '411311', '113141',
+    '114131', '311141', '411131', '211412', '211214', '211232',
+  ];
+  static const _stop = '2331112';
+
+  /// عرض كل وحدة (شريط/فراغ بالتناوب) بدءًا بشريط.
+  static List<int> modules(String text) {
+    final vals = <int>[104];
+    var sum = 104;
+    for (var i = 0; i < text.length; i++) {
+      final v = text.codeUnitAt(i) - 32;
+      vals.add(v);
+      sum += v * (i + 1);
+    }
+    vals.add(sum % 103);
+    final bars = StringBuffer();
+    for (final v in vals) {
+      bars.write((v >= 0 && v < _p.length) ? _p[v] : _p[0]);
+    }
+    bars.write(_stop);
+    return bars.toString().split('').map(int.parse).toList();
+  }
+}
+
+/// رسم الباركود: viewBox بعرض مجموع الوحدات × 74، أشرطة بارتفاع 60 والنص أسفلها.
+class Barcode128View extends StatelessWidget {
+  const Barcode128View(this.value, {super.key, this.width = 170, this.height = 70});
+
+  final String value;
+  final double width;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: width,
+      height: height,
+      child: CustomPaint(painter: _BarcodePainter(value)),
+    );
+  }
+}
+
+class _BarcodePainter extends CustomPainter {
+  _BarcodePainter(this.value);
+  final String value;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final mods = Barcode128.modules(value);
+    final total = mods.fold<int>(0, (a, b) => a + b).toDouble();
+    // preserveAspectRatio الافتراضي (xMidYMid meet)
+    final scale = (size.width / total) < (size.height / 74) ? size.width / total : size.height / 74;
+    final dx = (size.width - total * scale) / 2;
+    final dy = (size.height - 74 * scale) / 2;
+    canvas.save();
+    canvas.translate(dx, dy);
+    canvas.scale(scale);
+    canvas.drawRect(Rect.fromLTWH(0, 0, total, 74), Paint()..color = ImdFixedColors.paper);
+    final black = Paint()..color = ImdFixedColors.ink;
+    var x = 0.0;
+    var bar = true;
+    for (final w in mods) {
+      if (bar && w > 0) canvas.drawRect(Rect.fromLTWH(x, 0, w.toDouble(), 60), black);
+      x += w;
+      bar = !bar;
+    }
+    final tp = TextPainter(
+      text: TextSpan(text: value, style: const TextStyle(fontSize: 9, color: ImdFixedColors.ink, fontFamily: 'monospace')),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, Offset(total / 2 - tp.width / 2, 72 - tp.height + 2));
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _BarcodePainter old) => old.value != value;
+}
+// ==================== END FILE: lib/core/print/barcode128.dart ====================
+
+// ==================== FILE: lib/core/print/barcode_labels.dart ====================
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'print_preview.dart';
+
+import '../ui/imd_format.dart';
+import '../ui/imd_tokens.dart';
+import '../ui/imd_widgets.dart';
+import 'barcode128.dart';
+
+typedef BarcodeLabel = ({String name, String code, String barcode});
+
+/// حجم ملصق الباركود بالمليمتر. **محلي لكل جهاز** (SharedPreferences): الطابعة
+/// ولفّة الملصقات تخصّان الجهاز، فلا يُزامَن.
+class LabelSize {
+  const LabelSize(this.widthMm, this.heightMm);
+
+  final double widthMm;
+  final double heightMm;
+
+  static const prefsKey = 'imdad.labelSize';
+  static const defaults = LabelSize(35, 25);
+  static const presets = [LabelSize(35, 25), LabelSize(50, 30), LabelSize(60, 40)];
+
+  /// حدود «مخصص» المقبولة.
+  static const double minMm = 15;
+  static const double maxMm = 200;
+
+  bool get isPreset => presets.contains(this);
+
+  String get label => '${mm(widthMm)}×${mm(heightMm)} مم';
+  static String mm(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+  static bool valid(double w, double h) => w >= minMm && w <= maxMm && h >= minMm && h <= maxMm;
+
+  static Future<LabelSize> load() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final parts = (prefs.getString(prefsKey) ?? '').split('x');
+      if (parts.length == 2) {
+        final w = double.tryParse(parts[0]), h = double.tryParse(parts[1]);
+        if (w != null && h != null && valid(w, h)) return LabelSize(w, h);
+      }
+    } catch (_) {
+      // تفضيل محلي تالف أو غير متاح ⇒ الافتراضي.
+    }
+    return defaults;
+  }
+
+  static Future<void> save(LabelSize s) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(prefsKey, '${s.widthMm}x${s.heightMm}');
+  }
+
+  PdfPageFormat get pageFormat =>
+      PdfPageFormat(widthMm * PdfPageFormat.mm, heightMm * PdfPageFormat.mm, marginAll: 1.5 * PdfPageFormat.mm);
+
+  @override
+  bool operator ==(Object other) => other is LabelSize && other.widthMm == widthMm && other.heightMm == heightMm;
+
+  @override
+  int get hashCode => Object.hash(widthMm, heightMm);
+}
+
+/// ورقة ملصقات الباركود: شريط (طباعة، إغلاق، عدد الملصقات) ثم معاينة بشبكة 3 أعمدة.
+/// الطباعة نفسها صفحةٌ لكل ملصق بحجم [LabelSize] المحفوظ على الجهاز.
+class BarcodeLabelsSheet extends StatelessWidget {
+  const BarcodeLabelsSheet({super.key, required this.labels});
+
+  final List<BarcodeLabel> labels;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFFF1F5F2),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  ImdButton(label: 'طباعة (حفظ PDF)', icon: 'printer', onPressed: () => printLabels(labels)),
+                  ImdButton.outline(label: 'إغلاق', onPressed: () => Navigator.of(context).pop()),
+                  ImdChip('${nf(labels.length)} ملصق', tone: ImdTone.code),
+                ]),
+              ),
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 800),
+                  child: LayoutBuilder(builder: (context, cons) {
+                    final w = (cons.maxWidth - 12) / 3;
+                    return Wrap(spacing: 6, runSpacing: 6, children: [
+                      for (final l in labels) SizedBox(width: w, child: _Label(l)),
+                    ]);
+                  }),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  static pw.Font? _font;
+  static pw.Font? _bold;
+
+  /// صفحة PDF لكل ملصق بحجم [size] (طابعات لفّات الملصقات)، لا شبكة على A4.
+  static Future<Uint8List> buildPdf(List<BarcodeLabel> labels, {LabelSize size = LabelSize.defaults}) async {
+    _font ??= pw.Font.ttf(await rootBundle.load('assets/fonts/IBMPlexSansArabic-Regular.ttf'));
+    _bold ??= pw.Font.ttf(await rootBundle.load('assets/fonts/IBMPlexSansArabic-Bold.ttf'));
+    final doc = pw.Document(theme: pw.ThemeData.withFont(base: _font!, bold: _bold!));
+    final format = size.pageFormat;
+    for (final l in labels) {
+      doc.addPage(pw.Page(
+        pageFormat: format,
+        textDirection: pw.TextDirection.rtl,
+        build: (_) => _pdfLabel(l, format.availableWidth, format.availableHeight),
+      ));
+    }
+    return doc.save();
+  }
+
+  /// محتوى الملصق مقيسًا على مساحته: الاسم، الكود، الأشرطة، ثم أرقام الباركود.
+  static pw.Widget _pdfLabel(BarcodeLabel l, double w, double h) {
+    final mods = Barcode128.modules(l.barcode);
+    final total = mods.fold<int>(0, (a, b) => a + b).toDouble();
+    final fName = (h * 0.13).clamp(5.0, 11.0);
+    final fCode = (h * 0.10).clamp(4.5, 9.0);
+    final fDigits = (h * 0.10).clamp(4.5, 8.0);
+    final barH = (h - (fName + fCode + fDigits) * 1.35).clamp(8.0, h);
+    return pw.Column(mainAxisAlignment: pw.MainAxisAlignment.center, children: [
+      pw.Text(l.name,
+          maxLines: 1,
+          style: pw.TextStyle(fontSize: fName, fontWeight: pw.FontWeight.bold),
+          textAlign: pw.TextAlign.center),
+      pw.Text('كود: ${l.code}', maxLines: 1, style: pw.TextStyle(fontSize: fCode, color: const PdfColor.fromInt(0xFF555555))),
+      pw.SizedBox(
+        width: w,
+        height: barH,
+        child: pw.CustomPaint(
+          size: PdfPoint(w, barH),
+          painter: (canvas, sz) {
+            final s = sz.x / total;
+            var x = 0.0;
+            var bar = true;
+            canvas.setFillColor(PdfColors.black);
+            for (final m in mods) {
+              if (bar && m > 0) canvas.drawRect(x * s, 0, m * s, sz.y);
+              x += m;
+              bar = !bar;
+            }
+            canvas.fillPath();
+          },
+        ),
+      ),
+      pw.Text(l.barcode, style: pw.TextStyle(fontSize: fDigits), textDirection: pw.TextDirection.ltr),
+    ]);
+  }
+
+  static Future<void> printLabels(List<BarcodeLabel> labels) async {
+    final bytes = await buildPdf(labels, size: await LabelSize.load());
+    await showPrintPreview(bytes, name: 'ملصقات الباركود');
+  }
+}
+
+/// ملصقٌ واحد في الورقة: الرمز الشريطي فوق نصّه.
+class _Label extends StatelessWidget {
+  const _Label(this.l);
+  final BarcodeLabel l;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      decoration: BoxDecoration(
+        color: ImdFixedColors.paper,
+        border: Border.all(color: const Color(0xFFBBBBBB)),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(children: [
+        Text(l.name,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: ImdFixedColors.ink, fontFamily: ImdSizes.font)),
+        Text('كود: ${l.code}', style: const TextStyle(fontSize: 9, color: Color(0xFF555555))),
+        Barcode128View(l.barcode),
+      ]),
+    );
+  }
+}
+// ==================== END FILE: lib/core/print/barcode_labels.dart ====================

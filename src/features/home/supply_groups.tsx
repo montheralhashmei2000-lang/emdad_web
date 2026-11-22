@@ -1,13 +1,15 @@
 import { ImdShellTab, ImdTabsShell } from '../../core/ui/imd_tabs_shell';
+import { AssetsScreen } from '../catalog/assets_screen';
 import { ItemsScreen } from '../catalog/items_screen';
 import { KitchensScreen } from '../catalog/kitchens_screen';
 import { SuppliersScreen } from '../catalog/suppliers_screen';
 import { UnitsScreen } from '../catalog/units_screen';
 import { WarehousesScreen } from '../catalog/warehouses_screen';
+import { IssueScreen } from '../inventory/issue_screen';
+import { ReceiveScreen } from '../inventory/receive_screen';
 import {
   ActivityIntelScreen,
   ActualEntitlementScreen,
-  AssetsScreen,
   AuditScreen,
   BalancesScreen,
   CampLedgerScreen,
@@ -16,12 +18,10 @@ import {
   DestructionScreen,
   ExecutiveCmdScreen,
   HealthOpsScreen,
-  IssueScreen,
   OpeningScreen,
   PendingScreen,
   RationOrderScreen,
   RatiosScreen,
-  ReceiveScreen,
   ReportsCenterScreen,
   ReturnsScreen,
   SensitiveOpsScreen,

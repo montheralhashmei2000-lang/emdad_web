@@ -13,7 +13,6 @@ import {
 import { Value } from '../db/sqlite_driver';
 import { AuditRepo } from './audit_repo';
 import { CatalogRepo } from './catalog_repo';
-// MISSING: lib/data/repos/movements_repo.dart (المرحلة 9)
 import { MovementsRepo } from './movements_repo';
 
 function compareStrings(a: string, b: string): number {
@@ -201,7 +200,6 @@ export class WarehouseLimitsRepo {
       id.length === 0 ? [] : all.filter((l) => l.warehouseId === id);
     if (mine.length === 0) return [];
 
-    // MISSING: lib/data/repos/movements_repo.dart (المرحلة 9)
     const balances = await new MovementsRepo(this.db).balances({
       warehouse: warehouseName.trim(),
     });

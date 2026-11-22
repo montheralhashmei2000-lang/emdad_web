@@ -1,0 +1,12 @@
+// MISSING: lib/domain/print_forms.dart (المرحلة 18)
+// بديل صوري أدنى لمعرّفات نماذج الطباعة دون اختراع نماذج أو إعدادات.
+
+export class PrintForms {
+  private constructor() {}
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly assetRegister = 'assetRegister';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly assetCustody = 'assetCustody';
+}

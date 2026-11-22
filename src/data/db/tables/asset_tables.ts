@@ -147,3 +147,37 @@ export class AssetAssignmentsTable extends DriftTable<AssetAssignment> {
     return [this.id];
   }
 }
+
+export interface AssetAssignmentsCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  assetId?: CompanionInput<string>;
+  assetName?: CompanionInput<string>;
+  beneficiaryUnitId?: CompanionInput<string>;
+  beneficiaryUnitName?: CompanionInput<string>;
+  assignedDate?: CompanionInput<string>;
+  returnedDate?: CompanionInput<string>;
+  assignedTo?: CompanionInput<string>;
+  facilityId?: CompanionInput<string>;
+  facilityName?: CompanionInput<string>;
+  notes?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+}
+
+export interface AssetAssignmentsCompanionInsert extends AssetAssignmentsCompanionFields {
+  id: CompanionInput<string>;
+  assetId: CompanionInput<string>;
+}
+
+export function AssetAssignmentsCompanion(
+  data: AssetAssignmentsCompanionFields,
+): AssetAssignmentsCompanionFields {
+  return data;
+}
+
+AssetAssignmentsCompanion.insert = function insert(
+  data: AssetAssignmentsCompanionInsert,
+): AssetAssignmentsCompanionInsert {
+  return data;
+};
+

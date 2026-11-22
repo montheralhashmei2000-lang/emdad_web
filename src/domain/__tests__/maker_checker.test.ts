@@ -44,24 +44,21 @@ describe('maker_checker_test', () => {
   });
 
   describe('في المستودعات', () => {
-    // MISSING: lib/data/repos/movements_repo.dart
     // MISSING: lib/data/repos/destructions_repo.dart
     // MISSING: lib/domain/destruction.dart
     it.skip('محضر الإتلاف: لا يُحرَّر ويُعتمد بيدٍ واحدة، ويعتمده آخر', () => {
-      // يعتمد على MovementsRepo وDestructionsRepo وDestructionStatus/DestructionBlocked (المرحلتان 9 و10).
+      // يعتمد على DestructionsRepo وDestructionStatus/DestructionBlocked (المرحلة 11).
     });
 
-    // MISSING: lib/data/repos/movements_repo.dart
     // MISSING: lib/data/repos/destructions_repo.dart
     // MISSING: lib/domain/destruction.dart
     it.skip('محضر الإتلاف: المدير يحرّر ويعتمد بنفسه', () => {
-      // يعتمد على MovementsRepo وDestructionsRepo (المرحلتان 9 و10).
+      // يعتمد على DestructionsRepo (المرحلة 11).
     });
 
-    // MISSING: lib/data/repos/movements_repo.dart
     // MISSING: lib/data/repos/stocktake_repo.dart
     it.skip('تسوية الجرد: من فتح الأمر لا يعتمدها', () => {
-      // يعتمد على MovementsRepo وStocktakeRepo (المرحلتان 9 و11).
+      // يعتمد على StocktakeRepo (المرحلة 11).
     });
   });
 });

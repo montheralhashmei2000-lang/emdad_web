@@ -1,0 +1,1028 @@
+// المرحلة 8 — البيانات الأساسية (٢): الأصول الثابتة والأسطوانات — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 4
+// فهرس الملفات:
+//   - test/cylinders_test.dart (223 سطر)
+//   - test/cylinder_stock_test.dart (150 سطر)
+//   - test/assets_ration_test.dart (490 سطر)
+//   - test/asset_issue_mode_test.dart (149 سطر)
+
+
+// ==================== FILE: test/cylinders_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/cylinders_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/domain/cylinders.dart';
+
+/// دورة الأسطوانة كاملة كما تجري في الميدان، عبر دوال الحفظ الحقيقية: شراء،
+/// تحويل لمستودع فرعي، عهدة لمطبخ ولوحدة، استبدال، إرسال للتعبئة وعودتها،
+/// استهلاك داخلي، وإرجاع عهدة. في كل خطوة يجب أن يطابق مجموعُ حالات المستودع
+/// رصيدَه في دفتر الأرصدة.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo mv;
+  late String gas;
+
+  const main = 'الرئيسي';
+  const branch = 'الفرعي';
+
+  setUp(() async {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    mv = MovementsRepo(db);
+    final catalog = CatalogRepo(db);
+    await catalog.saveWarehouse(code: 'W1', name: main);
+    await catalog.saveWarehouse(code: 'W2', name: branch);
+    gas = await catalog.saveItem(
+      code: 'G1',
+      name: 'أسطوانة غاز',
+      baseUnit: 'أسطوانة',
+      units: const [ItemUnit(name: 'أسطوانة', factor: 1, isBase: true)],
+      isRefillable: true,
+    );
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(id: 'u1', name: 'السرية الأولى'));
+    await db.into(db.facilities).insert(FacilitiesCompanion.insert(id: 'k1', name: 'مطبخ الفرعي'));
+  });
+
+  tearDown(() => db.close());
+
+  DocLineInput line(double qty, String action) => DocLineInput(
+      itemId: gas, itemCode: 'G1', itemName: 'أسطوانة غاز', unitName: 'أسطوانة', factor: 1, qty: qty, cylinderAction: action);
+
+  Future<void> ok(Future<SaveResult> f) async {
+    final r = await f;
+    expect(r.ok, isTrue, reason: r.error);
+  }
+
+  Future<CylStock> at(String wh) async => (await CylindersRepo(db).position()).stock[gas]?[wh] ?? CylStock();
+
+  Future<double> custody(String key) async =>
+      (await CylindersRepo(db).position()).custody[gas]?[key]?.count ?? 0;
+
+  /// مجموع الحالات = رصيد دفتر الأرصدة، في كل مستودع.
+  Future<void> consistent() async {
+    for (final wh in [main, branch]) {
+      expect((await at(wh)).total, await mv.balanceOf(gas, warehouse: wh), reason: 'مستودع $wh');
+    }
+  }
+
+  test('الدورة الكاملة', () async {
+    // ١) شراء ١٠ ممتلئة و٥ فارغة للرئيسي.
+    await ok(mv.saveReceipt(warehouse: main, supplier: 'شركة الغاز', date: '2026-09-01', lines: [
+      line(10, CylAction.receiveFull),
+      line(5, CylAction.receiveEmpty),
+    ]));
+    var s = await at(main);
+    expect((s.full, s.empty), (10, 5));
+    await consistent();
+
+    // ٢) تحويل ٤ ممتلئة للفرعي: معلّقة ثم مستلمة.
+    final tr = await mv.saveTransfer(
+        fromWarehouse: main, toWarehouse: branch, date: '2026-09-02', lines: [line(4, CylAction.transferFull)]);
+    expect(tr.ok, isTrue, reason: tr.error);
+    s = await at(main);
+    expect((s.full, s.inTransit), (6, 4));
+    await mv.receiveTransfer(tr.refNo);
+    expect((await at(branch)).full, 4);
+    await consistent();
+
+    // ٣) الفرعي يسلّم مطبخه ٢ ممتلئة عهدة.
+    await ok(mv.saveIssue(
+        warehouse: branch,
+        recipientDisplay: 'مطبخ الفرعي',
+        date: '2026-09-03',
+        targetType: 1,
+        facilityId: 'k1',
+        lines: [line(2, CylAction.issueFull)]));
+    expect((await at(branch)).full, 2);
+    expect(await custody('facility:k1'), 2);
+
+    // ٤) الرئيسي يسلّم السرية ٣ ممتلئة عهدة.
+    await ok(mv.saveIssue(
+        warehouse: main,
+        recipientDisplay: 'السرية الأولى',
+        date: '2026-09-03',
+        unitId: 'u1',
+        lines: [line(3, CylAction.issueFull)]));
+    expect(await custody('unit:u1'), 3);
+    await consistent();
+
+    // ٥) السرية تستبدل ٢: تعيد فارغتين وتأخذ ممتلئتين — عهدتها لا تتغير.
+    await ok(mv.saveIssue(
+        warehouse: main,
+        recipientDisplay: 'السرية الأولى',
+        date: '2026-09-10',
+        unitId: 'u1',
+        lines: [line(2, CylAction.exchange)]));
+    s = await at(main);
+    expect((s.full, s.empty), (1, 7));
+    expect(await custody('unit:u1'), 3);
+    await consistent();
+
+    // ٦) إرسال ٦ فارغة للمورد للتعبئة ثم عودتها ممتلئة.
+    await ok(mv.saveIssue(
+        warehouse: main,
+        recipientDisplay: 'شركة الغاز',
+        date: '2026-09-11',
+        targetType: 2,
+        lines: [line(6, CylAction.sendRefill)]));
+    s = await at(main);
+    expect((s.empty, s.atRefill), (1, 6));
+    expect(await mv.balanceOf(gas, warehouse: main), 8, reason: 'عند المورد وما زالت ملك المستودع');
+    await ok(mv.saveReceipt(
+        warehouse: main, supplier: 'شركة الغاز', date: '2026-09-12', lines: [line(6, CylAction.refill)]));
+    s = await at(main);
+    expect((s.full, s.empty, s.atRefill), (7, 1, 0));
+    await consistent();
+
+    // ٧) استهلاك داخلي (صرف نهائي): تخرج أسطوانة من الرصيد.
+    await ok(mv.saveIssue(
+        warehouse: main,
+        recipientDisplay: 'مطبخ المستودع',
+        date: '2026-09-13',
+        targetType: 2,
+        lines: [line(1, CylAction.consume)]));
+    s = await at(main);
+    expect((s.full, s.empty), (6, 1));
+    expect(await mv.balanceOf(gas, warehouse: main), 7);
+
+    // ٨) السرية ترجع أسطوانة فارغة من عهدتها.
+    await ok(mv.saveReturn(
+        warehouse: main,
+        party: 'السرية الأولى',
+        beneficiaryUnitId: 'u1',
+        beneficiaryUnitName: 'السرية الأولى',
+        date: '2026-09-14',
+        lines: [line(1, CylAction.returnEmpty)]));
+    expect((await at(main)).empty, 2);
+    expect(await custody('unit:u1'), 2);
+    await consistent();
+
+    // الموقف الإجمالي: ٨ + ٢ في المستودعين، و٤ عهدة = ١٥ اشتُريت − ١ استُهلكت.
+    final p = await CylindersRepo(db).position();
+    expect(p.totalFor(gas).total + p.custodyTotal(gas), 14);
+  });
+
+  test('الإرجاع التالف يُسقط من العهدة ولا يدخل الرصيد', () async {
+    await ok(mv.saveReceipt(
+        warehouse: main, supplier: 'م', date: '2026-09-01', lines: [line(3, CylAction.receiveFull)]));
+    await ok(mv.saveIssue(
+        warehouse: main, recipientDisplay: 'السرية الأولى', date: '2026-09-02', unitId: 'u1', lines: [line(3, CylAction.issueFull)]));
+    await ok(mv.saveReturn(
+        warehouse: main,
+        party: 'السرية الأولى',
+        beneficiaryUnitId: 'u1',
+        condition: 'تالفة',
+        date: '2026-09-03',
+        lines: [line(1, CylAction.returnEmpty)]));
+    expect(await custody('unit:u1'), 2);
+    expect((await at(main)).total, 0);
+    await consistent();
+  });
+
+  group('بيانات ما قبل تتبع الحالة', () {
+    test('الافتتاحي بلا حالة، والصرف منه يُؤخذ من غير المسجّلة', () {
+      final p = CylinderPosition.from(const [
+        CylMove(kind: CylMoveKind.opening, itemId: 'g', warehouse: 'W', qty: 10),
+        CylMove(kind: CylMoveKind.receipt, itemId: 'g', warehouse: 'W', qty: 2, action: CylAction.receiveFull),
+        CylMove(kind: CylMoveKind.issue, itemId: 'g', warehouse: 'W', qty: 5, action: CylAction.issueFull),
+      ]);
+      final s = p.stock['g']!['W']!;
+      expect((s.full, s.unknown, s.total), (0, 7, 7));
+    });
+
+    test('عودة من التعبئة بلا إرسال مسجّل تحوّل الفارغة', () {
+      final p = CylinderPosition.from(const [
+        CylMove(kind: CylMoveKind.receipt, itemId: 'g', warehouse: 'W', qty: 4, action: CylAction.receiveEmpty),
+        CylMove(kind: CylMoveKind.receipt, itemId: 'g', warehouse: 'W', qty: 3, action: CylAction.refill),
+      ]);
+      final s = p.stock['g']!['W']!;
+      expect((s.full, s.empty, s.total), (3, 1, 4));
+    });
+
+    test('المسودات والملغى لا تُحسب', () {
+      final p = CylinderPosition.from(const [
+        CylMove(kind: CylMoveKind.receipt, itemId: 'g', warehouse: 'W', qty: 4, action: CylAction.receiveFull),
+        CylMove(
+            kind: CylMoveKind.issue, itemId: 'g', warehouse: 'W', qty: 2, action: CylAction.issueFull, status: 'DRAFT'),
+      ]);
+      expect(p.stock['g']!['W']!.full, 4);
+    });
+  });
+
+  test('نطاق المستخدم يحصر المستودعات المعروضة', () async {
+    await ok(mv.saveReceipt(warehouse: main, supplier: 'م', date: '2026-09-01', lines: [line(3, CylAction.receiveFull)]));
+    await ok(mv.saveReceipt(warehouse: branch, supplier: 'م', date: '2026-09-01', lines: [line(2, CylAction.receiveFull)]));
+    final p = await CylindersRepo(db).position(scope: [branch]);
+    expect(p.stock[gas]!.keys, [branch]);
+  });
+
+  test('الأعمدة الجديدة تُحفظ في التحويل والمرتجع', () async {
+    await ok(mv.saveReceipt(warehouse: main, supplier: 'م', date: '2026-09-01', lines: [line(3, CylAction.receiveEmpty)]));
+    await ok(mv.saveTransfer(
+        fromWarehouse: main, toWarehouse: branch, date: '2026-09-02', lines: [line(1, CylAction.transferEmpty)]));
+    expect((await db.select(db.transfers).getSingle()).cylinderAction, CylAction.transferEmpty);
+    await db.into(db.returns).insert(ReturnsCompanion.insert(id: 'x', cylinderAction: const Value('RETURN_FULL')));
+    expect((await db.select(db.returns).getSingle()).cylinderAction, 'RETURN_FULL');
+  });
+}
+// ==================== END FILE: test/cylinders_test.dart ====================
+
+// ==================== FILE: test/cylinder_stock_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+
+/// الأسطوانة أصل ثابت: تدخل جديدة مرة واحدة، وما بعدها تعبئة أو استبدال —
+/// الأسطوانة نفسها تخرج فارغة وتعود ممتلئة فلا يتغيّر عددها في المستودع.
+///
+/// كان دفتر الأرصدة يتجاهل نوع العملية كليًا فيضيف كل توريد إلى الرصيد، فينتفخ
+/// عدد الأسطوانات مع كل تعبئة. هذه الاختبارات تحرس القاعدة الجديدة.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo mv;
+  late CatalogRepo catalog;
+  late String gas;
+  late String rice;
+
+  setUp(() async {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    mv = MovementsRepo(db);
+    catalog = CatalogRepo(db);
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    gas = await catalog.saveItem(
+      code: 'G1',
+      name: 'أسطوانة غاز',
+      baseUnit: 'أسطوانة',
+      units: const [ItemUnit(name: 'أسطوانة', factor: 1, isBase: true)],
+      isRefillable: true,
+    );
+    rice = await catalog.saveItem(
+      code: 'R1',
+      name: 'أرز',
+      baseUnit: 'كجم',
+      units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+    );
+  });
+
+  tearDown(() => db.close());
+
+  DocLineInput line(String id, String code, String name, String unit, double qty,
+          {String cy = ''}) =>
+      DocLineInput(
+        itemId: id,
+        itemCode: code,
+        itemName: name,
+        unitName: unit,
+        factor: 1,
+        qty: qty,
+        cylinderAction: cy,
+      );
+
+  Future<void> receive(double qty, {String cy = ''}) => mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'شركة الغاز',
+        date: '2026-09-20',
+        lines: [line(gas, 'G1', 'أسطوانة غاز', 'أسطوانة', qty, cy: cy)],
+      );
+
+  Future<void> issue(double qty, {String cy = ''}) => mv.saveIssue(
+        warehouse: 'الرئيسي',
+        recipientDisplay: 'سرية الإسناد',
+        date: '2026-09-20',
+        lines: [line(gas, 'G1', 'أسطوانة غاز', 'أسطوانة', qty, cy: cy)],
+      );
+
+  Future<double> balance() async => (await mv.balances(warehouse: 'الرئيسي'))[gas] ?? 0;
+
+  group('الأسطوانات أصول ثابتة', () {
+    test('التوريد الجديد وحده يزيد العدد، والتعبئة لا تزيده', () async {
+      await receive(50, cy: 'RECEIVE_FULL');
+      expect(await balance(), 50);
+
+      // ثلاث عمليات تعبئة متتالية — العدد يجب أن يبقى ٥٠.
+      await receive(20, cy: 'REFILL');
+      await receive(20, cy: 'REFILL');
+      await receive(10, cy: 'REFILL');
+
+      expect(await balance(), 50, reason: 'التعبئة تُعيد أسطوانات موجودة أصلًا');
+    });
+
+    test('توريد أسطوانات فارغة جديدة يزيد العدد', () async {
+      await receive(30, cy: 'RECEIVE_FULL');
+      await receive(5, cy: 'RECEIVE_EMPTY');
+
+      expect(await balance(), 35);
+    });
+
+    test('الاستبدال لا ينقص العدد: فارغة تدخل وممتلئة تخرج', () async {
+      await receive(50, cy: 'RECEIVE_FULL');
+      await issue(12, cy: 'EXCHANGE');
+      await issue(8, cy: 'EXCHANGE');
+
+      expect(await balance(), 50);
+    });
+
+    test('الصرف النهائي ينقص العدد فعلًا', () async {
+      await receive(50, cy: 'RECEIVE_FULL');
+      await issue(6, cy: 'ISSUE_FULL');
+      await issue(4, cy: 'ISSUE_EMPTY');
+      await issue(2, cy: 'CONSUME');
+
+      expect(await balance(), 38);
+    });
+
+    test('دورة حياة كاملة: توريد ثم استبدالات ثم تعبئة ثم صرف نهائي', () async {
+      await receive(100, cy: 'RECEIVE_FULL'); // 100
+      await issue(40, cy: 'EXCHANGE'); //  ثابت
+      await receive(40, cy: 'REFILL'); //  ثابت
+      await issue(10, cy: 'ISSUE_FULL'); //  90
+      await receive(25, cy: 'RECEIVE_FULL'); // 115
+
+      expect(await balance(), 115);
+    });
+
+    test('الأصناف العادية لا تتأثر بقاعدة الأسطوانات', () async {
+      // القيمة تُخزَّن فارغة لغير القابل للتعبئة، فيجب أن يُجمع كل توريد.
+      await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'مؤسسة',
+        date: '2026-09-20',
+        lines: [line(rice, 'R1', 'أرز', 'كجم', 100)],
+      );
+      await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'مؤسسة',
+        date: '2026-09-20',
+        lines: [line(rice, 'R1', 'أرز', 'كجم', 50)],
+      );
+
+      expect((await mv.balances(warehouse: 'الرئيسي'))[rice], 150);
+    });
+
+    test('الحساب في القاعدة يطابق الحساب المرجعي في الذاكرة', () async {
+      await receive(60, cy: 'RECEIVE_FULL');
+      await receive(20, cy: 'REFILL');
+      await issue(15, cy: 'EXCHANGE');
+      await issue(5, cy: 'ISSUE_FULL');
+
+      final sql = await mv.balances(warehouse: 'الرئيسي');
+      final memory = (await mv.ledger()).balances(warehouse: 'الرئيسي');
+
+      expect(sql, memory);
+      expect(sql[gas], 55);
+    });
+  });
+}
+// ==================== END FILE: test/cylinder_stock_test.dart ====================
+
+// ==================== FILE: test/assets_ration_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/assets_repo.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/ration_repo.dart';
+import 'package:imdad/data/sync/sync_marks.dart';
+import 'package:imdad/domain/assets.dart';
+import 'package:imdad/domain/ration_order.dart';
+
+/// الأصول الثابتة وطلبيات الإعاشة — القواعد أولًا، ثم أثرها في المخزون.
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+
+  setUp(() => db = AppDatabase.forTesting(NativeDatabase.memory()));
+  tearDown(() => db.close());
+
+  group('عمر الأصل', () {
+    test('الشهور تُضاف بالتقويم لا بثلاثين يومًا', () {
+      // ١٢ شهرًا من ١٥ يناير تنتهي ١٥ يناير التالي بالضبط. حساب ٣٠×١٢ يومًا
+      // ينتهي في ١٠ يناير — خمسة أيام تُسقط أصلًا من قائمة «قارب الانتهاء».
+      final expiry = AssetRules.expiryOf(acquisitionDate: '2025-01-15', lifespanMonths: 12);
+      expect(expiry, DateTime(2026, 1, 15));
+    });
+
+    test('شهر واحد من آخر يناير لا يقع خارج فبراير', () {
+      final expiry = AssetRules.expiryOf(acquisitionDate: '2025-01-31', lifespanMonths: 1);
+      expect(expiry!.month, 3, reason: 'DateTime ينقل الفائض إلى الشهر التالي');
+    });
+
+    test('بلا تاريخ أو بلا عمر ⇒ لا حكم', () {
+      expect(
+        AssetRules.lifeOf(acquisitionDate: '', lifespanMonths: 12),
+        AssetLife.unknown,
+      );
+      expect(
+        AssetRules.lifeOf(acquisitionDate: '2025-01-01', lifespanMonths: 0),
+        AssetLife.unknown,
+      );
+    });
+
+    test('الحالات الثلاث تُميَّز بحدودها', () {
+      final now = DateTime(2026, 1, 1);
+      expect(
+        AssetRules.lifeOf(acquisitionDate: '2025-01-01', lifespanMonths: 24, now: now),
+        AssetLife.healthy,
+      );
+      expect(
+        AssetRules.lifeOf(acquisitionDate: '2025-01-15', lifespanMonths: 12, now: now),
+        AssetLife.nearingEnd,
+      );
+      expect(
+        AssetRules.lifeOf(acquisitionDate: '2024-01-01', lifespanMonths: 12, now: now),
+        AssetLife.expired,
+      );
+    });
+
+    test('الباركود يثبت للأصل ولو لم يكن له رقم تسلسلي', () {
+      final a = AssetRules.barcodeOf(id: 'ast-abc-123456', serialNumber: '');
+      final b = AssetRules.barcodeOf(id: 'ast-abc-123456', serialNumber: '');
+      expect(a, b);
+      expect(a, startsWith('AST-'));
+      expect(AssetRules.barcodeOf(id: 'ast-x', serialNumber: 'SN-9'), 'SN-9');
+    });
+
+    test('أصل بلا موضع مرفوض', () {
+      expect(AssetRules.validatePlacement(), isNotNull);
+      expect(AssetRules.validatePlacement(warehouse: 'الرئيسي'), isNull);
+    });
+  });
+
+  group('عهد الأصول', () {
+    Future<String> newAsset({String status = AssetStatus.isNew}) =>
+        AssetsRepo(db).save(name: 'فرن غاز', assetType: AssetType.oven, status: status);
+
+    test('لا تُسلَّم عهدة على أصل تالف', () async {
+      final id = await newAsset(status: AssetStatus.damaged);
+      final res = await AssetsRepo(db).assign(
+        assetId: id,
+        beneficiaryUnitId: 'u1',
+        beneficiaryUnitName: 'السرية الأولى',
+        assignedDate: '2026-01-01',
+      );
+      expect(res.ok, isFalse);
+      expect(res.error, contains('تالف'));
+    });
+
+    test('لا عهدتان على أصل واحد', () async {
+      final repo = AssetsRepo(db);
+      final id = await newAsset();
+      expect(
+        (await repo.assign(
+          assetId: id,
+          beneficiaryUnitId: 'u1',
+          beneficiaryUnitName: 'الأولى',
+          assignedDate: '2026-01-01',
+        ))
+            .ok,
+        isTrue,
+      );
+      final second = await repo.assign(
+        assetId: id,
+        beneficiaryUnitId: 'u2',
+        beneficiaryUnitName: 'الثانية',
+        assignedDate: '2026-01-02',
+      );
+      expect(second.ok, isFalse, reason: 'سُلّم أصل هو في عهدة قائمة');
+    });
+
+    test('لا يُحذف أصل في عهدة، ويُحذف بعد استرجاعه', () async {
+      final repo = AssetsRepo(db);
+      final id = await newAsset();
+      await repo.assign(
+        assetId: id,
+        beneficiaryUnitId: 'u1',
+        beneficiaryUnitName: 'الأولى',
+        assignedDate: '2026-01-01',
+      );
+      expect((await repo.delete(id)).ok, isFalse);
+
+      final open = await repo.openAssignment(id);
+      await repo.returnAssignment(open!.id, returnedDate: '2026-02-01');
+      expect((await repo.delete(id)).ok, isTrue);
+    });
+
+    test('الرقم التسلسلي لا يتكرر بين أصلين', () async {
+      final repo = AssetsRepo(db);
+      await repo.save(name: 'فرن', assetType: AssetType.oven, serialNumber: 'SN-1');
+      expect(await repo.serialTaken('SN-1'), isTrue);
+      expect(await repo.serialTaken(''), isFalse, reason: 'الفراغ ليس تكرارًا');
+    });
+  });
+
+  group('دورة طلبية الإعاشة', () {
+    test('الاستلام لا يقع إلا على معتمدة', () {
+      expect(RationRules.canReceive(RationStatus.pending), isFalse);
+      expect(RationRules.canReceive(RationStatus.approved), isTrue);
+      expect(RationRules.next(RationStatus.pending, 'receive'), isNull);
+      expect(RationRules.next(RationStatus.approved, 'receive'), RationStatus.received);
+    });
+
+    test('المستودع الطالب لا يكون هو المورِّد', () {
+      expect(
+        RationRules.validateWarehouses(requesting: 'أ', supplying: 'أ'),
+        isNotNull,
+      );
+      expect(RationRules.validateWarehouses(requesting: 'أ', supplying: 'ب'), isNull);
+    });
+
+    test('صنف مكرر في الطلبية مرفوض', () {
+      final lines = [
+        const RationLineDraft(itemId: 'i1', requestedQty: 5),
+        const RationLineDraft(itemId: 'i1', requestedQty: 3),
+      ];
+      expect(RationRules.validateLines(lines), contains('مكرر'));
+    });
+
+    test('الكمية المعتمدة لا تتجاوز المطلوبة', () {
+      expect(
+        RationRules.validateApproved(
+          [const RationLineDraft(itemId: 'i1', requestedQty: 5, approvedQty: 7)],
+        ),
+        isNotNull,
+      );
+      expect(
+        RationRules.validateApproved(
+          [const RationLineDraft(itemId: 'i1', requestedQty: 5, approvedQty: 5)],
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('مسار الطلبية: من يطلب ممّن', () {
+    Future<void> warehouses() async {
+      await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+          id: 'wh1', name: 'الرئيسي', isMain: const Value(true)));
+      await db
+          .into(db.warehouses)
+          .insert(WarehousesCompanion.insert(id: 'wh2', name: 'الفرع'));
+    }
+
+    List<RationLineInput> oneLine() => const [
+          RationLineInput(
+            itemId: 'i1',
+            itemCode: 'X1',
+            itemName: 'دقيق',
+            unitName: 'كجم',
+            factor: 1,
+            requestedQty: 10,
+          ),
+        ];
+
+    test('بلا مخزن رئيسي لا تُبنى طلبية — المسار مجهول', () async {
+      final res = await RationRepo(db).save(
+        requestingWarehouse: 'الفرع',
+        date: '2026-01-01',
+        lines: oneLine(),
+      );
+      expect(res.ok, isFalse);
+      expect(res.error, contains('مخزن رئيسي'));
+    });
+
+    test('المخزن الفرعي يطلب من الرئيسي تلقائيًّا', () async {
+      await warehouses();
+      final res = await RationRepo(db).save(
+        requestingWarehouse: 'الفرع',
+        date: '2026-01-01',
+        lines: oneLine(),
+      );
+      expect(res.ok, isTrue, reason: res.error);
+      final o = (await RationRepo(db).orders()).single;
+      expect(o.supplyingWarehouse, 'الرئيسي',
+          reason: 'المطلوب منه يُملأ عن الفرع لا يُترك لاختياره');
+      expect(o.orderKind, RationKind.branch);
+    });
+
+    test('المخزن الرئيسي لا يطلب من نفسه كفرع', () async {
+      await warehouses();
+      final res = await RationRepo(db).save(
+        requestingWarehouse: 'الرئيسي',
+        date: '2026-01-01',
+        lines: oneLine(),
+      );
+      expect(res.ok, isFalse);
+      expect(res.error, contains('لا يطلب من نفسه'));
+    });
+
+    test('طلبية المخزن الرئيسي بلا جهة تُرفض', () async {
+      await warehouses();
+      final res = await RationRepo(db).save(
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        date: '2026-01-01',
+        lines: oneLine(),
+      );
+      expect(res.ok, isFalse);
+      expect(res.error, contains('الجهة'));
+    });
+
+    test('طلبية المخزن الرئيسي تُبنى بجهة ولا مستودع مورِّد لها', () async {
+      await warehouses();
+      final auth = await RationRepo(db)
+          .saveAuthority(name: 'ركن إمداد الفرقة', title: 'ركن إمداد');
+      final res = await RationRepo(db).save(
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        authorityId: auth.refNo,
+        authorityName: 'ركن إمداد الفرقة',
+        date: '2026-01-01',
+        lines: oneLine(),
+      );
+      expect(res.ok, isTrue, reason: res.error);
+      final o = (await RationRepo(db).orders()).single;
+      expect(o.orderKind, RationKind.main);
+      expect(o.authorityName, 'ركن إمداد الفرقة');
+      expect(o.supplyingWarehouse, isEmpty,
+          reason: 'الجهة ليست مستودعًا — لا رصيد لها ولا حركة عليها');
+    });
+
+    test('غير الرئيسي لا يفتح طلبية جهة', () async {
+      await warehouses();
+      final auth = await RationRepo(db).saveAuthority(name: 'قائد الفرقة');
+      final res = await RationRepo(db).save(
+        kind: RationKind.main,
+        requestingWarehouse: 'الفرع',
+        authorityId: auth.refNo,
+        date: '2026-01-01',
+        lines: oneLine(),
+      );
+      expect(res.ok, isFalse);
+      expect(res.error, contains('يطلبها'));
+    });
+  });
+
+  group('دليل الجهات', () {
+    test('الاسم المكرر يُرفض', () async {
+      final repo = RationRepo(db);
+      expect((await repo.saveAuthority(name: 'ركن الإمداد')).ok, isTrue);
+      final again = await repo.saveAuthority(name: 'ركن الإمداد');
+      expect(again.ok, isFalse);
+    });
+
+    test('الجهة التي عليها طلبيات تُعطَّل ولا تُحذف', () async {
+      final repo = RationRepo(db);
+      await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+          id: 'wh1', name: 'الرئيسي', isMain: const Value(true)));
+      final auth = await repo.saveAuthority(name: 'رئيس الشعبة');
+      await repo.save(
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        authorityId: auth.refNo,
+        date: '2026-01-01',
+        lines: const [
+          RationLineInput(
+            itemId: 'i1',
+            itemCode: 'X1',
+            itemName: 'دقيق',
+            unitName: 'كجم',
+            factor: 1,
+            requestedQty: 10,
+          ),
+        ],
+      );
+      final res = await repo.deleteAuthority(auth.refNo);
+      expect(res.ok, isFalse);
+      expect(res.error, contains('عطّلها'));
+    });
+  });
+
+  group('الطلبية لا تحرّك المخزون', () {
+    Future<String> seed() async {
+      await CatalogRepo(db).saveItem(
+        code: 'X1',
+        name: 'دقيق',
+        baseUnit: 'كجم',
+        units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+      );
+      final item = (await CatalogRepo(db).items()).single;
+      await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+          id: 'wh1', name: 'الرئيسي', isMain: const Value(true)));
+      await db
+          .into(db.warehouses)
+          .insert(WarehousesCompanion.insert(id: 'wh2', name: 'الفرع'));
+      final res = await RationRepo(db).save(
+        requestingWarehouse: 'الفرع',
+        date: '2026-01-01',
+        lines: [
+          RationLineInput(
+            itemId: item.id,
+            itemCode: item.code,
+            itemName: item.name,
+            unitName: 'كجم',
+            factor: 1,
+            requestedQty: 100,
+          ),
+        ],
+      );
+      expect(res.ok, isTrue, reason: res.error);
+      return (await RationRepo(db).orders()).single.id;
+    }
+
+    test('التنفيذ يربط بمستندٍ قائم ولا يولّد سندًا', () async {
+      final repo = RationRepo(db);
+      final id = await seed();
+      await repo.submit(id);
+      await repo.approve(id);
+      final res = await repo.linkTransfer(id, transferRef: 'ح-000007');
+
+      expect(res.ok, isTrue, reason: res.error);
+      // هذا هو جوهر التغيير: كان التنفيذ يولّد سند استلام بلا أن يُنقص أحدًا،
+      // فيزيد مخزون النظام من العدم كلما حُوِّلت بضاعة بين مستودعين.
+      expect(await db.select(db.receipts).get(), isEmpty,
+          reason: 'الطلبية أنشأت حركة مخزنية — وهي طلبٌ لا حركة');
+      expect(await db.select(db.transfers).get(), isEmpty,
+          reason: 'سند التحويل يُنشئه أمين المخزن لا الطلبية');
+
+      final order = (await repo.byId(id))!.order;
+      expect(order.status, RationStatus.received);
+      expect(order.fulfillRef, 'ح-000007');
+      expect(order.fulfillKind, RationFulfillKind.transfer);
+    });
+
+    test('التنفيذ قبل الاعتماد يُرفض', () async {
+      final repo = RationRepo(db);
+      final id = await seed();
+      await repo.submit(id);
+      final res = await repo.linkTransfer(id, transferRef: 'ح-1');
+      expect(res.ok, isFalse);
+      expect((await repo.byId(id))!.order.fulfillRef, isEmpty);
+    });
+
+    test('التنفيذ بلا مرجع مستند يُرفض', () async {
+      final repo = RationRepo(db);
+      final id = await seed();
+      await repo.submit(id);
+      await repo.approve(id);
+      expect((await repo.linkTransfer(id, transferRef: '  ')).ok, isFalse);
+    });
+
+    test('المنفَّذ هو المعتمد لا المطلوب', () async {
+      final repo = RationRepo(db);
+      final id = await seed();
+      await repo.submit(id);
+      final lineId = (await repo.byId(id))!.lines.single.id;
+      await repo.approve(id, approved: {lineId: 60});
+      await repo.linkTransfer(id, transferRef: 'ح-2');
+
+      final line = (await repo.byId(id))!.lines.single;
+      expect(line.receivedQty, 60);
+      expect(line.requestedQty, 100, reason: 'المطلوب يبقى ليُعرف حجم العجز');
+    });
+
+    test('طلبية الرئيسي تُطابَق بسند توريد لا بتحويل', () async {
+      final repo = RationRepo(db);
+      await CatalogRepo(db).saveItem(
+        code: 'X1',
+        name: 'دقيق',
+        baseUnit: 'كجم',
+        units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+      );
+      await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+          id: 'wh1', name: 'الرئيسي', isMain: const Value(true)));
+      final auth = await repo.saveAuthority(name: 'ركن إمداد الفرقة');
+      await repo.save(
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        authorityId: auth.refNo,
+        authorityName: 'ركن إمداد الفرقة',
+        date: '2026-01-01',
+        lines: const [
+          RationLineInput(
+            itemId: 'i1',
+            itemCode: 'X1',
+            itemName: 'دقيق',
+            unitName: 'كجم',
+            factor: 1,
+            requestedQty: 500,
+          ),
+        ],
+      );
+      final id = (await repo.orders()).single.id;
+      await repo.submit(id);
+      expect((await repo.awaitingReceiptMatch()), isEmpty,
+          reason: 'لم تُعتمد بعد');
+      await repo.approve(id);
+      expect((await repo.awaitingReceiptMatch()).single.id, id);
+
+      await repo.matchReceipt(id, receiptRef: 'و-000012');
+      final o = (await repo.byId(id))!.order;
+      expect(o.fulfillKind, RationFulfillKind.receipt);
+      expect(await db.select(db.receipts).get(), isEmpty,
+          reason: 'المطابقة ربطٌ بسندٍ قائم لا إنشاءٌ له');
+    });
+
+    test('readyForTransfer تُظهر المعتمدة للمخزن المورِّد وحده', () async {
+      final repo = RationRepo(db);
+      final id = await seed();
+      expect(await repo.readyForTransfer('الرئيسي'), isEmpty,
+          reason: 'المسودة ليست جاهزة');
+      await repo.submit(id);
+      expect(await repo.readyForTransfer('الرئيسي'), isEmpty,
+          reason: 'المرسلة لم يأذن بها أحد');
+      await repo.approve(id);
+
+      final ready = await repo.readyForTransfer('الرئيسي');
+      expect(ready.single.order.id, id);
+      expect(ready.single.lines.single.approvedQty, 100);
+      expect(await repo.readyForTransfer('الفرع'), isEmpty,
+          reason: 'الفرع ليس مَن يحوّل');
+    });
+
+    test('لا تُحذف طلبية منفَّذة — سندها قائم', () async {
+      final repo = RationRepo(db);
+      final id = await seed();
+      await repo.submit(id);
+      await repo.approve(id);
+      await repo.linkTransfer(id, transferRef: 'ح-3');
+      expect((await repo.delete(id)).ok, isFalse);
+    });
+  });
+
+  group('الجداول الجديدة داخل المزامنة', () {
+    test('الخمسة مسجّلة، فلا تبقى بياناتها حبيسة جهازها', () {
+      for (final t in [
+        'assets',
+        'asset_assignments',
+        'ration_orders',
+        'ration_order_lines',
+        'supply_authorities',
+      ]) {
+        expect(SyncMarks.entities.containsKey(t), isTrue, reason: '$t خارج المزامنة');
+      }
+    });
+
+    test('إنشاء أصل يكتب له علامة تغيير', () async {
+      final id = await AssetsRepo(db).save(name: 'خزان ماء', assetType: AssetType.equipment);
+      final marks = await SyncMarks(db).changedSince(0);
+      expect(
+        marks.where((m) => m.entity == 'assets').map((m) => m.rowId),
+        contains(id),
+      );
+    });
+  });
+}
+// ==================== END FILE: test/assets_ration_test.dart ====================
+
+// ==================== FILE: test/asset_issue_mode_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/print/voucher_print.dart';
+import 'package:imdad/core/security/auth_service.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/domain/voucher_copies.dart';
+import 'package:imdad/features/home/home_shell.dart';
+import 'package:imdad/features/inventory/issue_screen.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// صرف الأصول الثابتة يُعرف من أصنافه (2026-10-23): لا قوة أفراد ولا مدة إعاشة
+/// ولا احتساب استحقاق على الشاشة ولا على الورقة — تلك لصرف الإعاشة.
+void main() {
+  late AppDatabase db;
+  late AuthService auth;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    auth = AuthService(db);
+    await auth.createAdmin(username: 'admin', password: 'Test@12345', name: 'admin');
+    await auth.login('admin', 'Test@12345');
+    final catalog = CatalogRepo(db);
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    await catalog.saveItem(
+      id: 'rice',
+      code: 'R1',
+      name: 'أرز',
+      baseUnit: 'كجم',
+      units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+    );
+    await catalog.saveItem(
+      id: 'pot',
+      code: 'P1',
+      name: 'قدر طبخ',
+      baseUnit: 'قطعة',
+      units: const [ItemUnit(name: 'قطعة', factor: 1, isBase: true)],
+      isAsset: true,
+      assetType: 'kitchen',
+    );
+    await catalog.saveUnit(code: 'U1', name: 'السرية الأولى');
+  });
+
+  tearDown(() => db.close());
+
+  group('القاعدة', () {
+    test('سندٌ كل أصنافه أصول ⇒ صرف أصول؛ المختلط والفارغ صرف إعاشة', () {
+      const assets = {'pot', 'gen'};
+      expect(VoucherData.isAssetVoucher(['pot', 'gen', ''], assets), isTrue);
+      expect(VoucherData.isAssetVoucher(['pot', 'rice'], assets), isFalse);
+      expect(VoucherData.isAssetVoucher(['', ''], assets), isFalse);
+      expect(VoucherData.isAssetVoucher(const [], assets), isFalse);
+    });
+
+    test('CatalogRepo.assetIdsAmong يعرف الأصول من بطاقات الأصناف', () async {
+      expect(await CatalogRepo(db).assetIdsAmong(['pot', 'rice', 'nope', '']), {'pot'});
+      expect(await CatalogRepo(db).assetIdsAmong(const []), isEmpty);
+    });
+
+    test('أمر صرف أصولٍ يُبنى على كل ورقٍ وبكل نسخه', () async {
+      for (final paper in PrintPaper.values) {
+        final bytes = await VoucherPrint.render(
+          db,
+          const VoucherData(
+            title: 'أمر صرف مخزني',
+            kind: VoucherKind.issue,
+            refNo: 'ص-1',
+            date: '2026-10-16',
+            warehouse: 'الرئيسي',
+            party: 'مطبخ معسكر الثنية',
+            receiver: 'مختار الخطيب',
+            assets: true,
+            lines: [VoucherLine(itemName: 'قدر طبخ', unitName: 'قطعة', qty: 2)],
+          ),
+          options: VoucherPrintOptions(paper: paper, copies: VoucherCopy.of(CopyFamily.issue)),
+        );
+        expect(bytes, isNotEmpty, reason: paper.key);
+      }
+    });
+  });
+
+  group('الشاشة', () {
+    Future<void> pump(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1600, 3400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(MultiProvider(
+        providers: [
+          Provider<AppDatabase>.value(value: db),
+          Provider<AuthService>.value(value: auth),
+          Provider<ImdNav>.value(value: ImdNav((_) {}, () => 'issue')),
+        ],
+        child: const MaterialApp(
+          locale: Locale('ar'),
+          home: Directionality(
+            textDirection: TextDirection.rtl,
+            child: Scaffold(body: IssueScreen()),
+          ),
+        ),
+      ));
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+        await tester.pump();
+      }
+    }
+
+    Future<void> scan(WidgetTester tester, String code) async {
+      final field = find.byWidgetPredicate(
+          (w) => w is TextField && (w.decoration?.hintText ?? '').contains('الباركود'));
+      await tester.enterText(field.first, code);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      for (var i = 0; i < 3; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+        await tester.pump();
+      }
+    }
+
+    testWidgets('بلا أصناف: قسم القوة والإعاشة ظاهر كما كان', (tester) async {
+      await pump(tester);
+      expect(find.text('إجمالي القوة (أفراد/ضباط)'), findsOneWidget);
+      expect(find.text('مدة الإعاشة (أيام)'), findsOneWidget);
+      expect(find.text('موعد الصرف القادم'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('صنفٌ أصلٌ ثابت وحده ⇒ يختفي قسم القوة والإعاشة ويظهر نوع الصرف', (tester) async {
+      await pump(tester);
+      await scan(tester, 'P1');
+      expect(find.text('إجمالي القوة (أفراد/ضباط)'), findsNothing);
+      expect(find.text('مدة الإعاشة (أيام)'), findsNothing);
+      expect(find.text('موعد الصرف القادم'), findsNothing);
+      expect(find.text(kAssetIssueLabel), findsWidgets);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('أصلٌ مع صنف إعاشة ⇒ يبقى صرف إعاشة، والفحص ينبّه إلى الخلط', (tester) async {
+      await pump(tester);
+      await scan(tester, 'P1');
+      await scan(tester, 'R1');
+      expect(find.text('إجمالي القوة (أفراد/ضباط)'), findsOneWidget);
+      expect(find.text('أصول ثابتة مع أصناف إعاشة'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+// ==================== END FILE: test/asset_issue_mode_test.dart ====================

@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Ids } from '../../../core/ids';
 import { LimitStatus, WarehouseLimits } from '../../../domain/warehouse_limits';
-import { AppDatabase, WarehousesCompanion } from '../../db/app_database';
+import {
+  AppDatabase,
+  OpeningBalancesCompanion,
+  WarehousesCompanion,
+} from '../../db/app_database';
 import { NativeDatabase, Value } from '../../db/sqlite_driver';
 import { CatalogRepo, ItemUnit } from '../catalog_repo';
 import { LimitInput, WarehouseLimitsRepo } from '../warehouse_limits_repo';
@@ -155,14 +160,74 @@ describe('warehouse_limits_test', () => {
       return all[0].id;
     }
 
-    // MISSING: lib/data/repos/movements_repo.dart
-    it.skip('الحفظ بالشوال يُخزَّن بالكجم ويُعرض بالشوال', () => {
-      // يعتمد على حساب الرصيد في WarehouseLimitsRepo.dashboard عبر MovementsRepo.balances (المرحلة 9).
+    async function opening(qty: number): Promise<void> {
+      await db.into(db.openingBalances).insert(
+        OpeningBalancesCompanion.insert({
+          id: Ids.next('ob'),
+          itemId: await itemId(),
+          warehouse: Value.of('الرئيسي'),
+          qty: Value.of(qty),
+          date: Value.of('2026-01-01'),
+        }),
+      );
+    }
+
+    it('الحفظ بالشوال يُخزَّن بالكجم ويُعرض بالشوال', async () => {
+      const id = await itemId();
+      const res = await repo.saveBatch({
+        warehouseId: 'wh1',
+        warehouseName: 'الرئيسي',
+        rows: [
+          new LimitInput({
+            itemId: id,
+            itemName: 'رز',
+            unitName: 'شوال',
+            factor: 50,
+            min: 4,
+            max: 20,
+          }),
+        ],
+      });
+      expect(res.ok, res.error).toBe(true);
+
+      const limits = await repo.limits();
+      expect(limits).toHaveLength(1);
+      const stored = limits[0];
+      expect(stored.minStock, '٤ شوالات = ٢٠٠ كجم').toBe(200);
+      expect(stored.maxStock).toBe(1000);
+
+      await opening(300);
+      const dash = await repo.dashboard('الرئيسي');
+      expect(dash).toHaveLength(1);
+      const row = dash[0];
+      expect(row.min, 'يُعاد إلى صاحبه بالوحدة التي كتبها').toBe(4);
+      expect(row.max).toBe(20);
+      expect(row.balance, '٣٠٠ كجم = ٦ شوالات').toBe(6);
+      expect(row.status).toBe(LimitStatus.ok);
     });
 
-    // MISSING: lib/data/repos/movements_repo.dart
-    it.skip('الرصيد دون الأدنى يظهر تحت الأدنى بالنقص الصحيح', () => {
-      // يعتمد على حساب الرصيد في WarehouseLimitsRepo.dashboard عبر MovementsRepo.balances (المرحلة 9).
+    it('الرصيد دون الأدنى يظهر تحت الأدنى بالنقص الصحيح', async () => {
+      const id = await itemId();
+      await repo.saveBatch({
+        warehouseId: 'wh1',
+        warehouseName: 'الرئيسي',
+        rows: [
+          new LimitInput({
+            itemId: id,
+            itemName: 'رز',
+            unitName: 'شوال',
+            factor: 50,
+            min: 10,
+            max: 0,
+          }),
+        ],
+      });
+      await opening(100); // شوالان
+      const dash = await repo.dashboard('الرئيسي');
+      expect(dash).toHaveLength(1);
+      const row = dash[0];
+      expect(row.status).toBe(LimitStatus.low);
+      expect(row.shortfall, 'ينقصه ٨ شوالات لا ٤٠٠ كجم').toBe(8);
     });
 
     it('الحفظ مرتين يُحدّث ولا يُكرّر', async () => {
@@ -203,9 +268,41 @@ describe('warehouse_limits_test', () => {
       expect(await repo.dashboard('الرئيسي')).toEqual([]);
     });
 
-    // MISSING: lib/data/repos/movements_repo.dart
-    it.skip('الأحرج يُعرض أولًا', () => {
-      // يعتمد على حساب الرصيد في WarehouseLimitsRepo.dashboard عبر MovementsRepo.balances (المرحلة 9).
+    it('الأحرج يُعرض أولًا', async () => {
+      // يُلتقط معرّف الرز قبل إضافة صنف ثانٍ.
+      const id = await itemId();
+      await opening(100); // الرز سليم، والسكر تحت الأدنى (صفر)
+      await new CatalogRepo(db).saveItem({
+        code: 'X2',
+        name: 'سكر',
+        baseUnit: 'كجم',
+        units: [new ItemUnit({ name: 'كجم', factor: 1, isBase: true })],
+      });
+      const sugar = (await new CatalogRepo(db).items()).find((i) => i.code === 'X2')!;
+      await repo.saveBatch({
+        warehouseId: 'wh1',
+        warehouseName: 'الرئيسي',
+        rows: [
+          new LimitInput({
+            itemId: id,
+            itemName: 'رز',
+            unitName: 'كجم',
+            factor: 1,
+            min: 10,
+            max: 0,
+          }),
+          new LimitInput({
+            itemId: sugar.id,
+            itemName: 'سكر',
+            unitName: 'كجم',
+            factor: 1,
+            min: 500,
+            max: 0,
+          }),
+        ],
+      });
+      const rows = await repo.dashboard('الرئيسي');
+      expect(rows[0].limit.itemName, 'ما هو تحت الأدنى يُقرأ قبل ما هو سليم').toBe('سكر');
     });
 
     it('الحذف يزيل الحد وحده', async () => {

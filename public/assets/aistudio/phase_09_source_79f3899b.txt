@@ -1,0 +1,3753 @@
+// المرحلة 9 — دفتر الحركات والأرصدة (قلب النظام) — الشيفرة المصدرية (Dart)
+// عدد الملفات: 13
+// فهرس الملفات:
+//   - lib/domain/stock_ledger.dart (152 سطر)
+//   - lib/domain/line_consolidation.dart (128 سطر)
+//   - lib/domain/opening_breakdown.dart (71 سطر)
+//   - lib/domain/rules_engine.dart (228 سطر)
+//   - lib/domain/issue_rules.dart (281 سطر)
+//   - lib/domain/document_edit.dart (125 سطر)
+//   - lib/domain/unit_carry.dart (232 سطر)
+//   - lib/domain/stock_alert.dart (177 سطر)
+//   - lib/domain/stock_alerts.dart (123 سطر)
+//   - lib/domain/stock_forecast.dart (112 سطر)
+//   - lib/data/repos/movements_repo.dart (1230 سطر)
+//   - lib/data/repos/issue_duplicates.dart (73 سطر)
+//   - lib/data/repos/documents_repo.dart (778 سطر)
+
+
+// ==================== FILE: lib/domain/stock_ledger.dart ====================
+/// رصيد كل مستودع على حدة — نقل مطابق لـ stock-ledger.js.
+/// رصيد الصنف في مستودع = الرصيد الافتتاحي لذلك المستودع
+///   + الوارد + المرتجع الصالح من الوحدات + التحويلات المستلمة إليه
+///   − المنصرف − المرتجع إلى الموردين − التحويلات الصادرة منه.
+/// المسودات والأوامر المعلقة والملغاة والمرفوضة لا تدخل في الحساب.
+library;
+
+import 'cylinders.dart';
+
+enum MovementKind {
+  opening,
+  receipt,
+  issue,
+  transferOut,
+  transferIn,
+  returnFromUnit,
+  returnToSupplier,
+  adjustment,
+}
+
+class MovementRecord {
+  const MovementRecord({
+    required this.kind,
+    required this.warehouse,
+    required this.itemId,
+    required this.baseQty,
+    this.destWarehouse = '',
+    this.status = 'COMPLETED',
+    this.condition = 'صالحة',
+    this.date = '',
+    this.cylinderAction = '',
+  });
+
+  final MovementKind kind;
+  final String warehouse;
+  final String destWarehouse;
+  final String itemId;
+  final double baseQty;
+  final String status;
+  final String condition;
+  final String date;
+
+  /// عملية الأصناف القابلة للتعبئة (الأسطوانات) — فارغة لغيرها.
+  final String cylinderAction;
+
+  /// هل تُغيّر هذه الحركة **عدد** الأسطوانات في المستودع؟
+  ///
+  /// الأسطوانة أصل ثابت: تدخل جديدة مرة واحدة، وما بعدها تعبئة أو استبدال —
+  /// الأسطوانة نفسها تخرج فارغة وتعود ممتلئة فلا يتغيّر عددها. كان النظام
+  /// يضيف كل توريد إلى الرصيد فينتفخ عدد الأسطوانات مع كل تعبئة.
+  ///
+  /// والإرسال للتعبئة كذلك: الأسطوانة تبقى ملك المستودع وهي عند المورد (انظر `CylAction.countNeutral` و`CylinderPosition`).
+  bool get changesCount => !CylAction.countNeutral.contains(cylinderAction);
+
+  static const Set<String> inactiveStatuses = {'DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'};
+
+  bool get isActive => !inactiveStatuses.contains(status);
+}
+
+class StockLedger {
+  StockLedger(this.movements);
+
+  final List<MovementRecord> movements;
+
+  /// خريطة: اسم المستودع ← (معرّف الصنف ← الرصيد)
+  Map<String, Map<String, double>> build() {
+    final map = <String, Map<String, double>>{};
+
+    void add(String wh, String item, double qty) {
+      if (wh.isEmpty || item.isEmpty || qty == 0) return;
+      final byItem = map.putIfAbsent(wh, () => <String, double>{});
+      byItem[item] = _round((byItem[item] ?? 0) + qty);
+    }
+
+    for (final m in movements) {
+      switch (m.kind) {
+        case MovementKind.opening:
+          add(m.warehouse, m.itemId, m.baseQty);
+          break;
+        case MovementKind.receipt:
+          if (m.isActive && m.changesCount) add(m.warehouse, m.itemId, m.baseQty);
+          break;
+        case MovementKind.issue:
+          if (m.isActive && m.changesCount) add(m.warehouse, m.itemId, -m.baseQty);
+          break;
+        case MovementKind.returnFromUnit:
+          if (m.isActive && m.condition != 'تالفة') add(m.warehouse, m.itemId, m.baseQty);
+          break;
+        case MovementKind.returnToSupplier:
+          if (m.isActive) add(m.warehouse, m.itemId, -m.baseQty);
+          break;
+        // تسوية جرد معتمدة: الفرق موجب (زيادة) أو سالب (عجز).
+        case MovementKind.adjustment:
+          if (m.isActive) add(m.warehouse, m.itemId, m.baseQty);
+          break;
+        case MovementKind.transferOut:
+        case MovementKind.transferIn:
+          if (m.status == 'REJECTED' || m.status == 'CANCELLED') break;
+          add(m.warehouse, m.itemId, -m.baseQty);
+          if (m.status == 'RECEIVED') add(m.destWarehouse, m.itemId, m.baseQty);
+          break;
+      }
+    }
+    return map;
+  }
+
+  /// أرصدة مستودع واحد، أو الإجمالي عند تمرير null (مع إمكانية حصره بنطاق المستخدم).
+  Map<String, double> balances({String? warehouse, List<String>? scope}) {
+    final all = build();
+    if (warehouse != null && warehouse.isNotEmpty) {
+      return Map<String, double>.from(all[warehouse] ?? const <String, double>{});
+    }
+    final out = <String, double>{};
+    all.forEach((wh, items) {
+      if (scope != null && !scope.contains(wh)) return;
+      items.forEach((item, qty) {
+        out[item] = _round((out[item] ?? 0) + qty);
+      });
+    });
+    return out;
+  }
+
+  double balanceOf(String itemId, {String? warehouse, List<String>? scope}) =>
+      balances(warehouse: warehouse, scope: scope)[itemId] ?? 0;
+
+  /// فحص كفاية الرصيد قبل الصرف أو التحويل أو الإرجاع للمورد.
+  StockCheck check({
+    required String warehouse,
+    required Map<String, double> requiredBaseQty,
+  }) {
+    final bal = balances(warehouse: warehouse);
+    for (final entry in requiredBaseQty.entries) {
+      final have = bal[entry.key] ?? 0;
+      if (entry.value > have + 1e-9) {
+        return StockCheck(ok: false, itemId: entry.key, available: have, requested: entry.value);
+      }
+    }
+    return const StockCheck(ok: true);
+  }
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+}
+
+class StockCheck {
+  const StockCheck({required this.ok, this.itemId = '', this.available = 0, this.requested = 0});
+
+  final bool ok;
+  final String itemId;
+  final double available;
+  final double requested;
+}
+// ==================== END FILE: lib/domain/stock_ledger.dart ====================
+
+// ==================== FILE: lib/domain/line_consolidation.dart ====================
+/// تجميع أسطر الأصناف وإعادة توزيعها على الوحدات.
+///
+/// حين يتكرر الصنف نفسه بوحدات مختلفة (٥٠ كيسًا في سطر و٩٠ كجم في آخر) لم يكن
+/// النظام يجمعها: كان يدمج المتطابق في الوحدة فقط، فيبقى السطران منفصلين
+/// ويصعب على المستودع قراءة الكمية الحقيقية.
+///
+/// الآن تُردّ كل الكميات إلى الوحدة الأساسية ثم تُوزَّع من جديد: الأكبر أولًا
+/// بأكبر عدد صحيح ممكن، والباقي على الأصغر.
+///
+/// مثال: ٥٠ كيس (معامل ٤٠ = ٢٠٠٠) + ٩٠ كجم = ٢٠٩٠ كجم
+/// ⇒ ٥٢ كيسًا (٢٠٨٠) + ١٠ كجم.
+library;
+
+/// سطر كمية قابل للتجميع.
+class LineQty {
+  const LineQty({
+    required this.groupKey,
+    required this.unitName,
+    required this.factor,
+    required this.qty,
+  });
+
+  /// ما يجعل السطرين قابلين للدمج: الصنف، ومعه أي تمييز آخر لا يصح خلطه
+  /// (نوع عملية الأسطوانات مثلًا، أو الجهة المستفيدة في أوامر الصرف).
+  final String groupKey;
+
+  final String unitName;
+
+  /// معامل التحويل إلى الوحدة الأساسية (كم وحدة أساسية في هذه الوحدة).
+  final double factor;
+
+  final double qty;
+
+  /// الكمية بالوحدة الأساسية.
+  double get baseQty => qty * (factor <= 0 ? 1 : factor);
+
+  LineQty copyWith({double? qty}) => LineQty(
+        groupKey: groupKey,
+        unitName: unitName,
+        factor: factor,
+        qty: qty ?? this.qty,
+      );
+
+  @override
+  String toString() => '$groupKey: $qty $unitName (×$factor)';
+}
+
+/// يجمع الأسطر المتكررة ويعيد توزيعها.
+///
+/// يحافظ على ترتيب ظهور المجموعات، وداخل كل مجموعة يرتّب الوحدات من الأكبر
+/// إلى الأصغر. الوحدات المستعملة هي **ما اختاره المستخدم فعلًا** في أسطره، فلا
+/// تُقحم وحدة لم يكتبها.
+///
+/// السطر الذي يؤول إلى صفر يُحذف (٣٠ كجم موزّعة على [كيس، كجم] لا تعني «٠ كيس»)،
+/// إلا أن تكون المجموعة كلها أصفارًا فيبقى سطر واحد يحمل الصفر.
+List<LineQty> consolidateLines(List<LineQty> lines) {
+  if (lines.isEmpty) return const [];
+
+  final order = <String>[];
+  final groups = <String, List<LineQty>>{};
+  for (final l in lines) {
+    groups.putIfAbsent(l.groupKey, () {
+      order.add(l.groupKey);
+      return <LineQty>[];
+    }).add(l);
+  }
+
+  final out = <LineQty>[];
+  for (final key in order) {
+    final group = groups[key]!;
+
+    // وحدة واحدة فقط ⇒ جمع بسيط بلا إعادة توزيع.
+    final units = <String, double>{};
+    for (final l in group) {
+      units[l.unitName] = l.factor <= 0 ? 1 : l.factor;
+    }
+    var total = 0.0;
+    for (final l in group) {
+      total += l.baseQty;
+    }
+    total = _round(total);
+
+    if (units.length == 1) {
+      final e = units.entries.first;
+      out.add(LineQty(
+        groupKey: key,
+        unitName: e.key,
+        factor: e.value,
+        qty: _round(total / e.value),
+      ));
+      continue;
+    }
+
+    final sorted = units.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    var remaining = total;
+    final produced = <LineQty>[];
+    for (var i = 0; i < sorted.length; i++) {
+      final unit = sorted[i];
+      final last = i == sorted.length - 1;
+      // الأصغر يأخذ الباقي كله (وقد يكون كسرًا)؛ وما فوقها أعدادًا صحيحة.
+      final qty = last
+          ? _round(remaining / unit.value)
+          : (remaining / unit.value + _epsilon).floorToDouble();
+      remaining = _round(remaining - qty * unit.value);
+      produced.add(LineQty(groupKey: key, unitName: unit.key, factor: unit.value, qty: qty));
+    }
+
+    final nonZero = produced.where((l) => l.qty != 0).toList();
+    out.addAll(nonZero.isEmpty ? [produced.last] : nonZero);
+  }
+  return out;
+}
+
+/// هامش يمنع الكسور العائمة من إسقاط وحدة كاملة (١٩٩٩٫٩٩٩٩٩٩ ÷ ٤٠).
+const double _epsilon = 1e-9;
+
+double _round(double v) => (v * 1000).round() / 1000;
+
+/// إعادة احتساب الكمية عند تغيير وحدة القياس، مع ثبات الكمية بالوحدة الأساسية.
+///
+/// ١١٠٠ كجم (معامل ١) ⇒ كيس (معامل ٤٠) = ٢٧٫٥ كيسًا. بدونها كان المستخدم
+/// يغيّر الوحدة فيبقى الرقم كما هو، فينقلب المعنى تمامًا (١١٠٠ كيسًا!).
+double convertQty(double qty, double fromFactor, double toFactor) {
+  final from = fromFactor <= 0 ? 1.0 : fromFactor;
+  final to = toFactor <= 0 ? 1.0 : toFactor;
+  return _round(qty * from / to);
+}
+// ==================== END FILE: lib/domain/line_consolidation.dart ====================
+
+// ==================== FILE: lib/domain/opening_breakdown.dart ====================
+/// تفصيل الرصيد الافتتاحي كما أُدخل: الكمية بكل وحدةٍ كتبها المستخدم (٥٠ كيس + ٣٠ كجم)،
+/// وللأسطوانات عدد الممتلئة والفارغة.
+///
+/// **الرصيد يبقى بوحدة الأساس** في `opening_balances.qty` — هو ما يجمعه دفتر الأرصدة.
+/// التفصيل (`opening_balances.breakdown`، v31) لغةُ العرض والطباعة والتصدير وحدها، ومنه
+/// تُعرف حالة الأسطوانات الافتتاحية بدل «غير مسجلة».
+library;
+
+import 'dart:convert';
+
+class OpeningBreakdown {
+  const OpeningBreakdown({this.parts = const [], this.full, this.empty});
+
+  static const OpeningBreakdown none = OpeningBreakdown();
+
+  /// (الوحدة، الكمية بها) بترتيب الإدخال.
+  final List<(String, double)> parts;
+
+  /// للأصناف القابلة للتعبئة: الممتلئة والفارغة بوحدة الأساس.
+  final double? full;
+  final double? empty;
+
+  bool get isEmpty => parts.isEmpty && full == null && empty == null;
+  bool get hasCylinders => full != null || empty != null;
+
+  /// مجموع الممتلئة والفارغة.
+  double get cylinderTotal => (full ?? 0) + (empty ?? 0);
+
+  String encode() {
+    if (isEmpty) return '';
+    return jsonEncode({
+      if (parts.isNotEmpty) 'p': [for (final (u, q) in parts) [u, q]],
+      if (full != null) 'f': full,
+      if (empty != null) 'e': empty,
+    });
+  }
+
+  /// نصٌّ تالف أو فارغ ⇒ بلا تفصيل (الرصيد بوحدة الأساس كما كان قبل v31).
+  static OpeningBreakdown decode(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return none;
+    try {
+      final m = jsonDecode(raw);
+      if (m is! Map) return none;
+      final parts = <(String, double)>[];
+      if (m['p'] is List) {
+        for (final x in m['p'] as List) {
+          if (x is List && x.length == 2 && x[1] is num && '${x[0]}'.trim().isNotEmpty) {
+            parts.add(('${x[0]}'.trim(), (x[1] as num).toDouble()));
+          }
+        }
+      }
+      double? n(Object? v) => v is num && v >= 0 ? v.toDouble() : null;
+      return OpeningBreakdown(parts: parts, full: n(m['f']), empty: n(m['e']));
+    } on FormatException {
+      return none;
+    }
+  }
+
+  /// «٥٠ كيس + ٣٠ كجم» و«ممتلئة ١٠ + فارغة ٥» — [fmt] يكتب الرقم بإعداد الأرقام.
+  String text(String Function(double) fmt) {
+    final out = <String>[
+      if (parts.isNotEmpty) parts.map((p) => '${fmt(p.$2)} ${p.$1}').join(' + '),
+      if (hasCylinders) cylindersText(fmt),
+    ];
+    return out.join(' — ');
+  }
+
+  String cylindersText(String Function(double) fmt) =>
+      'ممتلئة ${fmt(full ?? 0)} + فارغة ${fmt(empty ?? 0)}';
+}
+// ==================== END FILE: lib/domain/opening_breakdown.dart ====================
+
+// ==================== FILE: lib/domain/rules_engine.dart ====================
+/// محرك القواعد — نقل مطابق لـ rules-engine.js بصياغة بشرية ودون أي تنفيذ ديناميكي (eval).
+/// الصياغة: `IF stock('أرز') < 100 AND daysLeft('') <= 3 THEN notify('الرصيد منخفض'); block('')`
+library;
+
+class RuleCondition {
+  const RuleCondition({
+    required this.source,
+    required this.arg,
+    required this.op,
+    required this.value,
+  });
+
+  /// اسم مصدر البيانات: stock, daysLeft, avgUse, transfers, qty …
+  final String source;
+  final String arg;
+  final String op; // > < >= <= == !=
+  final double value;
+}
+
+class RuleAction {
+  const RuleAction({required this.action, required this.arg});
+
+  /// notify | block | warn (تنبيه بمبرر) | lock (قفل بتوقيع الآمر) | أي إجراء يضيفه التطبيق لاحقًا
+  final String action;
+  final String arg;
+}
+
+class Rule {
+  const Rule({
+    required this.id,
+    required this.line,
+    required this.conditions,
+    required this.actions,
+    this.enabled = true,
+  });
+
+  final String id;
+  final String line;
+  final List<RuleCondition> conditions;
+  final List<RuleAction> actions;
+  final bool enabled;
+}
+
+/// قرار الصرف بثلاث درجات بدل «مسموح / مرفوض».
+///
+/// • [pass] — يمرّ السند مباشرة.
+/// • [softWarningRequiresReason] — يُحفظ بشرط مبرّرٍ مكتوب يُدقَّق.
+/// • [hardLockRequiresOwnerSign] — لا يمرّ إلا بتوقيع الآمر الإلكتروني ومبرّر.
+///
+/// والمنع المطلق (`block` في قواعد الجهة) ليس درجةً هنا: لا يتجاوزه توقيع.
+enum RuleDecision {
+  pass('يمر مباشرة'),
+  softWarningRequiresReason('تنبيه — يلزمه مبرر'),
+  hardLockRequiresOwnerSign('قفل — يلزمه توقيع الآمر');
+
+  const RuleDecision(this.label);
+
+  final String label;
+
+  /// الأشدّ من قرارين.
+  RuleDecision max(RuleDecision other) => other.index > index ? other : this;
+
+  static RuleDecision worst(Iterable<RuleDecision> all) =>
+      all.fold(RuleDecision.pass, (a, b) => a.max(b));
+}
+
+class RulesRunResult {
+  RulesRunResult({
+    required this.fired,
+    required this.notifications,
+    required this.blocked,
+    this.warnings = const [],
+    this.locks = const [],
+  });
+
+  final List<RuleAction> fired;
+  final List<String> notifications;
+
+  /// `block` — منعٌ مطلق.
+  final bool blocked;
+
+  /// رسائل `warn(...)` — تنبيه يلزمه مبرر.
+  final List<String> warnings;
+
+  /// رسائل `lock(...)` — قفلٌ يلزمه توقيع الآمر.
+  final List<String> locks;
+
+  /// درجة القرار بلا المنع المطلق (يُقرأ من [blocked]).
+  RuleDecision get decision => locks.isNotEmpty
+      ? RuleDecision.hardLockRequiresOwnerSign
+      : (warnings.isNotEmpty ? RuleDecision.softWarningRequiresReason : RuleDecision.pass);
+}
+
+typedef RuleDataSource = num Function(String arg, Map<String, dynamic> context);
+
+class RulesEngine {
+  final Map<String, RuleDataSource> _sources = {};
+
+  RulesEngine() {
+    // مصادر البيانات الافتراضية — نفس أسماء النسخة الحالية
+    registerSource('stock', (arg, ctx) => _num((ctx['stockMap'] as Map?)?[arg]));
+    registerSource('daysLeft', (arg, ctx) => _num(ctx['daysLeft']));
+    registerSource('avgUse', (arg, ctx) => _num((ctx['avgUse'] as Map?)?[arg]));
+    registerSource('transfers', (arg, ctx) => _num((ctx['transfers'] as Map?)?[arg]));
+    registerSource('qty', (arg, ctx) => _num(ctx['qty']));
+  }
+
+  void registerSource(String name, RuleDataSource fn) => _sources[name] = fn;
+
+  static final RegExp _ruleRe = RegExp(r'^IF\s+(.+)\s+THEN\s+(.+)$', caseSensitive: false);
+  static final RegExp _condRe =
+      RegExp(r'''^([A-Za-z_][\w.]*)\(([^)]*)\)\s*(<=|>=|==|!=|<|>)\s*([-\d.]+)$''');
+  static final RegExp _actRe = RegExp(r'''^([A-Za-z_]+)\(([^)]*)\)$''');
+
+  List<Rule> parse(String text) {
+    final rules = <Rule>[];
+    final lines = text.split(RegExp(r'\r?\n'));
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      final m = _ruleRe.firstMatch(line);
+      if (m == null) continue;
+
+      final conds = <RuleCondition>[];
+      for (final raw in m.group(1)!.split(RegExp(r'\s+AND\s+', caseSensitive: false))) {
+        final c = _condRe.firstMatch(raw.trim());
+        if (c == null) continue;
+        conds.add(RuleCondition(
+          source: c.group(1)!,
+          arg: _unquote(c.group(2)!),
+          op: c.group(3)!,
+          value: double.tryParse(c.group(4)!) ?? 0,
+        ));
+      }
+
+      final acts = <RuleAction>[];
+      for (final raw in m.group(2)!.split(RegExp(r'\s*;\s*'))) {
+        final a = _actRe.firstMatch(raw.trim());
+        if (a == null) continue;
+        acts.add(RuleAction(action: a.group(1)!, arg: _unquote(a.group(2)!)));
+      }
+
+      if (conds.isNotEmpty && acts.isNotEmpty) {
+        rules.add(Rule(id: 'rule-${i + 1}', line: line, conditions: conds, actions: acts));
+      }
+    }
+    return rules;
+  }
+
+  bool evaluate(Rule rule, Map<String, dynamic> context) {
+    for (final c in rule.conditions) {
+      final src = _sources[c.source];
+      final value = src != null ? _num(src(c.arg, context)) : _resolvePath(context, '${c.source}.${c.arg}');
+      if (!_compare(c.op, value.toDouble(), c.value)) return false;
+    }
+    return true;
+  }
+
+  RulesRunResult run(String text, Map<String, dynamic> context) =>
+      runRules(parse(text), context);
+
+  RulesRunResult runRules(List<Rule> rules, Map<String, dynamic> context) {
+    final fired = <RuleAction>[];
+    final notes = <String>[];
+    final warnings = <String>[];
+    final locks = <String>[];
+    var blocked = false;
+    for (final r in rules) {
+      if (!r.enabled) continue;
+      if (!evaluate(r, context)) continue;
+      for (final a in r.actions) {
+        fired.add(a);
+        if (a.action == 'notify') notes.add(a.arg);
+        if (a.action == 'block') blocked = true;
+        // نصّ الإجراء رسالته؛ وإجراءٌ بلا نص يأخذ سطر القاعدة ليُعرف سببه.
+        if (a.action == 'warn') warnings.add(a.arg.isEmpty ? r.line : a.arg);
+        if (a.action == 'lock') locks.add(a.arg.isEmpty ? r.line : a.arg);
+      }
+    }
+    return RulesRunResult(
+      fired: fired,
+      notifications: notes,
+      blocked: blocked,
+      warnings: warnings,
+      locks: locks,
+    );
+  }
+
+  static bool _compare(String op, double a, double b) {
+    switch (op) {
+      case '>':
+        return a > b;
+      case '<':
+        return a < b;
+      case '>=':
+        return a >= b;
+      case '<=':
+        return a <= b;
+      case '==':
+        return a == b;
+      case '!=':
+        return a != b;
+    }
+    return false;
+  }
+
+  static num _num(Object? v) {
+    if (v is num) return v;
+    if (v is String) return double.tryParse(v) ?? 0;
+    return 0;
+  }
+
+  static num _resolvePath(Map<String, dynamic> src, String path) {
+    Object? cur = src;
+    for (final part in path.split('.')) {
+      if (cur is Map) {
+        cur = cur[part];
+      } else {
+        return 0;
+      }
+    }
+    return _num(cur);
+  }
+
+  static String _unquote(String v) =>
+      v.trim().replaceAll(RegExp(r'''^['"]|['"]$'''), '');
+}
+// ==================== END FILE: lib/domain/rules_engine.dart ====================
+
+// ==================== FILE: lib/domain/issue_rules.dart ====================
+/// قواعد سند الصرف بعيدًا عن الواجهة: التحقق من رأس السند وسطوره، وكفاية الرصيد،
+/// واحتساب الكمية من الاستحقاق، وموعد الصرف القادم للوحدة.
+///
+/// كانت كلها داخل `issue_screen.dart`، وبعضها مكرر بين زر التنفيذ ولوحة التحقق
+/// الحية بنصوص متطابقة. هنا تُكتب مرة واحدة وتُختبر دون بناء شاشة.
+library;
+
+import 'rules_engine.dart';
+
+export 'rules_engine.dart' show RuleDecision;
+
+/// أنواع توجيه الصرف بترتيب تبويبات الشاشة.
+enum IssueTarget {
+  unit, // وحدة مستفيدة
+  facility, // مطبخ أو فرن
+  custom, // مستلم باسمه
+  // وحدات متعددة (لكل سطر وحدته). حُذف تبويبه من شاشة الصرف، ويبقى لأن
+  // سنداتٍ محفوظة بـ`targetType = 3` يقرؤها دفتر المعسكر والأسطوانات وإعادة الطباعة.
+  multiUnit;
+
+  static IssueTarget of(int index) => IssueTarget.values[index.clamp(0, IssueTarget.values.length - 1)];
+}
+
+/// رأس سند الصرف كما أدخله المستخدم.
+class IssueHeader {
+  const IssueHeader({
+    required this.target,
+    required this.warehouse,
+    required this.date,
+    this.unitId = '',
+    this.unitName = '',
+    this.facilityId = '',
+    this.facilityLabel = '',
+    this.customRecipient = '',
+  });
+
+  final IssueTarget target;
+  final String warehouse;
+  final String date;
+  final String unitId;
+  final String unitName;
+  final String facilityId;
+  final String facilityLabel;
+  final String customRecipient;
+
+  /// اسم المستلم كما يُحفظ ويُطبع (`recipientDisplay`).
+  String get recipient => switch (target) {
+        IssueTarget.unit => unitName,
+        IssueTarget.facility => facilityLabel,
+        IssueTarget.custom => customRecipient.trim(),
+        IssueTarget.multiUnit => 'صرف لوحدات متعددة',
+      };
+}
+
+/// ملاحظة تحقق على السند. كل ملاحظة تمنع التنفيذ عند الضغط على الزر؛ و[isError]
+/// يحدد درجتها في لوحة التحقق الحية فقط (خطأ أحمر أو تنبيه).
+class IssueProblem {
+  const IssueProblem(this.isError, this.title, this.message);
+
+  final bool isError;
+  final String title;
+
+  /// نص الرسالة كما يظهر في التنبيه المنبثق (يبدأ بـ ✖).
+  final String message;
+
+  /// النص بلا رمز البداية، كما يظهر في لوحة التحقق الحية.
+  String get detail => message.replaceFirst(RegExp(r'^✖\s*'), '');
+}
+
+class IssueRules {
+  const IssueRules._();
+
+  /// مشكلات رأس السند بترتيب فحص زر التنفيذ؛ الأولى هي ما يُعرض عند الضغط.
+  static List<IssueProblem> headerProblems(IssueHeader h, {required DateTime today}) {
+    final out = <IssueProblem>[];
+    if (h.warehouse.isEmpty) {
+      out.add(const IssueProblem(false, 'المستودع غير محدد', '✖ اختر المستودع'));
+    }
+    if (h.date.isEmpty) {
+      out.add(const IssueProblem(true, 'تاريخ غير محدد', '✖ اختر تاريخ الصرف'));
+    } else if (isFuture(h.date, today)) {
+      out.add(const IssueProblem(true, 'تاريخ غير صالح', '✖ تاريخ الصرف لا يمكن أن يكون في المستقبل'));
+    }
+    switch (h.target) {
+      case IssueTarget.unit when h.unitId.isEmpty:
+        out.add(const IssueProblem(false, 'الوحدة المستفيدة غير محددة', '✖ اختر الوحدة المستفيدة'));
+      case IssueTarget.facility when h.facilityId.isEmpty:
+        out.add(const IssueProblem(false, 'المطبخ/الفرن غير محدد', '✖ اختر المطبخ أو الفرن'));
+      case IssueTarget.custom when h.customRecipient.trim().isEmpty:
+        out.add(const IssueProblem(false, 'اسم المستلم ناقص', '✖ اكتب اسم المستلم'));
+      default:
+    }
+    return out;
+  }
+
+  /// هل التاريخ (yyyy-mm-dd) بعد اليوم؟
+  static bool isFuture(String isoDate, DateTime today) {
+    final d = DateTime.tryParse(isoDate);
+    if (d == null) return false;
+    return DateTime(d.year, d.month, d.day).isAfter(DateTime(today.year, today.month, today.day));
+  }
+
+  /// أول صنف يتجاوز مجموعُ خصمه رصيدَ المستودع، أو null إن كفى الرصيد للجميع.
+  ///
+  /// الجمع لكل صنف لا لكل سطر: سطران من الصنف نفسه قد يكفي كل منهما وحده ولا
+  /// يكفيان معًا.
+  static Shortage? shortage(Iterable<(String itemId, double baseQty)> lines, Map<String, double> balances) {
+    final sum = <String, double>{};
+    for (final (id, qty) in lines) {
+      if (id.isEmpty) continue;
+      sum[id] = (sum[id] ?? 0) + qty;
+    }
+    for (final e in sum.entries) {
+      final have = balances[e.key] ?? 0;
+      if (e.value > have + 1e-9) return Shortage(e.key, have, e.value);
+    }
+    return null;
+  }
+
+  /// الكمية المستحقة بوحدة السطر: (المقرر الشهري ÷ ٣٠) × القوة × الأيام.
+  ///
+  /// [monthlyPerPerson] بوحدة القياس المقررة، و[measureFactor] معاملها إلى
+  /// الوحدة الأساسية، و[lineFactor] معامل وحدة السطر. null إن لم ينطبق الاحتساب.
+  static double? entitledQty({
+    required double monthlyPerPerson,
+    required double measureFactor,
+    required double strength,
+    required int days,
+    required double lineFactor,
+  }) {
+    if (monthlyPerPerson == 0 || strength <= 0) return null;
+    final perDayBase = monthlyPerPerson * measureFactor / 30.0;
+    final totalBase = perDayBase * strength * (days <= 0 ? 1 : days);
+    return round3(totalBase / (lineFactor <= 0 ? 1 : lineFactor));
+  }
+
+  /// موعد الصرف القادم لوحدة من آخر صرفياتها المعتمدة (الأحدث أولًا).
+  ///
+  /// كل صرف يغطي `durationDays` يومًا من تاريخه؛ الموعد أبعد نهاية بين آخر عشرة.
+  static NextDue nextDue(List<({String date, int durationDays})> recent, DateTime today) {
+    if (recent.isEmpty) return const NextDue.none();
+    DateTime? maxNext;
+    for (final v in recent.take(10)) {
+      final d = DateTime.tryParse(v.date);
+      if (d == null) continue;
+      final next = DateTime(d.year, d.month, d.day).add(Duration(days: v.durationDays <= 0 ? 1 : v.durationDays));
+      if (maxNext == null || next.isAfter(maxNext)) maxNext = next;
+    }
+    if (maxNext == null) return const NextDue.unknown();
+    final day = DateTime(today.year, today.month, today.day);
+    return NextDue(maxNext, (maxNext.difference(day).inHours / 24).round());
+  }
+
+  static double round3(double v) => (v * 1000).round() / 1000;
+
+  /// حكم سطر صرف بثلاث درجات ([RuleDecision]) — الأشدّ يغلب.
+  ///
+  /// **القفل** (توقيع الآمر): الرصيد بعد الصرف ينزل تحت حدّ الخطر الحرج
+  /// (المخزون الاستراتيجي)، أو المصروف اليوم يتجاوز الاستحقاق اليومي فوق
+  /// [softExcessPct] — «السقف الأعلى».
+  /// **التنبيه** (مبرر): ينزل تحت حدّ إعادة الطلب، أو يتجاوز الاستحقاق تجاوزًا
+  /// طفيفًا (حتى [softExcessPct]).
+  ///
+  /// الحدّ صفرٌ يعني «غير مضبوط» فلا يُحكم به — كما في `WarehouseLimits.statusOf`.
+  static IssueVerdict judge(IssueLineCheck c, {double softExcessPct = 10}) {
+    final reasons = <String>[];
+    var decision = RuleDecision.pass;
+    void raise(RuleDecision d, String why) {
+      decision = decision.max(d);
+      reasons.add(why);
+    }
+
+    final after = round3(c.balanceBefore - c.issuedBase);
+    if (c.criticalLevel > 0 && after < c.criticalLevel - 1e-9) {
+      raise(RuleDecision.hardLockRequiresOwnerSign,
+          'يمسّ المخزون الاستراتيجي الحرج: الرصيد بعد الصرف ${_fmt(after)} تحت حدّ الخطر ${_fmt(c.criticalLevel)}');
+    } else if (c.reorderLevel > 0 && after < c.reorderLevel - 1e-9) {
+      raise(RuleDecision.softWarningRequiresReason,
+          'ينزل تحت حدّ إعادة الطلب: الرصيد بعد الصرف ${_fmt(after)} من ${_fmt(c.reorderLevel)}');
+    }
+
+    final entitled = c.entitledBase;
+    if (entitled != null && entitled > 0) {
+      final total = round3(c.alreadyIssuedBase + c.issuedBase);
+      final pct = (total - entitled) / entitled * 100;
+      if (pct > softExcessPct + 1e-9) {
+        raise(RuleDecision.hardLockRequiresOwnerSign,
+            'يتجاوز السقف الأعلى: المصروف اليوم ${_fmt(total)} مقابل استحقاق ${_fmt(entitled)} (+${_fmt(pct)}٪)');
+      } else if (pct > 1e-9) {
+        raise(RuleDecision.softWarningRequiresReason,
+            'يتجاوز الاستحقاق اليومي تجاوزًا طفيفًا (+${_fmt(pct)}٪)');
+      }
+    }
+    return IssueVerdict(itemId: c.itemId, itemName: c.itemName, decision: decision, reasons: reasons);
+  }
+
+  /// القرار الإجمالي لسطور سند.
+  static RuleDecision overall(Iterable<IssueVerdict> verdicts) =>
+      RuleDecision.worst(verdicts.map((v) => v.decision));
+
+  static String _fmt(double v) {
+    final r = (v * 100).round() / 100;
+    return r == r.roundToDouble() ? r.toInt().toString() : r.toString();
+  }
+}
+
+/// مدخلات حكم سطر صرف — كلها بوحدة الأساس.
+class IssueLineCheck {
+  const IssueLineCheck({
+    required this.itemId,
+    required this.issuedBase,
+    required this.balanceBefore,
+    this.itemName = '',
+    this.reorderLevel = 0,
+    this.criticalLevel = 0,
+    this.entitledBase,
+    this.alreadyIssuedBase = 0,
+  });
+
+  final String itemId;
+  final String itemName;
+  final double issuedBase;
+  final double balanceBefore;
+
+  /// حدّ إعادة الطلب (الأكبر من الحد الأدنى المضبوط والديناميكي).
+  final double reorderLevel;
+
+  /// حدّ الخطر الحرج (أيام الكفاية الحرجة).
+  final double criticalLevel;
+
+  /// الاستحقاق اليومي للجهة من الصنف، أو `null` إن لم يكن له مقرر.
+  final double? entitledBase;
+
+  /// ما صُرف للجهة من الصنف في اليوم نفسه قبل هذا السند.
+  final double alreadyIssuedBase;
+}
+
+class IssueVerdict {
+  const IssueVerdict({
+    required this.itemId,
+    required this.decision,
+    required this.reasons,
+    this.itemName = '',
+  });
+
+  final String itemId;
+  final String itemName;
+  final RuleDecision decision;
+  final List<String> reasons;
+}
+
+class Shortage {
+  const Shortage(this.itemId, this.available, this.requested);
+
+  final String itemId;
+  final double available;
+  final double requested;
+}
+
+/// موعد الصرف القادم: [date] و[daysLeft] (سالب = متأخر، صفر = اليوم).
+class NextDue {
+  const NextDue(DateTime this.date, int this.daysLeft) : hasHistory = true;
+  const NextDue.none()
+      : date = null,
+        daysLeft = null,
+        hasHistory = false;
+  const NextDue.unknown()
+      : date = null,
+        daysLeft = null,
+        hasHistory = true;
+
+  final DateTime? date;
+  final int? daysLeft;
+
+  /// هل للوحدة صرف سابق أصلًا؟
+  final bool hasHistory;
+
+  bool get overdue => (daysLeft ?? 0) < 0;
+  bool get dueToday => daysLeft == 0;
+}
+// ==================== END FILE: lib/domain/issue_rules.dart ====================
+
+// ==================== FILE: lib/domain/document_edit.dart ====================
+/// تعديل وإلغاء المستندات المحفوظة — نقل مطابق لمنطق documents-center.js.
+/// القاعدة: عند تعديل سند معتمد يُطبَّق **فرق الكميات فقط** على الأرصدة،
+/// وعند الإلغاء يُعكس أثر السند كاملًا. المسودات والأوامر المعلقة بلا أثر مخزني.
+library;
+
+enum DocumentType { receipt, issue, transfer, returnDoc }
+
+class DocumentLine {
+  const DocumentLine({required this.itemId, required this.baseQty});
+
+  final String itemId;
+  final double baseQty;
+}
+
+class DocumentContext {
+  const DocumentContext({
+    required this.type,
+    required this.status,
+    this.returnType = 'FROM_UNIT', // FROM_UNIT | TO_SUPPLIER
+    this.condition = 'صالحة',
+  });
+
+  final DocumentType type;
+  final String status;
+  final String returnType;
+  final String condition;
+
+  /// اتجاه أثر السند على رصيد المستودع: +1 يزيد، −1 ينقص، 0 بلا أثر.
+  int get sign {
+    switch (type) {
+      case DocumentType.receipt:
+        return status == 'COMPLETED' ? 1 : 0;
+      case DocumentType.issue:
+        return status == 'COMPLETED' ? -1 : 0;
+      case DocumentType.transfer:
+        return 0; // التحويل لا يغيّر الإجمالي، وأثره على المستودعين يُحسب في دفتر الأرصدة
+      case DocumentType.returnDoc:
+        if (status == 'CANCELLED') return 0;
+        if (returnType == 'TO_SUPPLIER') return -1;
+        return condition == 'تالفة' ? 0 : 1;
+    }
+  }
+
+  bool get editable => type != DocumentType.transfer || status == 'PENDING';
+}
+
+class DocumentEdit {
+  /// أثر مجموعة سطور على الأرصدة حسب اتجاه السند.
+  static Map<String, double> effect(List<DocumentLine> lines, int sign) {
+    if (sign == 0) return const {};
+    final out = <String, double>{};
+    for (final l in lines) {
+      if (l.itemId.isEmpty) continue;
+      out[l.itemId] = _round((out[l.itemId] ?? 0) + sign * l.baseQty);
+    }
+    return out;
+  }
+
+  /// فرق التعديل = أثر السطور الجديدة − أثر السطور القديمة.
+  static Map<String, double> delta({
+    required DocumentContext context,
+    required List<DocumentLine> before,
+    required List<DocumentLine> after,
+  }) {
+    final sign = context.sign;
+    final b = effect(before, sign);
+    final a = effect(after, sign);
+    final keys = <String>{...b.keys, ...a.keys};
+    final out = <String, double>{};
+    for (final k in keys) {
+      final v = _round((a[k] ?? 0) - (b[k] ?? 0));
+      if (v != 0) out[k] = v;
+    }
+    return out;
+  }
+
+  /// أثر الإلغاء: عكس أثر السند الحالي.
+  static Map<String, double> cancellation({
+    required DocumentContext context,
+    required List<DocumentLine> lines,
+  }) {
+    final eff = effect(lines, context.sign);
+    return eff.map((k, v) => MapEntry(k, _round(-v)));
+  }
+
+  /// فحص أن التعديل لا يجعل رصيد أي صنف سالبًا.
+  static EditCheck check({
+    required Map<String, double> delta,
+    required Map<String, double> availableBaseQty,
+  }) {
+    for (final e in delta.entries) {
+      if (e.value >= 0) continue;
+      final have = availableBaseQty[e.key] ?? 0;
+      if (have + e.value < -1e-9) {
+        return EditCheck(ok: false, itemId: e.key, available: have, needed: -e.value);
+      }
+    }
+    return const EditCheck(ok: true);
+  }
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+}
+
+class EditCheck {
+  const EditCheck({
+    required this.ok,
+    this.itemId = '',
+    this.available = 0,
+    this.needed = 0,
+    this.warehouse = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final String itemId;
+  final double available;
+  final double needed;
+
+  /// المستودع الذي لا يكفي رصيده أو المجمَّد — فارغ في الفحص القديم بالصنف وحده.
+  final String warehouse;
+
+  /// رسالة رفضٍ جاهزة لغير نقص الرصيد (مستودعٌ مجمَّد، سندٌ تغيّر). فارغة ⇒ نقص رصيد.
+  final String error;
+}
+// ==================== END FILE: lib/domain/document_edit.dart ====================
+
+// ==================== FILE: lib/domain/unit_carry.dart ====================
+/// ترحيل الكميات من الوحدة الصغرى إلى الكبرى — نقل مطابق لمنطق النسخة الحالية.
+/// مثال: أرز 4 كيس (الكيس 40 كجم) + أرز 50 كجم ⇒ 5 كيس + 10 كجم.
+/// القاعدة: يُجمع الكل بوحدة الأساس ثم يُوزَّع من الوحدة الأكبر إلى الأصغر
+/// **بين الوحدات المُدخلة فقط**، فلا يبقى في أي وحدة إلا ما هو أقل من معامل الوحدة الأكبر منها.
+library;
+
+class UnitLine {
+  UnitLine({required this.unitName, required this.factor, required this.qty});
+
+  final String unitName;
+
+  /// معامل التحويل إلى وحدة الأساس (كجم = 1، كيس = 40).
+  final double factor;
+  double qty;
+
+  double get baseQty => qty * factor;
+
+  UnitLine copyWith({double? qty}) =>
+      UnitLine(unitName: unitName, factor: factor, qty: qty ?? this.qty);
+
+  @override
+  String toString() => '$qty $unitName';
+}
+
+class UnitCarry {
+  static const double _eps = 1e-9;
+
+  /// يُعيد السطور بعد الترحيل. السطور ذات الوحدة نفسها تُدمج.
+  /// إذا كانت كل السطور بوحدة واحدة فلا يحدث ترحيل (مطابق للنسخة الحالية).
+  static List<UnitLine> normalize(List<UnitLine> lines) {
+    final valid = lines.where((l) => l.qty > 0 && l.unitName.isNotEmpty).toList();
+    if (valid.isEmpty) return <UnitLine>[];
+
+    // دمج السطور المتشابهة في الوحدة
+    final byUnit = <String, UnitLine>{};
+    for (final l in valid) {
+      final cur = byUnit[l.unitName];
+      if (cur == null) {
+        byUnit[l.unitName] = UnitLine(unitName: l.unitName, factor: l.factor, qty: l.qty);
+      } else {
+        cur.qty += l.qty;
+      }
+    }
+
+    final units = byUnit.values.toList()..sort((a, b) => b.factor.compareTo(a.factor));
+    if (units.length < 2 || units.first.factor == units.last.factor) {
+      return units.map((u) => u.copyWith(qty: _round3(u.qty))).toList();
+    }
+
+    var rest = _round3(units.fold<double>(0, (sum, u) => sum + u.baseQty));
+    final out = <UnitLine>[];
+    for (var i = 0; i < units.length; i++) {
+      final u = units[i];
+      double q;
+      if (i < units.length - 1) {
+        q = ((rest + _eps) / u.factor).floorToDouble();
+        rest = _round3(rest - q * u.factor);
+      } else {
+        q = _round3(rest / u.factor);
+        rest = 0;
+      }
+      if (q > _eps) out.add(u.copyWith(qty: q));
+    }
+    return out;
+  }
+
+  /// وصف مختصر للتنبيه: «أرز: 5 كيس + 10 كجم».
+  static String describe(String itemName, List<UnitLine> lines) =>
+      '$itemName: ${lines.map((l) => '${_fmt(l.qty)} ${l.unitName}').join(' + ')}';
+
+  static double _round3(double v) => (v * 1000).round() / 1000;
+
+  static String _fmt(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+}
+
+/// نتيجة تسوية الكسر المرحَّل لسطر صرف — كلها بوحدة الأساس.
+class CarrySettlement {
+  const CarrySettlement({
+    required this.issuedBase,
+    required this.carryOut,
+    required this.packs,
+    required this.addedWholeUnit,
+  });
+
+  /// ما يُصرف فعلًا.
+  final double issuedBase;
+
+  /// الكسر المرحَّل بعد الصرف (المستحق للجهة ولم يُسلَّم).
+  final double carryOut;
+
+  /// عدد العبوات الكاملة إن صُرف بالعبوات، وإلا صفر.
+  final int packs;
+
+  /// تراكم الكسر حتى بلغ وحدةَ صرفٍ كاملة فأُضيفت إلى هذا الصرف.
+  final bool addedWholeUnit;
+}
+
+/// ترحيل كسور وحدات الصرف بين صرفيات الجهة.
+///
+/// المخزن يصرف عبواتٍ صحيحة (كرتون، شوال)، والحاجة كسرية (٣٧ علبة = كرتون و١٣
+/// علبة). **الكسر لا يضيع ولا يُعطى مقدّمًا:** يُصرف ما تحت الحاجة من عبوات
+/// كاملة ويُرحَّل الباقي حقًّا للجهة، فإذا بلغ المرحَّل مع حاجة اليوم عبوةً
+/// كاملة أُضيفت إلى الصرف وصُفّر ما يقابلها.
+///
+/// **ولا يُرحَّل إلى الأبد:** المرحَّل يُقرأ داخل نافذة ([window]) تبدأ بأول
+/// الشهر — فإغلاق الشهر يُسقطه — أو بعد آخر جردٍ معتمد للمستودع إن كان أحدث،
+/// لأن الجرد يعيد الدفاتر إلى ما في الرفوف فلا يبقى فرقٌ وهميّ يُحمل بعده.
+class FractionCarry {
+  const FractionCarry._();
+
+  static const double _eps = 1e-9;
+
+  /// يسوّي سطرًا: [need] حاجة هذا الصرف، [carryIn] المرحَّل قبله، [available]
+  /// الرصيد المتاح، [packFactor] معامل عبوة الصرف (١ = بلا عبوات).
+  ///
+  /// بلا عبوات يُصرف المستحق كله (الحاجة + المرحَّل) ما سمح الرصيد. وبالعبوات
+  /// يُصرف أكبر عددٍ صحيح من العبوات لا يتجاوز المستحق ولا الرصيد.
+  static CarrySettlement settle({
+    required double need,
+    required double carryIn,
+    required double available,
+    double packFactor = 1,
+    bool wholePacks = false,
+  }) {
+    final owed = _r(need + (carryIn > 0 ? carryIn : 0));
+    final avail = available > 0 ? available : 0.0;
+    if (!wholePacks || packFactor <= 1 + _eps) {
+      final issued = _r(owed < avail ? owed : avail);
+      return CarrySettlement(issuedBase: issued, carryOut: _r(owed - issued), packs: 0, addedWholeUnit: false);
+    }
+    var packs = ((owed + _eps) / packFactor).floor();
+    final maxPacks = ((avail + _eps) / packFactor).floor();
+    if (packs > maxPacks) packs = maxPacks;
+    final issued = _r(packs * packFactor);
+    // الحاجة وحدها كانت تعطي عددًا أقل: المرحَّل هو من أكمل العبوة الزائدة.
+    final packsForNeedAlone = ((need + _eps) / packFactor).floor();
+    return CarrySettlement(
+      issuedBase: issued,
+      carryOut: _r(owed - issued),
+      packs: packs,
+      addedWholeUnit: packs > packsForNeedAlone,
+    );
+  }
+
+  /// بداية نافذة المرحَّل لصرفٍ بتاريخ [date]: أول الشهر، أو اليوم التالي لآخر
+  /// جردٍ معتمد [lastStocktakeClosed] إن وقع داخل الشهر. التواريخ `yyyy-MM-dd`.
+  static String window(String date, {String lastStocktakeClosed = ''}) {
+    final monthStart = date.length >= 7 ? '${date.substring(0, 7)}-01' : date;
+    final d = DateTime.tryParse(lastStocktakeClosed);
+    if (d == null || lastStocktakeClosed.compareTo(monthStart) < 0 || lastStocktakeClosed.compareTo(date) > 0) {
+      return monthStart;
+    }
+    final next = DateTime(d.year, d.month, d.day + 1);
+    return '${next.year.toString().padLeft(4, '0')}-${next.month.toString().padLeft(2, '0')}-${next.day.toString().padLeft(2, '0')}';
+  }
+
+  /// هل يُحسب مرحَّلٌ صدر بتاريخ [carryDate] في صرفٍ بتاريخ [date]؟
+  static bool alive(String carryDate, String date, {String lastStocktakeClosed = ''}) =>
+      carryDate.compareTo(window(date, lastStocktakeClosed: lastStocktakeClosed)) >= 0 &&
+      carryDate.compareTo(date) <= 0;
+
+  static double _r(double v) => (v * 1000).round() / 1000;
+}
+
+/// كسرٌ مرحَّل لصنفٍ لدى جهة بلغ عبوةً كاملة أو أكثر — يُنبَّه إليه الأمين.
+class CarryAlert {
+  const CarryAlert({
+    required this.itemId,
+    required this.itemName,
+    required this.unit,
+    required this.carryBase,
+    required this.packFactor,
+    required this.packUnit,
+  });
+
+  final String itemId;
+  final String itemName;
+
+  /// وحدة الأساس.
+  final String unit;
+  final double carryBase;
+  final double packFactor;
+  final String packUnit;
+
+  /// عدد العبوات الكاملة في المرحَّل.
+  int get packs => packFactor <= 0 ? 0 : ((carryBase + 1e-9) / packFactor).floor();
+
+  /// ما يبقى مرحَّلًا بعد إضافة العبوات الكاملة (أقل من عبوة).
+  double get remainder => (((carryBase - packs * packFactor) * 1000).round()) / 1000;
+
+  /// يحوّل مرحَّلات الجهة (الصنف ⇦ الأساس) إلى تنبيهات — ما بلغ عبوةً كاملة وحده.
+  ///
+  /// [packOf] عبوة صرف الصنف ومعاملها؛ صنفٌ بلا وحدةٍ أكبر عبوته وحدة الأساس.
+  static List<CarryAlert> from(
+    Map<String, double> carry, {
+    required ({String name, String unit, double factor, String packUnit}) Function(String itemId) packOf,
+  }) {
+    final out = <CarryAlert>[];
+    for (final e in carry.entries) {
+      final p = packOf(e.key);
+      final a = CarryAlert(
+        itemId: e.key,
+        itemName: p.name,
+        unit: p.unit,
+        carryBase: e.value,
+        packFactor: p.factor <= 0 ? 1 : p.factor,
+        packUnit: p.packUnit.isEmpty ? p.unit : p.packUnit,
+      );
+      if (a.packs >= 1) out.add(a);
+    }
+    out.sort((a, b) => b.packs.compareTo(a.packs));
+    return out;
+  }
+}
+
+/// عبواتٌ كبرى بكسرها ⇦ عددٌ صحيح يُصرف وكسرٌ يُرحَّل إلى الدفعة التالية.
+///
+/// ٤٠٦٨٫٧٥ كرتونًا ⇒ ٤٠٦٨ تُصرف و٠٫٧٥ تُرحَّل؛ والمرحَّل السابق ([carryIn]) يُضاف
+/// قبل القسمة، فمتى أكمل عبوةً صُرفت.
+class PackCarry {
+  const PackCarry._();
+
+  static ({int whole, double carry}) split(double exact, {double carryIn = 0}) {
+    final total = exact + (carryIn > 0 ? carryIn : 0);
+    if (total <= 0) return (whole: 0, carry: 0);
+    final whole = (total + 1e-9).floor();
+    final carry = ((total - whole) * 10000).round() / 10000;
+    return (whole: whole, carry: carry < 0 ? 0 : carry);
+  }
+}
+// ==================== END FILE: lib/domain/unit_carry.dart ====================
+
+// ==================== FILE: lib/domain/stock_alert.dart ====================
+/// تنبيه نفاد مخزون المعسكر قبل وقوعه.
+///
+/// السؤال الذي يجيب عنه: «كم يومًا يكفي ما في مخزن المعسكر قبل أن يبلغ حدّه
+/// الأدنى؟» — لا «هل نفد؟». التنبيه بعد النفاد لا قيمة له: التحويل من المخزن
+/// الرئيسي إلى معسكر بعيد يحتاج يومًا أو يومين.
+library;
+
+enum AlertLevel {
+  /// كفاية مريحة.
+  ok,
+
+  /// خمسة أيام أو أقل.
+  low,
+
+  /// يومان أو أقل.
+  medium,
+
+  /// يوم أو أقل.
+  high,
+
+  /// بلغ الحد الأدنى أو نزل عنه.
+  critical,
+}
+
+extension AlertLevelX on AlertLevel {
+  String get label => switch (this) {
+        AlertLevel.ok => 'كافٍ',
+        AlertLevel.low => 'منخفض',
+        AlertLevel.medium => 'تحذير',
+        AlertLevel.high => 'عاجل',
+        AlertLevel.critical => 'حرج',
+      };
+
+  bool get needsAction => this != AlertLevel.ok;
+}
+
+/// حالة صنف واحد في معسكر واحد.
+class StockAlert {
+  const StockAlert({
+    required this.campId,
+    required this.campName,
+    required this.itemId,
+    required this.itemName,
+    required this.unitName,
+    required this.current,
+    required this.minStock,
+    required this.maxStock,
+    required this.dailyConsumption,
+    required this.alertDaysBefore,
+  });
+
+  final String campId;
+  final String campName;
+  final String itemId;
+  final String itemName;
+  final String unitName;
+  final double current;
+  final double minStock;
+  final double maxStock;
+  final double dailyConsumption;
+  final int alertDaysBefore;
+
+  /// أيام الكفاية حتى بلوغ الحد الأدنى. لا استهلاك ⇒ `null` لا لانهاية:
+  /// اللانهاية عددٌ يتسرّب إلى الحسابات والفرز والعرض، والغياب لا يتسرّب.
+  double? get daysLeft {
+    if (dailyConsumption <= 0) return null;
+    if (current <= minStock) return 0;
+    return StockAlertEngine.round((current - minStock) / dailyConsumption);
+  }
+
+  AlertLevel get level {
+    final d = daysLeft;
+    // صنف بلا استهلاك مسجّل: لا يُنبَّه عليه بالأيام، لكن نزوله تحت الحد
+    // الأدنى حقيقةٌ قائمة تُعرض.
+    if (d == null) return current <= minStock ? AlertLevel.critical : AlertLevel.ok;
+    return StockAlertEngine.levelOf(d);
+  }
+
+  bool get shouldAlert {
+    final d = daysLeft;
+    if (d == null) return current <= minStock;
+    return d <= alertDaysBefore;
+  }
+
+  /// الكمية المقترح تحويلها — تملأ إلى الحد الأعلى ولا تتجاوزه.
+  double get suggestedTransfer {
+    if (maxStock <= 0) return 0;
+    final needed = maxStock - current;
+    return needed <= 0 ? 0 : StockAlertEngine.round(needed);
+  }
+}
+
+class StockAlertEngine {
+  const StockAlertEngine._();
+
+  /// نافذة قياس معدل الاستهلاك: أسبوع. أقصر منها يتأثر بيوم عطلة، وأطول
+  /// يبطئ استجابة التنبيه لتغيّر القوة.
+  static const int defaultWindowDays = 7;
+
+  /// معدل الاستهلاك اليومي من سجل الطهي.
+  ///
+  /// **القسمة على أيام الاستهلاك الفعلية لا على طول النافذة.** صنفٌ يُطبخ
+  /// يومين في الأسبوع وتُقسم كميته على سبعة يبدو استهلاكه ثلث حقيقته، فيتأخر
+  /// التنبيه حتى ينفد فعلًا.
+  static double dailyConsumption(Iterable<({String date, double baseQty})> logs) {
+    final byDay = <String, double>{};
+    for (final l in logs) {
+      if (l.date.isEmpty) continue;
+      byDay.update(l.date, (v) => v + l.baseQty, ifAbsent: () => l.baseQty);
+    }
+    final days = byDay.values.where((v) => v > 0).toList();
+    if (days.isEmpty) return 0;
+    return round(days.reduce((a, b) => a + b) / days.length);
+  }
+
+  static AlertLevel levelOf(double daysLeft) {
+    if (daysLeft <= 0) return AlertLevel.critical;
+    if (daysLeft <= 1) return AlertLevel.high;
+    if (daysLeft <= 2) return AlertLevel.medium;
+    if (daysLeft <= 5) return AlertLevel.low;
+    return AlertLevel.ok;
+  }
+
+  /// ترتيب التنبيهات: الأحرج أولًا، ثم الأقل أيامًا.
+  static List<StockAlert> sorted(List<StockAlert> alerts) {
+    final out = [...alerts];
+    out.sort((a, b) {
+      final l = b.level.index.compareTo(a.level.index);
+      if (l != 0) return l;
+      return (a.daysLeft ?? double.maxFinite).compareTo(b.daysLeft ?? double.maxFinite);
+    });
+    return out;
+  }
+
+  static double round(double v) => (v * 1000).round() / 1000;
+
+  /// خلاصة معسكر واحد: أسوأ مستوى فيه وعدد ما يحتاج تعزيزًا.
+  ///
+  /// حالة المعسكر هي حال **أسوأ أصنافه** لا متوسطها: معسكرٌ تسعةٌ من أصنافه
+  /// ممتازة وواحدٌ نفد ليس «ممتازًا بنسبة ٩٠٪» — هو معسكر ينقصه صنف.
+  static CampStatus statusOf(Iterable<StockAlert> alerts) {
+    var worst = AlertLevel.ok;
+    var needing = 0;
+    var suggested = 0.0;
+    for (final a in alerts) {
+      if (a.level.index > worst.index) worst = a.level;
+      if (a.shouldAlert) {
+        needing++;
+        suggested += a.suggestedTransfer;
+      }
+    }
+    return CampStatus(level: worst, itemsNeeding: needing, suggestedTotal: round(suggested));
+  }
+}
+
+/// حالة معسكر كاملة — ما يُعرض في بطاقته على اللوحة.
+class CampStatus {
+  const CampStatus({
+    required this.level,
+    required this.itemsNeeding,
+    required this.suggestedTotal,
+  });
+
+  final AlertLevel level;
+  final int itemsNeeding;
+  final double suggestedTotal;
+
+  /// التسمية الميدانية المعتادة للحالة العامة.
+  String get label => switch (level) {
+        AlertLevel.ok => 'ممتاز',
+        AlertLevel.low => 'جيد',
+        AlertLevel.medium => 'تحذير',
+        AlertLevel.high => 'تحذير شديد',
+        AlertLevel.critical => 'طوارئ',
+      };
+}
+// ==================== END FILE: lib/domain/stock_alert.dart ====================
+
+// ==================== FILE: lib/domain/stock_alerts.dart ====================
+/// تنبيهات المخزون: الأصناف تحت الحد الأدنى، والدفعات القريبة من انتهاء صلاحيتها.
+///
+/// قاعدة «تحت الحد» كانت مكتوبة في ست شاشات (الأصناف، الأرصدة، الرئيسية،
+/// صحة النظام، …) بصيغ متقاربة. هنا تُكتب مرة واحدة.
+library;
+
+/// صنف تحت حده الأدنى (أو عنده تمامًا).
+class LowStockAlert {
+  const LowStockAlert({required this.itemId, required this.balance, required this.minQty});
+
+  final String itemId;
+  final double balance;
+  final double minQty;
+
+  /// المطلوب لبلوغ الحد الأدنى.
+  double get shortfall => minQty - balance;
+
+  /// نفد الصنف كليًا.
+  bool get outOfStock => balance <= 0;
+}
+
+/// دفعة واردة لها تاريخ صلاحية (سطر من سند وارد معتمد).
+class ExpiryLot {
+  const ExpiryLot({
+    required this.warehouse,
+    required this.itemId,
+    required this.receivedOn,
+    required this.expiryDate,
+    required this.baseQty,
+    this.refNo = '',
+  });
+
+  final String warehouse;
+  final String itemId;
+
+  /// تاريخ الاستلام (yyyy-MM-dd) — يحدد ترتيب خروج الدفعات.
+  final String receivedOn;
+
+  /// تاريخ الانتهاء (yyyy-MM-dd)؛ فارغ = بلا صلاحية.
+  final String expiryDate;
+  final double baseQty;
+  final String refNo;
+}
+
+/// كمية من دفعة ما زالت في المستودع، وتنتهي صلاحيتها قريبًا أو انتهت.
+class ExpiryAlert {
+  const ExpiryAlert({required this.lot, required this.remainingQty, required this.daysLeft});
+
+  final ExpiryLot lot;
+
+  /// الكمية المقدَّرة الباقية من هذه الدفعة بالوحدة الأساسية.
+  final double remainingQty;
+
+  /// سالب = انتهت منذ هذا العدد من الأيام.
+  final int daysLeft;
+
+  bool get expired => daysLeft < 0;
+}
+
+class StockAlerts {
+  const StockAlerts._();
+
+  /// هل رصيد الصنف تحت حده الأدنى؟ الحد صفر = لا حد.
+  static bool isLow(double balance, double minQty) => minQty > 0 && balance <= minQty;
+
+  /// الأصناف التي بلغت حدها الأدنى، الأشد نقصًا (نسبةً إلى حدها) أولًا.
+  static List<LowStockAlert> lowStock(
+    Iterable<({String id, double minQty})> items,
+    Map<String, double> balances,
+  ) {
+    final out = [
+      for (final it in items)
+        if (isLow(balances[it.id] ?? 0, it.minQty))
+          LowStockAlert(itemId: it.id, balance: balances[it.id] ?? 0, minQty: it.minQty),
+    ];
+    out.sort((a, b) => (a.balance / a.minQty).compareTo(b.balance / b.minQty));
+    return out;
+  }
+
+  /// الدفعات التي ما زال منها شيء في المستودع وتنتهي خلال [withinDays] يومًا أو انتهت.
+  ///
+  /// لا يُسجَّل في السندات من أي دفعة صُرف، فيُقدَّر الباقي على قاعدة «الوارد
+  /// أولًا يُصرف أولًا»: رصيد الصنف في المستودع يُنسب إلى أحدث الدفعات، وما زاد
+  /// عنه يُعدّ مصروفًا من الأقدم. فالدفعة القديمة التي استُهلكت لا تُنبِّه.
+  /// والرصيد الذي لا تغطيه دفعات مؤرَّخة (افتتاحي، أو وارد بلا صلاحية) لا
+  /// يُنسب إلى أي دفعة.
+  static List<ExpiryAlert> expiring({
+    required Iterable<ExpiryLot> lots,
+    required Map<String, Map<String, double>> balances,
+    required DateTime today,
+    int withinDays = 30,
+  }) {
+    final day = DateTime(today.year, today.month, today.day);
+    final byKey = <String, List<ExpiryLot>>{};
+    for (final l in lots) {
+      byKey.putIfAbsent('${l.warehouse}|${l.itemId}', () => []).add(l);
+    }
+    final out = <ExpiryAlert>[];
+    byKey.forEach((key, group) {
+      final first = group.first;
+      var left = balances[first.warehouse]?[first.itemId] ?? 0;
+      if (left <= 0) return;
+      // الأحدث استلامًا أولًا: هو الباقي على الرف.
+      group.sort((a, b) => b.receivedOn.compareTo(a.receivedOn));
+      for (final lot in group) {
+        if (left <= 1e-9) break;
+        final take = lot.baseQty < left ? lot.baseQty : left;
+        left -= take;
+        final exp = DateTime.tryParse(lot.expiryDate);
+        if (exp == null || take <= 0) continue;
+        final daysLeft = DateTime(exp.year, exp.month, exp.day).difference(day).inDays;
+        if (daysLeft <= withinDays) {
+          out.add(ExpiryAlert(lot: lot, remainingQty: _round(take), daysLeft: daysLeft));
+        }
+      }
+    });
+    out.sort((a, b) => a.daysLeft.compareTo(b.daysLeft));
+    return out;
+  }
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+}
+// ==================== END FILE: lib/domain/stock_alerts.dart ====================
+
+// ==================== FILE: lib/domain/stock_forecast.dart ====================
+/// توقّع نفاد الأصناف: كم يومًا يكفي الرصيد الحالي، ومتى ينفد.
+///
+/// معدّل الاستهلاك اليومي من مصدرين:
+/// • **الفعلي**: متوسط المنصرف المعتمد في آخر فترة (المسودات والأوامر والملغى لا تُحسب).
+/// • **المخطط**: المقرر الشهري للفرد ÷ ٣٠ × القوة الحالية — حاجة القوة كما تقررها
+///   الاستحقاقات، ولو لم يُصرف بعد.
+/// يُعتمد الأكبر منهما: التوقّع للتحذير المبكر، والتحذير المتأخر أسوأ من المبكر.
+library;
+
+import 'strength.dart';
+
+class ForecastInput {
+  const ForecastInput({
+    required this.itemId,
+    required this.balance,
+    required this.consumed,
+    required this.windowDays,
+    this.plannedDaily,
+  });
+
+  final String itemId;
+
+  /// الرصيد الحالي بالوحدة الأساسية.
+  final double balance;
+
+  /// المنصرف المعتمد خلال [windowDays] يومًا بالوحدة الأساسية.
+  final double consumed;
+  final int windowDays;
+
+  /// الحاجة اليومية المقررة بالوحدة الأساسية، أو null إن لم يُعرف مقرر أو قوة.
+  final double? plannedDaily;
+}
+
+class StockForecast {
+  const StockForecast({
+    required this.itemId,
+    required this.balance,
+    required this.actualDaily,
+    required this.plannedDaily,
+    required this.daysLeft,
+    required this.stockoutDate,
+  });
+
+  final String itemId;
+  final double balance;
+  final double actualDaily;
+  final double? plannedDaily;
+
+  /// الأيام الباقية حتى النفاد بالمعدل المعتمد (صفر = نافد الآن).
+  final double daysLeft;
+  final DateTime stockoutDate;
+
+  /// المعدل المعتمد في الحساب.
+  double get daily => plannedDaily != null && plannedDaily! > actualDaily ? plannedDaily! : actualDaily;
+
+  /// هل الحساب مبني على المقرر لا على الصرف الفعلي؟
+  bool get fromPlan => plannedDaily != null && plannedDaily! > actualDaily;
+}
+
+class StockForecasting {
+  const StockForecasting._();
+
+  /// توقّعات الأصناف التي لها استهلاك، الأقرب نفادًا أولًا.
+  /// صنف بلا صرف ولا مقرر لا يُتوقَّع له نفاد فلا يظهر.
+  static List<StockForecast> forecast(Iterable<ForecastInput> inputs, DateTime today) {
+    final day = DateTime(today.year, today.month, today.day);
+    final out = <StockForecast>[];
+    for (final i in inputs) {
+      final actual = i.windowDays > 0 ? i.consumed / i.windowDays : 0.0;
+      final planned = i.plannedDaily;
+      final daily = planned != null && planned > actual ? planned : actual;
+      if (daily <= 0) continue;
+      final left = i.balance <= 0 ? 0.0 : i.balance / daily;
+      out.add(StockForecast(
+        itemId: i.itemId,
+        balance: i.balance,
+        actualDaily: _round(actual),
+        plannedDaily: planned == null ? null : _round(planned),
+        daysLeft: (left * 10).floor() / 10,
+        stockoutDate: day.add(Duration(days: left.floor())),
+      ));
+    }
+    out.sort((a, b) => a.daysLeft.compareTo(b.daysLeft));
+    return out;
+  }
+
+  /// الحاجة اليومية من المقرر: (الشهري بوحدة القياس × معاملها) ÷ ٣٠ × القوة.
+  static double plannedDaily({
+    required double monthlyPerPerson,
+    required double measureFactor,
+    required double strength,
+  }) =>
+      _round(monthlyPerPerson * (measureFactor <= 0 ? 1 : measureFactor) / 30 * strength);
+
+  /// إجمالي القوة: مجموع المعسكرات في آخر يوم سُجّلت فيه قوة حتى [today].
+  ///
+  /// القوة تُحصر بيوم محدد ولا تُجمع أيام (قاعدة `StrengthCalculator`)، فيُؤخذ
+  /// أحدث يوم له حصر كاملًا.
+  static double currentStrength(StrengthCalculator calc, String today) {
+    final days = {for (final r in calc.records) if (r.date.compareTo(today) <= 0) r.date}.toList()..sort();
+    if (days.isEmpty) return 0;
+    final latest = days.last;
+    var total = 0.0;
+    for (final camp in calc.units.where((u) => u.isCamp)) {
+      total += calc.campStrengthOn(camp.id, latest).total;
+    }
+    return _round(total);
+  }
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+}
+// ==================== END FILE: lib/domain/stock_forecast.dart ====================
+
+// ==================== FILE: lib/data/repos/movements_repo.dart ====================
+import 'issue_duplicates.dart';
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+
+import '../../domain/stock_ledger.dart';
+import '../../core/ids.dart';
+import '../../core/ui/imd_format.dart';
+import '../../domain/main_warehouse.dart';
+import '../../domain/rules_engine.dart';
+import '../db/app_database.dart';
+import 'repo_guard.dart';
+import 'audit_repo.dart';
+import 'doc_numbering.dart';
+
+/// سطر إدخال في سند (قبل الحفظ).
+class DocLineInput {
+  const DocLineInput({
+    required this.itemId,
+    required this.itemCode,
+    required this.itemName,
+    required this.unitName,
+    required this.factor,
+    required this.qty,
+    this.notes = '',
+    this.beneficiaryUnitId = '',
+    this.beneficiaryUnitName = '',
+    this.cylinderAction = '',
+    this.expiryDate = '',
+  });
+
+  final String itemId;
+  final String itemCode;
+  final String itemName;
+  final String unitName;
+  final double factor;
+  final double qty;
+  final String notes;
+  final String beneficiaryUnitId;
+  final String beneficiaryUnitName;
+
+  /// عملية الأصناف القابلة للتعبئة (فارغ لغيرها).
+  final String cylinderAction;
+
+  /// تاريخ انتهاء صلاحية الدفعة (سند الوارد فقط)، فارغ إن لم يُحدَّد.
+  final String expiryDate;
+
+  double get baseQty => _round(qty * (factor <= 0 ? 1 : factor));
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+}
+
+/// رصيد صنف في مستودع نزل تحت الصفر.
+class NegativeBalance {
+  const NegativeBalance({required this.warehouse, required this.itemId, required this.qty});
+
+  final String warehouse;
+  final String itemId;
+  final double qty;
+
+  /// مفتاح ثابت للمقارنة بين لقطتين.
+  String get key => '$warehouse|$itemId';
+}
+
+class SaveResult {
+  const SaveResult({required this.ok, this.refNo = '', this.error = ''});
+
+  final bool ok;
+  final String refNo;
+  final String error;
+}
+
+/// الحركات المخزنية: الاستلام والصرف والتحويل والمرتجعات + دفتر أرصدة المستودعات.
+class MovementsRepo {
+  MovementsRepo(this.db);
+
+  final AppDatabase db;
+
+  // ───────── قراءات خام للشاشات (كانت `db.select` مباشرة فيها) ─────────
+  Future<List<Receipt>> allReceipts() => db.select(db.receipts).get();
+  Future<List<Issue>> allIssues() => db.select(db.issues).get();
+  Future<List<Transfer>> allTransfers() => db.select(db.transfers).get();
+  Future<List<Return>> allReturns() => db.select(db.returns).get();
+
+  // نوافذ محدودة للوحات الرقابة: ما ينتظر إجراءً (أي تاريخ) + ما بعد [since] (`YYYY-MM-DD`).
+  // بدل قراءة الجداول كاملة (`all*`) فتنمو الذاكرة مع عمر النظام.
+  // [createdSince]: يضمّ أيضًا ما أُنشئ بعده مهما كان تاريخ سنده (سندٌ بتاريخ قديم أُدخل اليوم).
+  Future<List<Receipt>> receiptsPendingOrSince(String since, {DateTime? createdSince}) =>
+      (db.select(db.receipts)
+            ..where((t) =>
+                t.status.equals('DRAFT') |
+                t.date.isBiggerOrEqualValue(since) |
+                (createdSince == null ? const Constant(false) : t.createdAt.isBiggerOrEqualValue(createdSince))))
+          .get();
+  Future<List<Issue>> issuesPendingOrSince(String since, {DateTime? createdSince}) =>
+      (db.select(db.issues)
+            ..where((t) =>
+                t.status.equals('ORDER') |
+                t.date.isBiggerOrEqualValue(since) |
+                (createdSince == null ? const Constant(false) : t.createdAt.isBiggerOrEqualValue(createdSince))))
+          .get();
+
+  /// [alsoStatuses]: حالات تُقرأ بأي تاريخ إضافةً إلى `PENDING` (لوحة التحكم تعدّ `REJECTED` كلها).
+  Future<List<Transfer>> transfersPendingOrSince(String since,
+          {DateTime? createdSince, List<String> alsoStatuses = const []}) =>
+      (db.select(db.transfers)
+            ..where((t) =>
+                t.status.isIn(['PENDING', ...alsoStatuses]) |
+                t.date.isBiggerOrEqualValue(since) |
+                (createdSince == null ? const Constant(false) : t.createdAt.isBiggerOrEqualValue(createdSince))))
+          .get();
+  Future<List<Return>> returnsSince(String since, {DateTime? createdSince}) => (db.select(db.returns)
+        ..where((t) =>
+            t.date.isBiggerOrEqualValue(since) |
+            (createdSince == null ? const Constant(false) : t.createdAt.isBiggerOrEqualValue(createdSince))))
+      .get();
+
+  /// عدّ استعمال قيمةٍ نصية (مورد/مستودع/جهة) في جدولٍ + آخر تاريخ — تجميعٌ في SQL
+  /// بدل قراءة الجدول كاملًا إلى الذاكرة. [table] و[column] ثابتان من الكود لا من المستخدم.
+  /// المفتاح مقصوصٌ كما في عدّ الشاشات القديم، والفارغ مُهمَل.
+  Future<Map<String, ({int count, String lastDate})>> usageOf(String table, String column, {String where = ''}) async {
+    const tables = {'receipts', 'issues', 'transfers', 'returns'};
+    const columns = {'supplier', 'warehouse', 'dest_warehouse', 'party'};
+    assert(tables.contains(table) && columns.contains(column));
+    if (!tables.contains(table) || !columns.contains(column)) return {};
+    final rows = await db
+        .customSelect('SELECT TRIM($column) AS k, COUNT(*) AS c, MAX(date) AS d FROM "$table" '
+            "WHERE TRIM($column) <> ''${where.isEmpty ? '' : ' AND $where'} GROUP BY TRIM($column)")
+        .get();
+    return {
+      for (final r in rows) r.read<String>('k'): (count: r.read<int>('c'), lastDate: r.readNullable<String>('d') ?? ''),
+    };
+  }
+
+  /// صرف وحدةٍ غير المسودات (مطابقةٌ بالمعرّف أو الاسم) — الفلترة في SQL.
+  Future<List<Issue>> issuesOfUnit(String unitId, String unitName) => (db.select(db.issues)
+        ..where((r) =>
+            r.status.equals('DRAFT').not() &
+            (r.unitId.equals(unitId) |
+                r.beneficiaryUnitId.equals(unitId) |
+                r.beneficiaryUnitName.equals(unitName) |
+                r.recipientDisplay.equals(unitName))))
+      .get();
+
+  /// أحدث أسطر الوارد بتاريخ السند (للمطابقة مع طلبيات الإعاشة).
+  /// عدد السندات (مراجع مميّزة) لا الأسطر — تجميعٌ في SQL.
+  Future<int> distinctDocCount(String table) async {
+    assert(const {'receipts', 'issues'}.contains(table));
+    final r = await db.customSelect('SELECT COUNT(DISTINCT ref_no) AS c FROM "$table"').getSingle();
+    return r.read<int>('c');
+  }
+
+  Future<List<Receipt>> recentReceipts({int limit = 400}) => (db.select(db.receipts)
+        ..orderBy([(t) => OrderingTerm.desc(t.date)])
+        ..limit(limit))
+      .get();
+
+  Future<List<Issue>> approvableIssues() =>
+      (db.select(db.issues)..where((t) => t.status.isIn(approvableIssueStatuses))).get();
+
+  /// حذف أسطر مسودة صرف نهائيًا في معاملةٍ واحدة.
+  Future<void> deleteIssueRows(Iterable<String> ids) => db.transaction(() async {
+        for (final id in ids) {
+          await (db.delete(db.issues)..where((t) => t.id.equals(id))).go();
+        }
+      });
+
+  Future<List<Issue>> orderIssues() => (db.select(db.issues)..where((t) => t.status.equals('ORDER'))).get();
+
+  /// رفض أسطر أمر صرف معلَّق في معاملةٍ واحدة.
+  Future<void> rejectIssueRows(Iterable<Issue> rows, {required String reason, required String by}) =>
+      db.transaction(() async {
+        for (final d in rows) {
+          await (db.update(db.issues)..where((t) => t.id.equals(d.id))).write(IssuesCompanion(
+            status: const Value('REJECTED'),
+            rejectReason: Value(reason.trim()),
+            rejectedBy: Value(by),
+          ));
+        }
+      });
+
+  Future<List<Receipt>> draftReceipts() => (db.select(db.receipts)..where((t) => t.status.equals('DRAFT'))).get();
+  Future<List<Transfer>> pendingTransfers() => (db.select(db.transfers)..where((t) => t.status.equals('PENDING'))).get();
+
+  /// حذف أسطر مسودة وارد نهائيًا في معاملةٍ واحدة.
+  Future<void> deleteReceiptRows(Iterable<String> ids) => db.transaction(() async {
+        for (final id in ids) {
+          await (db.delete(db.receipts)..where((t) => t.id.equals(id))).go();
+        }
+      });
+
+  /// تأكيد استلام أسطر تحويل (تُحفظ ملاحظة كل سطرٍ كما هي).
+  ///
+  /// كله في معاملةٍ واحدة مع فحوصه (M-9): تجميد المستودع الهدف بأمر جرد كان يُفحص
+  /// في الشاشة قبل التأكيد (فأمرُ جردٍ يُفتح بينهما لا يُرى)، والاستلام كان يكتب
+  /// بالمعرّف وحده فيُستلم تحويلٌ أُلغي أو رُفض للتوّ. الآن لا يُستلم إلا المعلَّق،
+  /// وأيُّ سطرٍ تغيّرت حالته يُبطل الاستلام كله.
+  Future<void> markTransfersReceived(Iterable<Transfer> rows) => db.transaction(() async {
+        final list = rows.toList();
+        if (list.isEmpty) return;
+        final denied = RepoGuard.check('transfer', warehouses: [list.first.destWarehouse]);
+        if (denied != null) throw TransferBlocked(denied);
+        final frozen = await frozenMessage(list.first.destWarehouse);
+        if (frozen != null) throw TransferBlocked(frozen);
+        for (final d in list) {
+          final n = await (db.update(db.transfers)..where((t) => t.id.equals(d.id) & t.status.equals('PENDING')))
+              .write(TransfersCompanion(status: const Value('RECEIVED'), notes: Value(d.notes)));
+          if (n != 1) throw const TransferBlocked(_transferChanged);
+        }
+      });
+
+  Future<void> markTransfersRejected(Iterable<Transfer> rows, String reason) => db.transaction(() async {
+        final list = rows.toList();
+        if (list.isEmpty) return;
+        final denied = RepoGuard.check('transfer', warehouses: [list.first.destWarehouse]);
+        if (denied != null) throw TransferBlocked(denied);
+        // الرفض يُعيد الكمية إلى المستودع **المصدر**: مستودعٌ مجمّدٌ بأمر جرد لا يتغيّر
+        // رصيده أثناء العدّ (كان الرفض يمرّ فيُفسد الفرق بين الدفتري والفعلي).
+        final frozen = await frozenMessage(list.first.warehouse);
+        if (frozen != null) throw TransferBlocked(frozen);
+        for (final d in list) {
+          final n = await (db.update(db.transfers)..where((t) => t.id.equals(d.id) & t.status.equals('PENDING')))
+              .write(TransfersCompanion(status: const Value('REJECTED'), rejectReason: Value(reason.trim())));
+          if (n != 1) throw const TransferBlocked(_transferChanged);
+        }
+      });
+
+  static const String _transferChanged = '✖ تغيّرت حالة التحويل منذ عرضه (استُلم أو رُفض أو أُلغي) — حدّث القائمة';
+
+  /// أسطر صرف وحدةٍ مكتملة (لحساب موعد الاستحقاق التالي).
+  Future<List<Issue>> completedIssuesOfUnit(String unitId) =>
+      (db.select(db.issues)..where((t) => t.unitId.equals(unitId) & t.status.equals('COMPLETED'))).get();
+  Future<List<Issue>> completedIssues() => (db.select(db.issues)..where((t) => t.status.equals('COMPLETED'))).get();
+  Future<List<Issue>> issueRowsByRef(String refNo) => (db.select(db.issues)..where((t) => t.refNo.equals(refNo))).get();
+
+  /// تعديل عدد القوة ومدة سندٍ كامل في معاملةٍ واحدة.
+  Future<void> updateIssueStrength(Iterable<Issue> rows, {required double soldiers, required double officers, required int days}) =>
+      db.transaction(() async {
+        for (final d in rows) {
+          await (db.update(db.issues)..where((t) => t.id.equals(d.id))).write(IssuesCompanion(
+            soldierCount: Value(soldiers),
+            officerCount: Value(officers),
+            durationDays: Value(days <= 0 ? 1 : days),
+          ));
+        }
+      });
+
+  Future<List<Receipt>> receiptsOfItem(String itemId) =>
+      (db.select(db.receipts)..where((t) => t.itemId.equals(itemId))).get();
+  Future<List<Issue>> issuesOfItem(String itemId) =>
+      (db.select(db.issues)..where((t) => t.itemId.equals(itemId))).get();
+
+  // ───────── دفتر الأرصدة ─────────
+  /// يبني دفتر الأرصدة من كل الحركات المحفوظة (نفس قواعد stock-ledger.js).
+  Future<StockLedger> ledger() async {
+    final receipts = await db.select(db.receipts).get();
+    final issues = await db.select(db.issues).get();
+    final transfers = await db.select(db.transfers).get();
+    final returns = await db.select(db.returns).get();
+    final opening = await db.select(db.openingBalances).get();
+    final adjustments = await db.select(db.adjustments).get();
+
+    final moves = <MovementRecord>[
+      for (final a in adjustments)
+        MovementRecord(
+          kind: MovementKind.adjustment,
+          warehouse: a.warehouse,
+          itemId: a.itemId,
+          baseQty: a.baseQty,
+          status: a.status,
+          date: a.date,
+        ),
+      for (final o in opening)
+        MovementRecord(
+          kind: MovementKind.opening,
+          warehouse: o.warehouse,
+          itemId: o.itemId,
+          baseQty: o.qty,
+          date: o.date,
+        ),
+      for (final r in receipts)
+        MovementRecord(
+          kind: MovementKind.receipt,
+          warehouse: r.warehouse,
+          itemId: r.itemId,
+          baseQty: r.baseQty,
+          status: r.status,
+          date: r.date,
+          cylinderAction: r.cylinderAction,
+        ),
+      for (final i in issues)
+        MovementRecord(
+          kind: MovementKind.issue,
+          warehouse: i.warehouse,
+          itemId: i.itemId,
+          baseQty: i.baseQty,
+          status: i.status,
+          date: i.date,
+          cylinderAction: i.cylinderAction,
+        ),
+      for (final t in transfers)
+        MovementRecord(
+          kind: MovementKind.transferOut,
+          warehouse: t.warehouse,
+          destWarehouse: t.destWarehouse,
+          itemId: t.itemId,
+          baseQty: t.baseQty,
+          status: t.status,
+          date: t.date,
+        ),
+      for (final r in returns)
+        MovementRecord(
+          kind: r.type == 'TO_SUPPLIER' ? MovementKind.returnToSupplier : MovementKind.returnFromUnit,
+          warehouse: r.warehouse,
+          itemId: r.itemId,
+          baseQty: r.baseQty,
+          status: r.status,
+          condition: r.condition,
+          date: r.date,
+        ),
+    ];
+    return StockLedger(moves);
+  }
+
+  /// الأرصدة محسوبة داخل قاعدة البيانات بـ SUM/GROUP BY بدل تحميل كل الحركات
+  /// إلى الذاكرة كما يفعل [ledger]. القواعد نفسها حرفيًا (انظر `StockLedger`)،
+  /// ويثبت التطابق اختبار تكافؤ يقارن المخرجين على البيانات نفسها.
+  ///
+  /// الفرق يظهر مع كبر البيانات: فحص رصيد صنف واحد كان يقرأ كل سندات النظام.
+  Future<Map<String, double>> balances({String? warehouse, List<String>? scope}) async {
+    final rows = await _balanceRows(warehouse: warehouse, scope: scope);
+    final out = <String, double>{};
+    for (final (_, item, qty) in rows) {
+      out[item] = _roundQty((out[item] ?? 0) + qty);
+    }
+    return out;
+  }
+
+  /// أرصدة كل المستودعات دفعة واحدة: المستودع ← (الصنف ← الرصيد).
+  Future<Map<String, Map<String, double>>> balancesByWarehouse({List<String>? scope}) async {
+    final out = <String, Map<String, double>>{};
+    for (final (wh, item, qty) in await _balanceRows(scope: scope)) {
+      out.putIfAbsent(wh, () => {})[item] = qty;
+    }
+    return out;
+  }
+
+  /// الشكلان معًا — الإجمالي لكل صنف والمفصَّل بالمستودع — من **تجميعٍ واحد**.
+  ///
+  /// شاشةٌ تحتاج الشكلين (التنبيهات: الحد الأدنى والتوقّع على الإجمالي،
+  /// وانتهاء الصلاحية على المفصَّل) كانت تنادي [balances] و[balancesByWarehouse]
+  /// كلًّا على حدة، فيُجمَع تاريخُ الحركات كلُّه ثلاث مرات لتحميلٍ واحد.
+  Future<({Map<String, double> total, Map<String, Map<String, double>> byWarehouse})> balanceViews({
+    List<String>? scope,
+  }) async {
+    final total = <String, double>{};
+    final byWarehouse = <String, Map<String, double>>{};
+    for (final (wh, item, qty) in await _balanceRows(scope: scope)) {
+      total[item] = _roundQty((total[item] ?? 0) + qty);
+      byWarehouse.putIfAbsent(wh, () => {})[item] = qty;
+    }
+    return (total: total, byWarehouse: byWarehouse);
+  }
+
+  /// الأرصدة السالبة الآن (مستودع × صنف)، مرتَّبة بالأشدّ عجزًا أولًا. [scope] يحصرها
+  /// بمستودعات المستخدم (`null` = الكل). السالب لا ينشأ من حفظ سند (فحص الرصيد يمنعه)
+  /// بل من دمج جهازين صرف كلٌّ منهما الرصيد نفسه قبل أن يتزامنا.
+  Future<List<NegativeBalance>> negativeBalances({List<String>? scope}) async {
+    final out = <NegativeBalance>[
+      for (final (wh, item, qty) in await _balanceRows(scope: scope))
+        if (qty < 0 && wh.isNotEmpty && item.isNotEmpty)
+          NegativeBalance(warehouse: wh, itemId: item, qty: qty),
+    ]..sort((a, b) => a.qty.compareTo(b.qty));
+    return out;
+  }
+
+  /// رصيد صنفٍ واحد — يُجمَع في القاعدة على ذلك الصنف وحده لا على كل الأصناف.
+  Future<double> balanceOf(String itemId, {String? warehouse}) async {
+    var total = 0.0;
+    for (final (_, _, qty) in await _balanceRows(warehouse: warehouse, itemId: itemId)) {
+      total += qty;
+    }
+    return _roundQty(total);
+  }
+
+  /// فحص كفاية رصيد مستودع واحد — قواعد `StockLedger.check` نفسها، لكن على
+  /// أرصدة [balances] المحسوبة في قاعدة البيانات بدل تحميل كل الحركات.
+  Future<StockCheck> checkStock(String warehouse, Map<String, double> requiredBaseQty) async {
+    final bal = await balances(warehouse: warehouse);
+    for (final entry in requiredBaseQty.entries) {
+      final have = bal[entry.key] ?? 0;
+      if (entry.value > have + 1e-9) {
+        return StockCheck(ok: false, itemId: entry.key, available: have, requested: entry.value);
+      }
+    }
+    return const StockCheck(ok: true);
+  }
+
+  /// (المستودع، الصنف، الرصيد) لكل تركيبة لها حركة.
+  ///
+  /// [warehouse] و[scope] و[itemId] تُدفَع إلى SQL لا تُصفّى في Dart: طلبُ رصيد
+  /// صنفٍ واحد في مستودعٍ واحد كان يجمع تاريخَ الحركات كلَّه ثم يُهمل كلَّ شيءٍ
+  /// إلا سطرًا. والتصفية على الاسم المستعار `wh` سليمة: هو العمودُ المناسب في كل
+  /// فرعٍ من `UNION ALL` (في التحويل يكون `warehouse` للصادر و`dest_warehouse`
+  /// للوارد)، فشرطٌ واحدٌ عليه يصحّ على الفروع كلها.
+  Future<List<(String, String, double)>> _balanceRows({
+    String? warehouse,
+    List<String>? scope,
+    String? itemId,
+  }) async {
+    const inactive = "('DRAFT','ORDER','CANCELLED','REJECTED')";
+    final vars = <Variable<Object>>[];
+    final extra = StringBuffer();
+    // المستودع المحدَّد يُقدَّم على النطاق — كما في [balances] حرفيًّا.
+    if (warehouse != null && warehouse.isNotEmpty) {
+      extra.write(' AND wh = ?');
+      vars.add(Variable<String>(warehouse));
+    } else if (scope != null) {
+      if (scope.isEmpty) return const []; // نطاقٌ فارغ = لا شيء (فشلٌ مغلق)
+      extra.write(' AND wh IN (${List.filled(scope.length, '?').join(', ')})');
+      vars.addAll([for (final w in scope) Variable<String>(w)]);
+    }
+    if (itemId != null && itemId.isNotEmpty) {
+      extra.write(' AND item = ?');
+      vars.add(Variable<String>(itemId));
+    }
+    final sql = """
+      SELECT wh, item, ROUND(SUM(q), 3) AS total FROM (
+        SELECT warehouse AS wh, item_id AS item, qty AS q FROM opening_balances
+        UNION ALL
+        -- توريد التعبئة لا يزيد عدد الأسطوانات (انظر `MovementRecord.changesCount`).
+        SELECT warehouse, item_id, base_qty FROM receipts
+          WHERE status NOT IN $inactive AND cylinder_action <> 'REFILL'
+        UNION ALL
+        -- الاستبدال والإرسال للتعبئة لا ينقصان العدد: الأسطوانة باقية ملك المستودع.
+        SELECT warehouse, item_id, -base_qty FROM issues
+          WHERE status NOT IN $inactive AND cylinder_action NOT IN ('EXCHANGE','SEND_REFILL')
+        UNION ALL
+        SELECT warehouse, item_id, base_qty FROM adjustments
+          WHERE status NOT IN $inactive
+        UNION ALL
+        SELECT warehouse, item_id, base_qty FROM "returns"
+          WHERE type <> 'TO_SUPPLIER' AND condition <> 'تالفة' AND status NOT IN $inactive
+        UNION ALL
+        SELECT warehouse, item_id, -base_qty FROM "returns"
+          WHERE type = 'TO_SUPPLIER' AND status NOT IN $inactive
+        UNION ALL
+        SELECT warehouse, item_id, -base_qty FROM transfers
+          WHERE status NOT IN ('REJECTED','CANCELLED')
+        UNION ALL
+        SELECT dest_warehouse, item_id, base_qty FROM transfers
+          WHERE status = 'RECEIVED'
+      )
+      -- الحركة الصفرية تُتجاهل قبل الجمع، تمامًا كما يتجاهلها `StockLedger.add`،
+      -- وإلا ظهر صنف لم تمسّه حركة حقيقية برصيد صفر.
+      WHERE wh <> '' AND item <> '' AND q <> 0$extra
+      GROUP BY wh, item
+    """;
+    final rows = await db.customSelect(sql, variables: vars).get();
+    return [
+      for (final r in rows)
+        (
+          r.read<String>('wh'),
+          r.read<String>('item'),
+          _roundQty(r.read<double>('total')),
+        ),
+    ];
+  }
+
+  static double _roundQty(double v) => (v * 1000).round() / 1000;
+
+  /// رقم أمر الجرد المجمِّد المفتوح على المستودع، أو null إن لم يوجد.
+  Future<String?> frozenOrder(String warehouse) async {
+    if (warehouse.isEmpty) return null;
+    final rows = await (db.select(db.stocktakes)
+          ..where((t) =>
+              t.warehouse.equals(warehouse) &
+              t.freeze.equals(true) &
+              t.status.isNotIn(const ['CLOSED', 'CANCELLED'])))
+        .get();
+    return rows.isEmpty ? null : rows.first.orderNo;
+  }
+
+  /// رسالة منع الحركة على مستودع مجمّد — نص `wrapGuards` في stocktake-center.js، أو null إن لم يكن مجمّدًا.
+  Future<String?> frozenMessage(String warehouse) async {
+    final no = await frozenOrder(warehouse);
+    if (no == null) return null;
+    return '✖ المستودع «$warehouse» مجمّد بسبب أمر الجرد $no — لا يمكن تنفيذ الحركة حتى اعتماد الجرد أو إلغائه';
+  }
+
+  // ───────── حفظ السندات ─────────
+  /// `rcSave(draft)` — الحفظ كمسودة أو الاعتماد النهائي. عند إعادة حفظ مسودة محمّلة
+  /// (`replaceDraft`) تُحذف سطور المسودة القديمة بنفس المرجع أولًا.
+  Future<SaveResult> saveReceipt({
+    required String warehouse,
+    required String supplier,
+    required String date,
+    required List<DocLineInput> lines,
+    String refNo = '',
+    String invoiceNo = '',
+    String committee = '',
+    String supervision = '',
+    String audit = '',
+    String notes = '',
+    bool draft = false,
+    bool replaceDraft = false,
+    String createdBy = '',
+    User? actor,
+  }) async {
+    final denied = RepoGuard.check('receive', warehouses: [warehouse]);
+    if (denied != null) return SaveResult(ok: false, error: denied);
+    if (lines.isEmpty) return const SaveResult(ok: false, error: '✖ القائمة فارغة — أضف صنفًا واحدًا على الأقل');
+    if (warehouse.isEmpty) return const SaveResult(ok: false, error: '✖ اختر المستودع (أو أضف واحدًا بزر ➕)');
+    final frozen = await frozenMessage(warehouse);
+    if (frozen != null) return SaveResult(ok: false, error: frozen);
+    final ref = refNo.isNotEmpty ? refNo : await nextRef('receipts', 'و-');
+    await db.transaction(() async {
+      if (replaceDraft) {
+        await (db.delete(db.receipts)..where((t) => t.refNo.equals(ref) & t.status.equals('DRAFT'))).go();
+      }
+      await _numbering.claim('receipts', 'و-', ref);
+      for (final l in lines) {
+        await db.into(db.receipts).insert(ReceiptsCompanion.insert(
+              id: _newId('rc'),
+              refNo: Value(ref),
+              date: Value(date),
+              warehouse: Value(warehouse),
+              itemId: Value(l.itemId),
+              itemCode: Value(l.itemCode),
+              itemName: Value(l.itemName),
+              unitName: Value(l.unitName),
+              factor: Value(l.factor),
+              qty: Value(l.qty),
+              baseQty: Value(l.baseQty),
+              status: Value(draft ? 'DRAFT' : 'COMPLETED'),
+              notes: Value(l.notes.isEmpty ? notes : l.notes),
+              createdBy: Value(createdBy),
+              supplier: Value(supplier),
+              invoiceNo: Value(invoiceNo),
+              committee: Value(committee),
+              supervision: Value(supervision),
+              audit: Value(audit),
+              cylinderAction: Value(l.cylinderAction),
+              expiryDate: Value(l.expiryDate),
+            ));
+      }
+    });
+    await _auditSave(
+      action: draft ? 'RECEIPT_DRAFT_SAVED' : 'RECEIPT_COMPLETED',
+      entityType: 'receipt',
+      summary: draft ? 'حفظ مسودة سند وارد' : 'اعتماد سند وارد',
+      refNo: ref,
+      warehouse: warehouse,
+      target: supplier,
+      status: draft ? 'DRAFT' : 'COMPLETED',
+      lines: lines,
+      actorEmail: createdBy,
+      actor: actor,
+    );
+    return SaveResult(ok: true, refNo: ref);
+  }
+
+  /// `stockErrorFromMap` بعد تغليف stock-ledger.js: رسالة عدم كفاية رصيد المستودع.
+  static String stockError(Item? item, String warehouse, double have, double need) =>
+      '✖ رصيد «${item?.name ?? ''}» في مستودع «$warehouse» لا يكفي '
+      '(${_nfPlain(have)} ${item?.baseUnit ?? ''} متاح، المطلوب ${_nfPlain(need)})';
+
+  static String _nfPlain(double v) => nf((v * 1000).round() / 1000);
+
+  /// `hasRefConflict(col, ref, excludeStatus)` — يوجد مستند بنفس المرجع بحالة غير المستثناة.
+  Future<bool> hasRefConflict(String table, String ref, String excludeStatus) async {
+    final rows = await db
+        .customSelect('SELECT status FROM $table WHERE ref_no = ? LIMIT 20', variables: [Variable.withString(ref)])
+        .get();
+    return rows.any((r) => excludeStatus.isEmpty || r.data['status'] != excludeStatus);
+  }
+
+  /// كتابة حدث الحفظ في سجل التدقيق.
+  Future<void> _auditSave({
+    required String action,
+    required String entityType,
+    required String summary,
+    required String refNo,
+    required String warehouse,
+    required String target,
+    required String status,
+    required List<DocLineInput> lines,
+    String risk = 'normal',
+    String actorEmail = '',
+    User? actor,
+    Map<String, dynamic> extra = const {},
+  }) =>
+      AuditRepo(db).write(action, entityType, summary, actor: actor, actorEmail: actorEmail, details: {
+        'refNo': refNo,
+        'warehouse': warehouse,
+        'target': target,
+        'status': status,
+        'itemCount': lines.length,
+        'totalBaseQty': lines.fold<double>(0, (a, l) => a + l.baseQty),
+        'risk': risk,
+        ...extra,
+      });
+
+  /// سندات صرفٍ نافذة مطابقة (الجهة والمستودع والتاريخ والأصناف والكميات) — للتنبيه من التكرار.
+  Future<List<IssueDuplicate>> duplicateIssueRefs({
+    required String warehouse,
+    required String date,
+    required List<DocLineInput> lines,
+    String facilityId = '',
+    String unitId = '',
+    String recipientDisplay = '',
+    String excludeRef = '',
+  }) =>
+      db.duplicateIssues(
+        warehouse: warehouse,
+        date: date,
+        baseTotals: _sumByItem(lines),
+        facilityId: facilityId,
+        unitId: unitId,
+        recipientDisplay: recipientDisplay,
+        excludeRef: excludeRef,
+      );
+
+  Future<SaveResult> saveIssue({
+    required String warehouse,
+    required String recipientDisplay,
+    required String date,
+    required List<DocLineInput> lines,
+    int targetType = 0,
+    String unitId = '',
+    String facilityId = '',
+    double soldierCount = 0,
+    int durationDays = 1,
+    String refNo = '',
+    String notes = '',
+    String receiverName = '',
+    String status = 'COMPLETED',
+    String createdBy = '',
+    User? actor,
+    // صرف الوجبات وحده يمرّره، بعد توقيع الآمر على تجاوز القفل ([ruleBlock]).
+    bool allowRuleLocks = false,
+  }) async {
+    final denied = RepoGuard.check('issue', warehouses: [warehouse]);
+    if (denied != null) return SaveResult(ok: false, error: denied);
+    if (lines.isEmpty) return const SaveResult(ok: false, error: '✖ أضف صنفًا واحدًا على الأقل');
+    if (warehouse.isEmpty) return const SaveResult(ok: false, error: '✖ اختر المستودع');
+    final frozenMsg = await frozenMessage(warehouse);
+    if (frozenMsg != null) return SaveResult(ok: false, error: frozenMsg);
+
+    final ref = refNo.isNotEmpty ? refNo : await nextRef('issues', 'ص-');
+    // فحص الرصيد داخل المعاملة نفسها: خارجها تفصله عن الإدخال فجوةٌ يمرّ فيها سندٌ آخر.
+    final stockFailure = await db.transaction<SaveResult?>(() async {
+      // التجميد داخل المعاملة أيضًا (كما في التحويل): أمرُ جردٍ يُفتح بين الفحص والحفظ لا يمرّ.
+      final frozenNow = await frozenMessage(warehouse);
+      if (frozenNow != null) return SaveResult(ok: false, error: frozenNow);
+      if (status == 'COMPLETED') {
+        final check = await checkStock(warehouse, _sumByItem(lines));
+        if (!check.ok) {
+          final item = await (db.select(db.items)..where((t) => t.id.equals(check.itemId))).getSingleOrNull();
+          return SaveResult(ok: false, error: stockError(item, warehouse, check.available, check.requested));
+        }
+        final blocked = await ruleBlock(warehouse, lines, allowLocks: allowRuleLocks);
+        if (blocked != null) return SaveResult(ok: false, error: blocked);
+      }
+      await _numbering.claim('issues', 'ص-', ref);
+      for (final l in lines) {
+        await db.into(db.issues).insert(IssuesCompanion.insert(
+              id: _newId('is'),
+              refNo: Value(ref),
+              date: Value(date),
+              warehouse: Value(warehouse),
+              itemId: Value(l.itemId),
+              itemCode: Value(l.itemCode),
+              itemName: Value(l.itemName),
+              unitName: Value(l.unitName),
+              factor: Value(l.factor),
+              qty: Value(l.qty),
+              baseQty: Value(l.baseQty),
+              status: Value(status),
+              notes: Value(l.notes.isEmpty ? notes : l.notes),
+              createdBy: Value(createdBy),
+              targetType: Value(targetType),
+              recipientDisplay: Value(recipientDisplay),
+              unitId: Value(unitId),
+              facilityId: Value(facilityId),
+              beneficiaryUnitId: Value(l.beneficiaryUnitId),
+              beneficiaryUnitName: Value(l.beneficiaryUnitName),
+              soldierCount: Value(soldierCount),
+              durationDays: Value(durationDays),
+              receiverName: Value(receiverName.trim()),
+              cylinderAction: Value(l.cylinderAction),
+            ));
+      }
+      return null;
+    });
+    if (stockFailure != null) return stockFailure;
+    await _auditSave(
+      action: status == 'COMPLETED'
+          ? 'ISSUE_COMPLETED'
+          : (status == 'ORDER' ? 'ISSUE_ORDER_CREATED' : 'ISSUE_DRAFT_SAVED'),
+      entityType: 'issue',
+      summary: status == 'COMPLETED'
+          ? 'اعتماد سند صرف وخصم الرصيد'
+          : (status == 'ORDER' ? 'إرسال أمر صرف للمستودع' : 'حفظ مسودة صرف'),
+      refNo: ref,
+      warehouse: warehouse,
+      target: recipientDisplay,
+      status: status,
+      lines: lines,
+      actorEmail: createdBy,
+      actor: actor,
+      risk: (status == 'COMPLETED' || status == 'ORDER') ? 'sensitive' : 'normal',
+    );
+    return SaveResult(ok: true, refNo: ref);
+  }
+
+  Future<SaveResult> saveTransfer({
+    required String fromWarehouse,
+    required String toWarehouse,
+    required String date,
+    required List<DocLineInput> lines,
+    String campId = '',
+    String campName = '',
+    double strength = 0,
+    int durationDays = 1,
+    String refNo = '',
+    String notes = '',
+    String createdBy = '',
+    User? actor,
+    Future<String?> Function(String refNo)? linked,
+  }) async {
+    // الوجهة قد تكون خارج النطاق (الإرسال إلى معسكرٍ آخر)؛ المصدر لا.
+    final denied = RepoGuard.check('transfer', warehouses: [fromWarehouse]);
+    if (denied != null) return SaveResult(ok: false, error: denied);
+    if (lines.isEmpty) return const SaveResult(ok: false, error: 'لا توجد أصناف في السند');
+    if (fromWarehouse.isEmpty || toWarehouse.isEmpty) {
+      return const SaveResult(ok: false, error: 'اختر المستودع المصدر والهدف');
+    }
+    if (fromWarehouse == toWarehouse) {
+      return const SaveResult(ok: false, error: 'لا يمكن التحويل إلى نفس المستودع');
+    }
+
+    // قيد تغذية المعسكرات: من المخزن الرئيسي وحده. يُفحص هنا لا في الشاشة —
+    // إخفاء الخيار من القائمة تجميل، والمنع عند الحفظ هو الحماية.
+    //
+    // والوجهة تُعدّ معسكرًا بأمرين: وسمُ السند بمعسكر، **أو** مطابقة اسم
+    // المستودع لاسم معسكر. الاكتفاء بالوسم يترك ثغرة: سندٌ يُحفظ بلا وسم
+    // يمرّ من معسكر إلى معسكر بلا مانع.
+    {
+      final warehouses = await db.select(db.warehouses).get();
+      final campNames = {
+        for (final u in await db.select(db.beneficiaryUnits).get())
+          if (u.isCamp || u.type == 'camp') u.name.trim(),
+      }..removeWhere((v) => v.isEmpty);
+      final refs = [
+        for (final w in warehouses) WarehouseRef(id: w.id, name: w.name, isMain: w.isMain),
+      ];
+      final toCamp = campId.isNotEmpty || campNames.contains(toWarehouse.trim());
+      final fromCamp = campNames.contains(fromWarehouse.trim());
+
+      final error = MainWarehouse.validate(
+        fromWarehouse: fromWarehouse,
+        destWarehouse: toWarehouse,
+        toCamp: toCamp,
+        fromCamp: fromCamp,
+        warehouses: refs,
+      );
+      if (error != null) return SaveResult(ok: false, error: '✖ $error');
+    }
+
+    final frozen = await frozenOrder(fromWarehouse);
+    if (frozen != null) {
+      return SaveResult(ok: false, error: 'المستودع مجمّد بأمر الجرد $frozen — لا تُقبل أي حركة حتى اعتماده');
+    }
+    final ref = refNo.isNotEmpty ? refNo : await nextRef('transfers', 'ح-');
+    // فحص الرصيد داخل المعاملة نفسها (انظر saveIssue).
+    final SaveResult? stockFailure;
+    try {
+      stockFailure = await db.transaction<SaveResult?>(() async {
+      // التجميد داخل المعاملة أيضًا: أمرُ جردٍ يُفتح بين الفحص والحفظ لا يمرّ.
+      final frozenNow = await frozenOrder(fromWarehouse);
+      if (frozenNow != null) {
+        return SaveResult(ok: false, error: 'المستودع مجمّد بأمر الجرد $frozenNow — لا تُقبل أي حركة حتى اعتماده');
+      }
+      final check = await checkStock(fromWarehouse, _sumByItem(lines));
+      final blocked = await ruleBlock(fromWarehouse, lines);
+      if (blocked != null) return SaveResult(ok: false, error: blocked);
+      if (!check.ok) {
+        return SaveResult(
+          ok: false,
+          error: 'رصيد المستودع «$fromWarehouse» لا يكفي (${_fmt(check.available)} متاح)',
+        );
+      }
+      await _numbering.claim('transfers', 'ح-', ref);
+      for (final l in lines) {
+        await db.into(db.transfers).insert(TransfersCompanion.insert(
+              id: _newId('tr'),
+              refNo: Value(ref),
+              date: Value(date),
+              warehouse: Value(fromWarehouse),
+              itemId: Value(l.itemId),
+              itemCode: Value(l.itemCode),
+              itemName: Value(l.itemName),
+              unitName: Value(l.unitName),
+              factor: Value(l.factor),
+              qty: Value(l.qty),
+              baseQty: Value(l.baseQty),
+              status: const Value('PENDING'),
+              notes: Value(l.notes.isEmpty ? notes : l.notes),
+              createdBy: Value(createdBy),
+              destWarehouse: Value(toWarehouse),
+              cylinderAction: Value(l.cylinderAction),
+              campId: Value(campId),
+              campName: Value(campName),
+              strength: Value(strength),
+              durationDays: Value(durationDays),
+            ));
+      }
+      // ما يُربط بالتحويل (طلبية الإعاشة) في المعاملة نفسها (M-10): كان الربط
+      // خطوةً بعد الحفظ، فتعثّرُها أو انقطاعٌ بينهما يُبقي الطلبية «جاهزة»
+      // والتحويلُ مُرسَل — فتُحوَّل مرةً ثانية. الآن ينجحان معًا أو لا يُحفظ شيء.
+      if (linked != null) {
+        final error = await linked(ref);
+        if (error != null) throw _LinkAbort(error);
+      }
+      return null;
+    });
+    } on _LinkAbort catch (e) {
+      return SaveResult(ok: false, error: '✖ لم يُرسل التحويل: تعذّر ربط الطلبية — ${e.message}');
+    }
+    if (stockFailure != null) return stockFailure;
+    await _auditSave(
+      action: 'TRANSFER_SENT',
+      entityType: 'transfer',
+      summary: 'إرسال تحويل مخزني معلق',
+      refNo: ref,
+      warehouse: fromWarehouse,
+      target: toWarehouse,
+      status: 'PENDING',
+      lines: lines,
+      actorEmail: createdBy,
+      actor: actor,
+      risk: 'sensitive',
+    );
+    return SaveResult(ok: true, refNo: ref);
+  }
+
+  /// استلام تحويل معلّق في المستودع الهدف (يضيف الرصيد هناك).
+  Future<void> receiveTransfer(String refNo, {String receivedBy = ''}) async {
+    final rows = await db.transaction(() async {
+      final rows = await (db.select(db.transfers)..where((t) => t.refNo.equals(refNo))).get();
+      if (rows.isEmpty) return rows;
+      final frozen = await frozenMessage(rows.first.destWarehouse);
+      if (frozen != null) throw TransferBlocked(frozen);
+      await (db.update(db.transfers)..where((t) => t.refNo.equals(refNo) & t.status.equals('PENDING')))
+          .write(const TransfersCompanion(status: Value('RECEIVED')));
+      return rows;
+    });
+    if (rows.isNotEmpty) {
+      await AuditRepo(db).log(
+        action: 'transfer.receive',
+        entityType: 'تحويل مخزني',
+        summary: 'استلام التحويل $refNo في مستودع ${rows.first.destWarehouse}',
+        details: {'refNo': refNo, 'from': rows.first.warehouse, 'to': rows.first.destWarehouse},
+        actorEmail: receivedBy,
+      );
+    }
+  }
+
+  Future<void> rejectTransfer(String refNo, String reason, {String rejectedBy = ''}) async {
+    final denied = RepoGuard.check('transfer');
+    if (denied != null) throw TransferBlocked(denied);
+    await (db.update(db.transfers)..where((t) => t.refNo.equals(refNo) & t.status.equals('PENDING')))
+        .write(TransfersCompanion(status: const Value('REJECTED'), rejectReason: Value(reason)));
+    await AuditRepo(db).log(
+      action: 'transfer.reject',
+      entityType: 'تحويل مخزني',
+      summary: 'رفض التحويل $refNo — $reason',
+      details: {'refNo': refNo, 'reason': reason},
+      risk: AuditRepo.riskHigh,
+      actorEmail: rejectedBy,
+    );
+  }
+
+  /// التحويلات المعلّقة الواردة إلى مستودعات المستخدم (بانتظار الاستلام).
+  Future<List<Transfer>> pendingIncoming({List<String>? scope}) async {
+    final rows = await (db.select(db.transfers)..where((t) => t.status.equals('PENDING'))).get();
+    final filtered =
+        scope == null ? rows : rows.where((t) => scope.contains(t.destWarehouse)).toList();
+    filtered.sort((a, b) => b.date.compareTo(a.date));
+    return filtered;
+  }
+
+  /// أوامر الصرف التي تنتظر الاعتماد (لا أثر لها على الرصيد قبل اعتمادها).
+  Future<List<Issue>> issueOrders({List<String>? scope}) async {
+    final rows = await (db.select(db.issues)..where((t) => t.status.equals('ORDER'))).get();
+    final filtered = scope == null ? rows : rows.where((i) => scope.contains(i.warehouse)).toList();
+    filtered.sort((a, b) => b.date.compareTo(a.date));
+    return filtered;
+  }
+
+  /// اعتماد أمر صرف بمرجعه: يتحول إلى سند منصرف بعد التأكد من كفاية رصيد المستودع.
+  Future<SaveResult> approveIssueOrder(String refNo, {String approvedBy = '', User? actor}) async {
+    final rows = await (db.select(db.issues)
+          ..where((t) => t.refNo.equals(refNo) & t.status.isIn(approvableIssueStatuses)))
+        .get();
+    if (rows.isEmpty) return const SaveResult(ok: false, error: 'أمر الصرف غير موجود');
+    return approveIssues(
+      rows,
+      approvedBy: approvedBy,
+      actor: actor,
+      action: 'ISSUE_DRAFT_APPROVED',
+      summary: 'اعتماد أمر/مسودة صرف وخصم الرصيد',
+    );
+  }
+
+  /// حالات الصرف التي تنتظر الاعتماد ولا أثر لها على الرصيد قبله.
+  static const List<String> approvableIssueStatuses = ['ORDER', 'DRAFT'];
+
+  /// اعتماد سطور أمر صرف أو مسودة صرف (مجموعة سند واحد) وخصمها من الرصيد.
+  ///
+  /// الطريق الوحيد للاعتماد من الشاشات: يرفض المستودع المجمّد بأمر جرد، ويفحص
+  /// كفاية رصيد **مستودع السند نفسه** (لا الرصيد الإجمالي لكل المستودعات)،
+  /// ويعيد الفحص والتحديث داخل معاملة واحدة حتى لا يُعتمد سندان على الرصيد نفسه.
+  /// السطور التي تغيّرت حالتها منذ عرضها (اعتُمدت أو رُفضت من جهاز آخر) لا تُمس.
+  Future<SaveResult> approveIssues(
+    List<Issue> rows, {
+    String approvedBy = '',
+    User? actor,
+    String action = 'ISSUE_DRAFT_APPROVED',
+    String summary = 'اعتماد أمر/مسودة صرف وخصم الرصيد',
+  }) async {
+    if (rows.isEmpty) return const SaveResult(ok: false, error: 'أمر الصرف غير موجود');
+    final warehouse = rows.first.warehouse;
+    final refNo = rows.first.refNo;
+    if (rows.any((r) => r.warehouse != warehouse)) {
+      return const SaveResult(ok: false, error: '✖ سطور السند موزعة على أكثر من مستودع — راجع السند قبل اعتماده');
+    }
+    final frozen = await frozenMessage(warehouse);
+    if (frozen != null) return SaveResult(ok: false, error: frozen);
+
+    final required = <String, double>{};
+    for (final r in rows) {
+      required[r.itemId] = _round((required[r.itemId] ?? 0) + r.baseQty);
+    }
+    final by = approvedBy.isNotEmpty ? approvedBy : (actor?.email ?? '');
+    String? error;
+    try {
+      error = await db.transaction<String?>(() async {
+        final check = await checkStock(warehouse, required);
+        if (!check.ok) {
+          final item =
+              await (db.select(db.items)..where((t) => t.id.equals(check.itemId))).getSingleOrNull();
+          return stockError(item, warehouse, check.available, check.requested);
+        }
+        // قواعد الجهة (`block`/`lock`) كما في الصرف المباشر: أمرُ صرفٍ يُحفظ ثم يُعتمد
+        // كان يتخطّاها، والاعتماد هو لحظة خروج الكمية.
+        final blocked = await ruleBlock(warehouse, [
+          for (final r in rows)
+            DocLineInput(
+              itemId: r.itemId,
+              itemCode: r.itemCode,
+              itemName: r.itemName,
+              unitName: r.unitName,
+              factor: r.factor,
+              qty: r.qty,
+            ),
+        ]);
+        if (blocked != null) return blocked;
+        final changed = await (db.update(db.issues)
+              ..where((t) =>
+                  t.id.isIn(rows.map((r) => r.id)) & t.status.isIn(approvableIssueStatuses)))
+            .write(IssuesCompanion(status: const Value('COMPLETED'), approvedBy: Value(by)));
+        // تغيّر السند منذ عرضه ⇒ لا اعتماد جزئي: الاستثناء يُرجع المعاملة كلها.
+        if (changed != rows.length) throw _StaleDocument();
+        return null;
+      });
+    } on _StaleDocument {
+      error = '✖ تغيّر السند منذ فتحه (اعتُمد أو رُفض) — حدّث القائمة وأعد المحاولة';
+    }
+    if (error != null) return SaveResult(ok: false, error: error);
+
+    await AuditRepo(db).write(action, 'issue', summary,
+        actor: actor,
+        actorEmail: by,
+        details: {
+          'refNo': refNo,
+          'warehouse': warehouse,
+          'target': rows.first.recipientDisplay,
+          'status': 'COMPLETED',
+          'itemCount': rows.length,
+          'totalBaseQty': rows.fold<double>(0, (a, b) => a + b.baseQty),
+          'risk': 'sensitive',
+        });
+    return SaveResult(ok: true, refNo: refNo);
+  }
+
+  /// اعتماد مسودة وارد (مجموعة سند واحد) وإضافة كمياتها إلى الرصيد.
+  /// يرفض المستودع المجمّد بأمر جرد، كما يرفضه الحفظ المباشر.
+  Future<SaveResult> approveReceiptDraft(List<Receipt> rows, {User? actor}) async {
+    if (rows.isEmpty) return const SaveResult(ok: false, error: 'المسودة غير موجودة');
+    final warehouse = rows.first.warehouse;
+    final frozen = await frozenMessage(warehouse);
+    if (frozen != null) return SaveResult(ok: false, error: frozen);
+    await db.transaction(() async {
+      await (db.update(db.receipts)
+            ..where((t) => t.id.isIn(rows.map((r) => r.id)) & t.status.equals('DRAFT')))
+          .write(const ReceiptsCompanion(status: Value('COMPLETED')));
+    });
+    await AuditRepo(db).write('RECEIPT_DRAFT_APPROVED', 'receipt', 'اعتماد مسودة وارد وإضافة الرصيد',
+        actor: actor,
+        details: {
+          'refNo': rows.first.refNo,
+          'warehouse': warehouse,
+          'target': rows.first.supplier,
+          'status': 'COMPLETED',
+          'itemCount': rows.length,
+          'totalBaseQty': rows.fold<double>(0, (a, b) => a + b.baseQty),
+          'risk': 'sensitive',
+        });
+    return SaveResult(ok: true, refNo: rows.first.refNo);
+  }
+
+  Future<void> cancelIssueOrder(String refNo, String reason, {String cancelledBy = ''}) async {
+    await (db.update(db.issues)..where((t) => t.refNo.equals(refNo) & t.status.equals('ORDER')))
+        .write(IssuesCompanion(status: const Value('CANCELLED'), notes: Value('ملغى: $reason')));
+    await AuditRepo(db).log(
+      action: 'issue.cancelOrder',
+      entityType: 'أمر صرف',
+      summary: 'إلغاء أمر الصرف $refNo — $reason',
+      details: {'refNo': refNo, 'reason': reason},
+      risk: AuditRepo.riskHigh,
+      actorEmail: cancelledBy,
+    );
+  }
+
+  Future<SaveResult> saveReturn({
+    required String warehouse,
+    required String party,
+    required String date,
+    required List<DocLineInput> lines,
+    String type = 'FROM_UNIT', // FROM_UNIT | TO_SUPPLIER
+    String beneficiaryUnitId = '',
+    String beneficiaryUnitName = '',
+    String condition = 'صالحة',
+    String origRef = '',
+    String refNo = '',
+    String notes = '',
+    String createdBy = '',
+    User? actor,
+  }) async {
+    final denied = RepoGuard.check('returns', warehouses: [warehouse]);
+    if (denied != null) return SaveResult(ok: false, error: denied);
+    if (lines.isEmpty) return const SaveResult(ok: false, error: '✖ أضف صنفًا واحدًا على الأقل');
+    if (warehouse.isEmpty) return const SaveResult(ok: false, error: '✖ اختر المستودع');
+    final frozenMsg = await frozenMessage(warehouse);
+    if (frozenMsg != null) return SaveResult(ok: false, error: frozenMsg);
+
+    final ref = refNo.isNotEmpty ? refNo : await nextRef('returns', 'رد-');
+    // فحص الرصيد داخل المعاملة نفسها (انظر saveIssue).
+    final stockFailure = await db.transaction<SaveResult?>(() async {
+      if (type == 'TO_SUPPLIER') {
+        final check = await checkStock(warehouse, _sumByItem(lines));
+        if (!check.ok) {
+          final item = await (db.select(db.items)..where((t) => t.id.equals(check.itemId))).getSingleOrNull();
+          return SaveResult(
+            ok: false,
+            error: '✖ الرصيد المتاح من «${item?.name ?? ''}» لا يكفي لإرجاعه للمورّد '
+                '(${_fmt(check.available)} ${item?.baseUnit ?? ''})',
+          );
+        }
+      }
+      await _numbering.claim('returns', 'رد-', ref);
+      for (final l in lines) {
+        await db.into(db.returns).insert(ReturnsCompanion.insert(
+              id: _newId('re'),
+              refNo: Value(ref),
+              date: Value(date),
+              warehouse: Value(warehouse),
+              itemId: Value(l.itemId),
+              itemCode: Value(l.itemCode),
+              itemName: Value(l.itemName),
+              unitName: Value(l.unitName),
+              factor: Value(l.factor),
+              qty: Value(l.qty),
+              baseQty: Value(l.baseQty),
+              notes: Value(l.notes.isEmpty ? notes : l.notes),
+              createdBy: Value(createdBy),
+              party: Value(party),
+              type: Value(type),
+              beneficiaryUnitId: Value(beneficiaryUnitId),
+              beneficiaryUnitName:
+                  Value(beneficiaryUnitName.isEmpty ? party : beneficiaryUnitName),
+              condition: Value(condition),
+              origRef: Value(origRef),
+              cylinderAction: Value(l.cylinderAction),
+            ));
+      }
+      return null;
+    });
+    if (stockFailure != null) return stockFailure;
+    final toSupplier = type == 'TO_SUPPLIER';
+    final good = condition != 'تالفة';
+    await _auditSave(
+      action: toSupplier ? 'RETURN_TO_SUPPLIER' : 'RETURN_FROM_UNIT',
+      entityType: 'return',
+      summary: toSupplier
+          ? 'تسجيل مرتجع إلى المورد وخصم الرصيد'
+          : (good ? 'تسجيل مرتجع من وحدة وإضافة الرصيد' : 'تسجيل مرتجع من وحدة كتالف'),
+      refNo: ref,
+      warehouse: warehouse,
+      target: party,
+      status: toSupplier ? 'TO_SUPPLIER' : (good ? 'GOOD' : 'DAMAGED'),
+      lines: lines,
+      risk: toSupplier || !good ? 'sensitive' : 'normal',
+      actorEmail: createdBy,
+      actor: actor,
+      extra: toSupplier ? {'origRef': origRef} : const {},
+    );
+    return SaveResult(ok: true, refNo: ref);
+  }
+
+  /// رقم المرجع التالي لهذا الجهاز («و-K7QX-000001») دون حجزه — انظر [DocNumbering].
+  Future<String> nextRef(String table, String prefix) => _numbering.peek(table, prefix);
+
+  late final DocNumbering _numbering = DocNumbering(db);
+
+  /// قواعد الجهة (الإعدادات ← القوانين) على حركةٍ تُخرج من [warehouse] — L-7.
+  ///
+  /// كان إجراء `block` يُحسب في «تشغيل تجريبي» ولا يُطبَّق في أي حفظ، فقاعدةٌ
+  /// كتبها المدير لمنع الصرف تحت حدٍّ ما لا تمنع شيئًا. الآن تُقيَّم لكل سطر على
+  /// الرصيد **بعد** الحركة: `stock(...)` بمعرّف الصنف أو رمزه أو اسمه، و`qty(...)`
+  /// كمية السطر بوحدة الأساس. قاعدةٌ تُطلق `block` تمنع الحفظ برسالتها (`notify`).
+  /// يعيد سبب المنع، أو `null`.
+  ///
+  /// و`lock(...)` (القفل الذي يلزمه توقيع الآمر) يمنع هنا كـ`block` ما لم يُمرَّر
+  /// [allowLocks]: لا يمرّره إلا صرف الوجبات بعد توقيع الآمر الإلكتروني على
+  /// التجاوز — فلا تفتح شاشةٌ بلا توقيعٍ ما أقفلته قاعدة.
+  Future<String?> ruleBlock(String warehouse, List<DocLineInput> lines, {bool allowLocks = false}) async {
+    final check = await ruleCheck(warehouse, lines);
+    if (check.blocked != null) return check.blocked;
+    if (!allowLocks && check.locks.isNotEmpty) {
+      return '✖ قفلت قاعدةٌ من قواعد الجهة الحفظ ويلزمه توقيع الآمر: ${check.locks.join(' • ')}';
+    }
+    return null;
+  }
+
+  /// قواعد الجهة بدرجاتها الثلاث على حركةٍ تُخرج من [warehouse]: المنع المطلق
+  /// (`block`) برسالته، والأقفال (`lock`) والتنبيهات (`warn`) بنصوصها.
+  Future<({String? blocked, List<String> locks, List<String> warnings})> ruleCheck(
+      String warehouse, List<DocLineInput> lines) async {
+    const none = (blocked: null, locks: <String>[], warnings: <String>[]);
+    final row = await (db.select(db.appSettings)..where((t) => t.key.equals('rules'))).getSingleOrNull();
+    if (row == null) return none;
+    String text;
+    try {
+      final decoded = jsonDecode(row.value);
+      text = decoded is Map ? '${decoded['text'] ?? ''}' : '';
+    } on FormatException {
+      return none;
+    }
+    final engine = RulesEngine();
+    final rules = engine.parse(text);
+    if (rules.isEmpty) return none;
+    final balances = await this.balances(warehouse: warehouse);
+    final out = _sumByItem(lines);
+    final items = {for (final i in await db.select(db.items).get()) i.id: i};
+    final stockMap = <String, double>{};
+    for (final e in items.entries) {
+      final after = _roundQty((balances[e.key] ?? 0) - (out[e.key] ?? 0));
+      stockMap[e.key] = after;
+      if (e.value.code.isNotEmpty) stockMap[e.value.code] = after;
+      if (e.value.name.isNotEmpty) stockMap[e.value.name] = after;
+    }
+    final locks = <String>[];
+    final warnings = <String>[];
+    for (final l in lines) {
+      final res = engine.runRules(rules, {'stockMap': stockMap, 'qty': l.baseQty, 'warehouse': warehouse});
+      final name = items[l.itemId]?.name ?? l.itemName;
+      if (res.blocked) {
+        final why = res.notifications.isEmpty ? 'قاعدةٌ من قواعد الجهة' : res.notifications.join(' • ');
+        return (
+          blocked: '✖ منعت قاعدة الحفظ («$name» في $warehouse): $why',
+          locks: locks,
+          warnings: warnings,
+        );
+      }
+      for (final m in res.locks) {
+        if (!locks.contains('$name: $m')) locks.add('$name: $m');
+      }
+      for (final m in res.warnings) {
+        if (!warnings.contains('$name: $m')) warnings.add('$name: $m');
+      }
+    }
+    return (blocked: null, locks: locks, warnings: warnings);
+  }
+
+  static Map<String, double> _sumByItem(List<DocLineInput> lines) {
+    final out = <String, double>{};
+    for (final l in lines) {
+      if (l.itemId.isEmpty) continue;
+      out[l.itemId] = (out[l.itemId] ?? 0) + l.baseQty;
+    }
+    return out;
+  }
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+
+  static String _fmt(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
+  static String _newId(String prefix) =>
+      Ids.next(prefix);
+}
+
+class _StaleDocument implements Exception {}
+
+/// حركة تحويلٍ رُفضت لسببٍ يُعرض للمستخدم كما هو.
+class TransferBlocked implements Exception {
+  const TransferBlocked(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+class _LinkAbort implements Exception {
+  const _LinkAbort(this.message);
+  final String message;
+}
+// ==================== END FILE: lib/data/repos/movements_repo.dart ====================
+
+// ==================== FILE: lib/data/repos/issue_duplicates.dart ====================
+import 'package:drift/drift.dart';
+
+import '../db/app_database.dart';
+
+/// صرفٌ سابق مطابق لما يُراد حفظه الآن: الجهة والمستودع والتاريخ والأصناف والكميات.
+class IssueDuplicate {
+  const IssueDuplicate({required this.refNo, required this.createdBy, required this.status});
+
+  final String refNo;
+  final String createdBy;
+  final String status;
+}
+
+/// كشف تكرار الصرف — سندٌ نافذ لنفس الجهة والمستودع واليوم بالأصناف والكميات نفسها.
+///
+/// التكرار بالخطأ (نقرتان، أو أمينان في نوبتين) يخصم المخزون مرتين ولا يظهر في
+/// أي فحصٍ آخر، لأن كل سندٍ منفردًا سليم. والكشف تنبيهٌ لا منع: صرفٌ مكرّر
+/// بقصد (دفعتان متطابقتان) ممكن، لكن بمبرر.
+extension IssueDuplicates on AppDatabase {
+  /// سندات الصرف النافذة المطابقة. [baseTotals] إجمالي كل صنفٍ بوحدة الأساس.
+  ///
+  /// الجهة تُعرف بالمنشأة إن وُجدت، وإلا بالوحدة، وإلا باسم المستلم المعروض.
+  /// السندات غير النافذة (مسودة، أمر، ملغى، مرفوض) لا تُعدّ تكرارًا.
+  Future<List<IssueDuplicate>> duplicateIssues({
+    required String warehouse,
+    required String date,
+    required Map<String, double> baseTotals,
+    String facilityId = '',
+    String unitId = '',
+    String recipientDisplay = '',
+    String excludeRef = '',
+  }) async {
+    if (baseTotals.isEmpty) return const [];
+    final rows = await (select(issues)
+          ..where((t) =>
+              t.warehouse.equals(warehouse) &
+              t.date.equals(date) &
+              t.status.isNotIn(const ['DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'])))
+        .get();
+    final byRef = <String, List<Issue>>{};
+    for (final r in rows) {
+      if (r.refNo == excludeRef) continue;
+      final sameParty = facilityId.isNotEmpty
+          ? r.facilityId == facilityId
+          : unitId.isNotEmpty
+              ? r.unitId == unitId
+              : recipientDisplay.isNotEmpty && r.recipientDisplay == recipientDisplay;
+      if (!sameParty) continue;
+      (byRef[r.refNo] ??= []).add(r);
+    }
+    final out = <IssueDuplicate>[];
+    for (final e in byRef.entries) {
+      final totals = <String, double>{};
+      for (final r in e.value) {
+        totals.update(r.itemId, (v) => v + r.baseQty, ifAbsent: () => r.baseQty);
+      }
+      if (_same(totals, baseTotals)) {
+        out.add(IssueDuplicate(refNo: e.key, createdBy: e.value.first.createdBy, status: e.value.first.status));
+      }
+    }
+    return out;
+  }
+
+  static bool _same(Map<String, double> a, Map<String, double> b) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      final o = b[e.key];
+      if (o == null || (o - e.value).abs() > 1e-6) return false;
+    }
+    return true;
+  }
+}
+// ==================== END FILE: lib/data/repos/issue_duplicates.dart ====================
+
+// ==================== FILE: lib/data/repos/documents_repo.dart ====================
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../db/app_database.dart';
+import 'repo_guard.dart';
+import '../../domain/document_edit.dart';
+import 'audit_repo.dart';
+import 'movements_repo.dart';
+
+/// سجل المستندات المحفوظة: استلام، صرف، تحويل، مرتجعات — مجمّعة برقم السند.
+/// يدعم العرض والتعديل والإلغاء وفق قواعد documents-center.js:
+/// التعديل يطبّق **فرق الكميات فقط**، والإلغاء يعكس أثر السند كاملًا.
+enum DocKind { receipt, issue, transfer, returnDoc }
+
+extension DocKindX on DocKind {
+  String get label => switch (this) {
+        DocKind.receipt => 'سند استلام',
+        DocKind.issue => 'سند صرف',
+        DocKind.transfer => 'تحويل مخزني',
+        DocKind.returnDoc => 'مرتجع',
+      };
+
+  String get pageId => switch (this) {
+        DocKind.receipt => 'receive',
+        DocKind.issue => 'issue',
+        DocKind.transfer => 'transfer',
+        DocKind.returnDoc => 'returns',
+      };
+
+  DocumentType get docType => switch (this) {
+        DocKind.receipt => DocumentType.receipt,
+        DocKind.issue => DocumentType.issue,
+        DocKind.transfer => DocumentType.transfer,
+        DocKind.returnDoc => DocumentType.returnDoc,
+      };
+}
+
+class DocumentLineRow {
+  DocumentLineRow({
+    required this.id,
+    required this.itemId,
+    required this.itemName,
+    required this.unitName,
+    required this.factor,
+    required this.qty,
+    required this.baseQty,
+    this.itemCode = '',
+    this.notes = '',
+    this.beneficiaryUnitId = '',
+    this.beneficiaryUnitName = '',
+    this.cylinderAction = '',
+    this.expiryDate = '',
+  });
+
+  final String id;
+  final String itemId;
+  final String itemName;
+  final String unitName;
+  final double factor;
+  double qty;
+  double baseQty;
+  String itemCode;
+  String notes;
+  String beneficiaryUnitId;
+  String beneficiaryUnitName;
+  String cylinderAction;
+
+  /// تاريخ صلاحية الدفعة (سطر الوارد وحده). كان التعديل يُعيد إنشاء السطور بلا
+  /// هذا الحقل فتضيع تنبيهات قرب الانتهاء بصمت (M-8).
+  String expiryDate;
+}
+
+/// سطر واحد في سجل تعديلات السند (`editLog`).
+class DocumentEditEntry {
+  const DocumentEditEntry({required this.at, required this.by, required this.summary});
+
+  final String at;
+  final String by;
+  final String summary;
+}
+
+class DocumentSummary {
+  const DocumentSummary({
+    required this.kind,
+    required this.refNo,
+    required this.date,
+    required this.warehouse,
+    required this.status,
+    required this.party,
+    required this.linesCount,
+    this.destWarehouse = '',
+    this.returnType = 'FROM_UNIT',
+    this.condition = 'صالحة',
+    this.createdBy = '',
+    this.editCount = 0,
+    this.notes = '',
+    this.editedBy = '',
+    this.cancelReason = '',
+    this.cancelledBy = '',
+    this.prevStatus = '',
+    this.editLog = const [],
+    this.totalBaseQty = 0,
+  });
+
+  final DocKind kind;
+  final String refNo;
+  final String date;
+  final String warehouse;
+  final String destWarehouse;
+  final String status;
+
+  /// الجهة: المورد أو المستلم أو المستودع المستلم أو جهة المرتجع.
+  final String party;
+  final int linesCount;
+  final String returnType;
+  final String condition;
+  final String createdBy;
+  final int editCount;
+  final String notes;
+  final String editedBy;
+  final String cancelReason;
+  final String cancelledBy;
+  final String prevStatus;
+  final List<DocumentEditEntry> editLog;
+  final double totalBaseQty;
+
+  DocumentContext get context => DocumentContext(
+        type: kind.docType,
+        status: status,
+        returnType: returnType,
+        condition: condition,
+      );
+
+  /// التحويل لا يُعدَّل بعد استلامه، والملغى لا يُعدَّل مطلقًا.
+  bool get editable =>
+      status != 'CANCELLED' && status != 'REJECTED' && context.editable;
+
+  bool get live => status != 'CANCELLED' && status != 'REJECTED' && status != 'DRAFT';
+}
+
+class DocumentsRepo {
+  DocumentsRepo(this.db);
+
+  final AppDatabase db;
+
+  /// كل المستندات مجمّعة برقم السند، الأحدث أولًا.
+  Future<List<DocumentSummary>> list({
+    Set<DocKind>? kinds,
+    String? from,
+    String? to,
+    String query = '',
+    List<String>? scope,
+  }) async {
+    final wanted = kinds ?? DocKind.values.toSet();
+    final out = <DocumentSummary>[];
+
+    if (wanted.contains(DocKind.receipt)) {
+      out.addAll(_group(
+        await _heads(db.receipts, from, to),
+        DocKind.receipt,
+        party: (r) => r.supplier,
+      ));
+    }
+    if (wanted.contains(DocKind.issue)) {
+      out.addAll(_group(
+        await _heads(db.issues, from, to),
+        DocKind.issue,
+        party: (r) => r.recipientDisplay,
+      ));
+    }
+    if (wanted.contains(DocKind.transfer)) {
+      out.addAll(_group(
+        await _heads(db.transfers, from, to),
+        DocKind.transfer,
+        party: (r) => r.destWarehouse,
+        destWarehouse: (r) => r.destWarehouse,
+      ));
+    }
+    if (wanted.contains(DocKind.returnDoc)) {
+      out.addAll(_group(
+        await _heads(db.returns, from, to),
+        DocKind.returnDoc,
+        party: (r) => r.party,
+        returnType: (r) => r.type,
+        condition: (r) => r.condition,
+      ));
+    }
+
+    final q = query.trim().toLowerCase();
+    final filtered = out.where((d) {
+      if (from != null && from.isNotEmpty && d.date.compareTo(from) < 0) return false;
+      if (to != null && to.isNotEmpty && d.date.compareTo(to) > 0) return false;
+      if (scope != null &&
+          !scope.contains(d.warehouse) &&
+          !(d.destWarehouse.isNotEmpty && scope.contains(d.destWarehouse))) {
+        return false;
+      }
+      if (q.isEmpty) return true;
+      return d.refNo.toLowerCase().contains(q) ||
+          d.party.toLowerCase().contains(q) ||
+          d.warehouse.toLowerCase().contains(q);
+    }).toList();
+
+    filtered.sort((a, b) {
+      final byDate = b.date.compareTo(a.date);
+      return byDate != 0 ? byDate : b.refNo.compareTo(a.refNo);
+    });
+    return filtered;
+  }
+
+  /// رأس كل سند (سطره الأول) مع عدد سطوره ومجموع كمياته — **مجمَّعًا في SQL**
+  /// (M-23). كان السجل يقرأ كل سطور الحركات الأربع إلى الذاكرة ويجمّعها في
+  /// Dart عند كل تحميل وكل تغيير؛ والآن صفٌّ واحد لكل سند، ونطاق التاريخ يُرشَّح
+  /// في القاعدة.
+  ///
+  /// وعدد التعديلات هو **الأكبر** بين السطور لا عددُ السطر الأول: الدمج يجري
+  /// سطرًا سطرًا، فقد تحمل السطور أعدادًا مختلفة بعد تعديلين متزامنين — و
+  /// [saveEdit] يقارن بالأكبر.
+  Future<List<(D, int, double, int)>> _heads<T extends Table, D>(TableInfo<T, D> table, String? from, String? to) async {
+    final name = table.actualTableName;
+    final where = <String>[
+      if (from != null && from.isNotEmpty) 'date >= ?',
+      if (to != null && to.isNotEmpty) 'date <= ?',
+    ];
+    final rows = await db.customSelect(
+      'SELECT t.*, g.imd_n, g.imd_total, g.imd_edits FROM $name t JOIN ('
+      'SELECT ref_no, MIN(rowid) AS r0, COUNT(*) AS imd_n, COALESCE(SUM(base_qty), 0) AS imd_total, '
+      'MAX(edit_count) AS imd_edits '
+      'FROM $name ${where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}'} GROUP BY ref_no'
+      ') g ON t.rowid = g.r0',
+      variables: [
+        if (from != null && from.isNotEmpty) Variable<String>(from),
+        if (to != null && to.isNotEmpty) Variable<String>(to),
+      ],
+      readsFrom: {table},
+    ).get();
+    return [
+      for (final r in rows)
+        (await table.map(r.data), r.read<int>('imd_n'), r.read<double>('imd_total'), r.read<int>('imd_edits')),
+    ];
+  }
+
+  List<DocumentSummary> _group<D>(
+    List<(D, int, double, int)> heads,
+    DocKind kind, {
+    required String Function(dynamic) party,
+    String Function(dynamic)? destWarehouse,
+    String Function(dynamic)? returnType,
+    String Function(dynamic)? condition,
+  }) {
+    return heads.map((h) {
+      final first = h.$1 as dynamic;
+      return DocumentSummary(
+        kind: kind,
+        refNo: first.refNo as String,
+        date: first.date as String,
+        warehouse: first.warehouse as String,
+        destWarehouse: destWarehouse?.call(first) ?? '',
+        status: first.status as String,
+        party: party(first),
+        linesCount: h.$2,
+        returnType: returnType?.call(first) ?? 'FROM_UNIT',
+        condition: condition?.call(first) ?? 'صالحة',
+        createdBy: first.createdBy as String,
+        editCount: h.$4,
+        notes: first.notes as String,
+        editedBy: first.editedBy as String,
+        cancelReason: first.cancelReason as String,
+        cancelledBy: first.cancelledBy as String,
+        prevStatus: first.prevStatus as String,
+        editLog: decodeEditLog(first.editLog as String),
+        totalBaseQty: h.$3,
+      );
+    }).toList();
+  }
+
+  /// قراءة `editLog` المخزَّن كـ JSON — يتجاهل أي سطر تالف بدل أن يُسقِط الشاشة.
+  static List<DocumentEditEntry> decodeEditLog(String raw) {
+    try {
+      final parsed = jsonDecode(raw);
+      if (parsed is! List) return const [];
+      return [
+        for (final e in parsed.whereType<Map>())
+          DocumentEditEntry(
+            at: '${e['at'] ?? ''}',
+            by: '${e['by'] ?? ''}',
+            summary: '${e['summary'] ?? e['reason'] ?? ''}',
+          ),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<List<DocumentLineRow>> lines(DocKind kind, String refNo) async {
+    final rows = await _rowsOf(kind, refNo);
+    return rows
+        .map((r) => DocumentLineRow(
+              id: r.id as String,
+              itemId: r.itemId as String,
+              itemName: r.itemName as String,
+              unitName: r.unitName as String,
+              factor: (r.factor as num).toDouble(),
+              qty: (r.qty as num).toDouble(),
+              baseQty: (r.baseQty as num).toDouble(),
+              itemCode: r.itemCode as String,
+              notes: r.notes as String,
+              beneficiaryUnitId: kind == DocKind.issue ? r.beneficiaryUnitId as String : '',
+              beneficiaryUnitName: kind == DocKind.issue ? r.beneficiaryUnitName as String : '',
+              cylinderAction: r.cylinderAction as String,
+              expiryDate: kind == DocKind.receipt ? r.expiryDate as String : '',
+            ))
+        .toList();
+  }
+
+  /// صفوف السند الخام — تُستخدم في نافذة العرض والطباعة لقراءة حقول الرأس الخاصة بكل نوع.
+  Future<List<dynamic>> rawLines(DocKind kind, String refNo) => _rowsOf(kind, refNo);
+
+  Future<List<dynamic>> _rowsOf(DocKind kind, String refNo) async {
+    switch (kind) {
+      case DocKind.receipt:
+        return (db.select(db.receipts)..where((t) => t.refNo.equals(refNo))).get();
+      case DocKind.issue:
+        return (db.select(db.issues)..where((t) => t.refNo.equals(refNo))).get();
+      case DocKind.transfer:
+        return (db.select(db.transfers)..where((t) => t.refNo.equals(refNo))).get();
+      case DocKind.returnDoc:
+        return (db.select(db.returns)..where((t) => t.refNo.equals(refNo))).get();
+    }
+  }
+
+  /// الحالات التي لا أثر لها على الرصيد — كما في `MovementsRepo._balanceRows`.
+  static const Set<String> _inactive = {'DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'};
+
+  /// أثر سطور سندٍ على أرصدة المستودعات: (المستودع، الصنف) ← الكمية بوحدة الأساس.
+  ///
+  /// **مرآةٌ حرفيّة لـ`MovementsRepo._balanceRows`** — الحالات غير الفاعلة،
+  /// واستثناء الأسطوانات، والتحويل يُنقص المصدر ما لم يُرفض أو يُلغَ ويزيد الهدف
+  /// إذا استُلم، والمرتجع التالف بلا أثر. كان الفحص بالصنف وحده على رصيد كل
+  /// مستودعات النطاق مجموعًا، والتحويل بلا فحص إطلاقًا (H-4).
+  static Map<(String, String), double> stockEffect({
+    required DocKind kind,
+    required String status,
+    required String warehouse,
+    String destWarehouse = '',
+    String returnType = 'FROM_UNIT',
+    String condition = 'صالحة',
+    required Iterable<({String itemId, double baseQty, String cylinderAction})> lines,
+  }) {
+    final out = <(String, String), double>{};
+    void add(String wh, String item, double q) {
+      if (wh.isEmpty || item.isEmpty || q == 0) return;
+      final k = (wh, item);
+      out[k] = _r3((out[k] ?? 0) + q);
+    }
+
+    for (final l in lines) {
+      switch (kind) {
+        case DocKind.receipt:
+          if (!_inactive.contains(status) && l.cylinderAction != 'REFILL') add(warehouse, l.itemId, l.baseQty);
+        case DocKind.issue:
+          if (!_inactive.contains(status) && l.cylinderAction != 'EXCHANGE' && l.cylinderAction != 'SEND_REFILL') {
+            add(warehouse, l.itemId, -l.baseQty);
+          }
+        case DocKind.transfer:
+          if (status != 'REJECTED' && status != 'CANCELLED') add(warehouse, l.itemId, -l.baseQty);
+          if (status == 'RECEIVED') add(destWarehouse, l.itemId, l.baseQty);
+        case DocKind.returnDoc:
+          if (_inactive.contains(status)) continue;
+          if (returnType == 'TO_SUPPLIER') {
+            add(warehouse, l.itemId, -l.baseQty);
+          } else if (condition != 'تالفة') {
+            add(warehouse, l.itemId, l.baseQty);
+          }
+      }
+    }
+    return out;
+  }
+
+  static double _r3(double v) => (v * 1000).round() / 1000;
+
+  /// أثر صفوف السند المحفوظة كما هي في القاعدة.
+  static Map<(String, String), double> _effectOfRows(DocKind kind, List<dynamic> rows) {
+    if (rows.isEmpty) return const {};
+    final head = rows.first;
+    return stockEffect(
+      kind: kind,
+      status: head.status as String,
+      warehouse: head.warehouse as String,
+      destWarehouse: kind == DocKind.transfer ? head.destWarehouse as String : '',
+      returnType: kind == DocKind.returnDoc ? head.type as String : 'FROM_UNIT',
+      condition: kind == DocKind.returnDoc ? head.condition as String : 'صالحة',
+      lines: [
+        for (final r in rows)
+          (itemId: r.itemId as String, baseQty: (r.baseQty as num).toDouble(), cylinderAction: r.cylinderAction as String),
+      ],
+    );
+  }
+
+  /// يفحص انتقال الأرصدة من [before] إلى [after]: لا مستودعَ مجمَّدٌ بأمر جرد
+  /// يُمسّ، ولا رصيد (مستودع × صنف) ينزل تحت الصفر. يُستدعى **داخل** معاملة
+  /// الكتابة نفسها فلا تفصل بين الفحص والكتابة فجوةٌ يمرّ فيها سندٌ آخر.
+  Future<EditCheck> _checkTransition(
+    Map<(String, String), double> before,
+    Map<(String, String), double> after,
+  ) async {
+    final moves = MovementsRepo(db);
+    final keys = {...before.keys, ...after.keys};
+    for (final wh in {for (final k in keys) k.$1}) {
+      final frozen = await moves.frozenMessage(wh);
+      if (frozen != null) return EditCheck(ok: false, warehouse: wh, error: frozen);
+    }
+    final balances = <String, Map<String, double>>{};
+    for (final k in keys) {
+      final delta = _r3((after[k] ?? 0) - (before[k] ?? 0));
+      if (delta >= 0) continue;
+      final have = (balances[k.$1] ??= await moves.balances(warehouse: k.$1))[k.$2] ?? 0;
+      if (have + delta < -1e-9) {
+        return EditCheck(ok: false, itemId: k.$2, warehouse: k.$1, available: have, needed: -delta);
+      }
+    }
+    return const EditCheck(ok: true);
+  }
+
+  /// حفظ التعديل الكامل: تُحذف سطور السند وتُكتب
+  /// القائمة الجديدة بالكامل ببيانات رأس محدَّثة (التاريخ/المستودع/الجهة)، مع رفع
+  /// عدّاد التعديلات وإضافة سطر في سجل التعديلات.
+  ///
+  /// الرصيد يُفحص بالفرق **لكل مستودع** (ومنه تغيير المستودع نفسه، والتحويل
+  /// بمستودعيه)، ويُرفض المستودع المجمَّد بأمر جرد — والفحص والكتابة في معاملة
+  /// واحدة على صفوف السند كما هي الآن لا كما عُرضت.
+  Future<EditCheck> saveEdit({
+    required DocumentSummary doc,
+    required List<DocumentLineRow> rows,
+    required String reason,
+    required String date,
+    required String warehouse,
+    required String party,
+    String headNotes = '',
+    String actor = '',
+  }) async {
+    final denied = RepoGuard.check('documents', warehouses: [doc.warehouse]);
+    if (denied != null) return EditCheck(ok: false, error: denied);
+    var summary = '';
+    final stockDelta = <String, double>{};
+    final check = await db.transaction<EditCheck>(() async {
+      final old = await _rowsOf(doc.kind, doc.refNo);
+      if (old.isEmpty) return const EditCheck(ok: false, error: '✖ السند غير موجود — حدّث القائمة');
+      final head = old.first;
+      final status = head.status as String;
+      final ctx = DocumentContext(type: doc.kind.docType, status: status);
+      if (status == 'CANCELLED' || status == 'REJECTED' || !ctx.editable) {
+        return const EditCheck(ok: false, error: '✖ هذا السند لا يُعدَّل بحالته الحالية — حدّث القائمة');
+      }
+      // قفلٌ متفائل: عُدِّل السند منذ فُتح (من مستخدمٍ آخر هنا، أو وصل تعديلٌ
+      // بالمزامنة) ⇒ لا يُكتب فوقه. كان الأخير يكتب فوق الأول بصمت فيضيع تعديله.
+      final current = old.fold<int>(0, (m, r) => math.max(m, r.editCount as int));
+      if (current != doc.editCount) {
+        return const EditCheck(
+            ok: false, error: '✖ عُدِّل هذا السند منذ فتحه (على هذا الجهاز أو بالمزامنة) — حدّث القائمة وأعد التعديل');
+      }
+      final after = stockEffect(
+        kind: doc.kind,
+        status: status,
+        warehouse: warehouse,
+        destWarehouse: doc.kind == DocKind.transfer ? party : '',
+        returnType: doc.kind == DocKind.returnDoc ? head.type as String : 'FROM_UNIT',
+        condition: doc.kind == DocKind.returnDoc ? head.condition as String : 'صالحة',
+        lines: [
+          for (final r in rows)
+            (itemId: r.itemId, baseQty: _r3(r.qty * (r.factor <= 0 ? 1 : r.factor)), cylinderAction: r.cylinderAction),
+        ],
+      );
+      final before = _effectOfRows(doc.kind, old);
+      final verdict = await _checkTransition(before, after);
+      if (!verdict.ok) return verdict;
+      final delta = <String, double>{
+        for (final k in {...before.keys, ...after.keys})
+          if (_r3((after[k] ?? 0) - (before[k] ?? 0)) != 0) '${k.$1}|${k.$2}': _r3((after[k] ?? 0) - (before[k] ?? 0)),
+      };
+
+    final changes = <String>[];
+    if (date != doc.date) changes.add('التاريخ ${doc.date} ← $date');
+    if (warehouse != doc.warehouse) changes.add('المستودع ${doc.warehouse} ← $warehouse');
+    if (party != doc.party) changes.add('الجهة ${doc.party} ← $party');
+    if (rows.length != old.length) changes.add('الأصناف ${old.length} ← ${rows.length}');
+    if (delta.isNotEmpty) changes.add('فروقات رصيد على ${delta.length} صنف');
+    summary = '${changes.isEmpty ? 'تعديل بيانات' : changes.join('، ')} — السبب: $reason';
+
+    final logJson = jsonEncode([
+      ...(jsonDecode(head.editLog as String) as List),
+      {'at': _stamp(), 'by': actor, 'summary': summary},
+    ]);
+    final count = current + 1;
+
+    {
+      // السطور تُعدَّل **في مكانها بمعرّفاتها** (M-7): كانت تُحذف وتُنشأ بمعرّفاتٍ
+      // جديدة، فتعديلان متزامنان على جهازين يُنتجان مجموعتين من السطور يجمعهما
+      // الدمج — فتتضاعف الكميات. الآن السطر i يأخذ المعرّف i من سطور السند
+      // (مرتّبةً)، والزائد معرّفًا حتميًّا من (السند، رقم التعديل، موضعه) يتطابق
+      // على الجهازين — فيحسم الدمجُ كلَّ سطرٍ ولا يكرّره.
+      final ids = [for (final l in old) l.id as String]..sort();
+      String lineId(int i, String prefix) => i < ids.length ? ids[i] : Ids.natural(prefix, [doc.refNo, count, i]);
+      for (var i = rows.length; i < ids.length; i++) {
+        await _deleteLine(doc.kind, ids[i]);
+      }
+      for (var i = 0; i < rows.length; i++) {
+        final r = rows[i];
+        final factor = r.factor <= 0 ? 1.0 : r.factor;
+        final base = (r.qty * factor * 1000).round() / 1000;
+        final notes = r.notes.isNotEmpty ? r.notes : headNotes;
+        switch (doc.kind) {
+          case DocKind.receipt:
+            final o = head as Receipt;
+            await db.into(db.receipts).insertOnConflictUpdate(ReceiptsCompanion.insert(
+                  id: lineId(i, 'rc'),
+                  refNo: Value(doc.refNo),
+                  date: Value(date),
+                  warehouse: Value(warehouse),
+                  itemId: Value(r.itemId),
+                  itemCode: Value(r.itemCode),
+                  itemName: Value(r.itemName),
+                  unitName: Value(r.unitName),
+                  factor: Value(factor),
+                  qty: Value(r.qty),
+                  baseQty: Value(base),
+                  status: Value(o.status),
+                  notes: Value(notes),
+                  createdBy: Value(o.createdBy),
+                  createdAt: Value(o.createdAt),
+                  editCount: Value(count),
+                  editLog: Value(logJson),
+                  editedBy: Value(actor),
+                  supplier: Value(party),
+                  invoiceNo: Value(o.invoiceNo),
+                  committee: Value(o.committee),
+                  supervision: Value(o.supervision),
+                  audit: Value(o.audit),
+                  cylinderAction: Value(r.cylinderAction),
+                  expiryDate: Value(r.expiryDate),
+                ));
+          case DocKind.issue:
+            final o = head as Issue;
+            await db.into(db.issues).insertOnConflictUpdate(IssuesCompanion.insert(
+                  id: lineId(i, 'is'),
+                  refNo: Value(doc.refNo),
+                  date: Value(date),
+                  warehouse: Value(warehouse),
+                  itemId: Value(r.itemId),
+                  itemCode: Value(r.itemCode),
+                  itemName: Value(r.itemName),
+                  unitName: Value(r.unitName),
+                  factor: Value(factor),
+                  qty: Value(r.qty),
+                  baseQty: Value(base),
+                  status: Value(o.status),
+                  notes: Value(notes),
+                  createdBy: Value(o.createdBy),
+                  createdAt: Value(o.createdAt),
+                  editCount: Value(count),
+                  editLog: Value(logJson),
+                  editedBy: Value(actor),
+                  targetType: Value(o.targetType),
+                  recipientDisplay: Value(party),
+                  unitId: Value(o.unitId),
+                  facilityId: Value(o.facilityId),
+                  beneficiaryUnitId: Value(r.beneficiaryUnitId),
+                  beneficiaryUnitName: Value(r.beneficiaryUnitName),
+                  soldierCount: Value(o.soldierCount),
+                  officerCount: Value(o.officerCount),
+                  durationDays: Value(o.durationDays),
+                  approvedBy: Value(o.approvedBy),
+                  cylinderAction: Value(r.cylinderAction),
+                ));
+          case DocKind.transfer:
+            final o = head as Transfer;
+            await db.into(db.transfers).insertOnConflictUpdate(TransfersCompanion.insert(
+                  id: lineId(i, 'tr'),
+                  refNo: Value(doc.refNo),
+                  date: Value(date),
+                  warehouse: Value(warehouse),
+                  itemId: Value(r.itemId),
+                  itemCode: Value(r.itemCode),
+                  itemName: Value(r.itemName),
+                  unitName: Value(r.unitName),
+                  factor: Value(factor),
+                  qty: Value(r.qty),
+                  baseQty: Value(base),
+                  status: Value(o.status),
+                  notes: Value(notes),
+                  createdBy: Value(o.createdBy),
+                  createdAt: Value(o.createdAt),
+                  editCount: Value(count),
+                  editLog: Value(logJson),
+                  editedBy: Value(actor),
+                  destWarehouse: Value(party),
+                  campId: Value(o.campId),
+                  campName: Value(o.campName),
+                  strength: Value(o.strength),
+                  durationDays: Value(o.durationDays),
+                  cylinderAction: Value(r.cylinderAction),
+                ));
+          case DocKind.returnDoc:
+            final o = head as Return;
+            await db.into(db.returns).insertOnConflictUpdate(ReturnsCompanion.insert(
+                  id: lineId(i, 're'),
+                  refNo: Value(doc.refNo),
+                  date: Value(date),
+                  warehouse: Value(warehouse),
+                  itemId: Value(r.itemId),
+                  itemCode: Value(r.itemCode),
+                  itemName: Value(r.itemName),
+                  unitName: Value(r.unitName),
+                  factor: Value(factor),
+                  qty: Value(r.qty),
+                  baseQty: Value(base),
+                  status: Value(o.status),
+                  notes: Value(notes),
+                  createdBy: Value(o.createdBy),
+                  createdAt: Value(o.createdAt),
+                  editCount: Value(count),
+                  editLog: Value(logJson),
+                  editedBy: Value(actor),
+                  party: Value(party),
+                  type: Value(o.type),
+                  condition: Value(o.condition),
+                  origRef: Value(o.origRef),
+                  // التعديل يعيد إنشاء السطور: ما لم يُنقل هنا يضيع، ومنه ربط الوحدة (v11).
+                  beneficiaryUnitId: Value(o.beneficiaryUnitId),
+                  beneficiaryUnitName: Value(o.beneficiaryUnitName),
+                  cylinderAction: Value(r.cylinderAction),
+                ));
+        }
+      }
+    }
+      // الفرق مُسجَّلٌ بمفتاح «مستودع|صنف» لسجل التدقيق.
+      stockDelta.addAll(delta);
+      return verdict;
+    });
+    if (!check.ok) return check;
+
+    await AuditRepo(db).write(
+      'DOCUMENT_EDITED',
+      'document',
+      'تعديل ${doc.kind.label} ${doc.refNo}',
+      details: {
+        'refNo': doc.refNo,
+        'docType': doc.kind.name,
+        'warehouse': warehouse,
+        'target': party,
+        'status': doc.status,
+        'itemCount': rows.length,
+        'reason': reason,
+        'summary': summary,
+        'stockDelta': stockDelta,
+        'risk': 'critical',
+      },
+    );
+    return check;
+  }
+
+  static String _stamp() =>
+      DateTime.now().toIso8601String().replaceFirst('T', ' ').substring(0, 16);
+
+  Future<void> _deleteLine(DocKind kind, String id) async {
+    switch (kind) {
+      case DocKind.receipt:
+        await (db.delete(db.receipts)..where((t) => t.id.equals(id))).go();
+        break;
+      case DocKind.issue:
+        await (db.delete(db.issues)..where((t) => t.id.equals(id))).go();
+        break;
+      case DocKind.transfer:
+        await (db.delete(db.transfers)..where((t) => t.id.equals(id))).go();
+        break;
+      case DocKind.returnDoc:
+        await (db.delete(db.returns)..where((t) => t.id.equals(id))).go();
+        break;
+    }
+  }
+
+  /// إلغاء السند: يعكس أثره كاملًا لأن دفتر الأرصدة يتجاهل الحالة CANCELLED.
+  ///
+  /// الرصيد يُفحص لكل مستودع يمسّه الإلغاء — ومنه **مستودع الاستلام** حين يُلغى
+  /// تحويلٌ مُستلَم (كان التحويل بلا فحص فيسحب الإلغاء رصيدًا صُرف هناك) —
+  /// ويُرفض المستودع المجمَّد بأمر جرد، والفحص والكتابة في معاملة واحدة.
+  Future<EditCheck> cancel({
+    required DocumentSummary doc,
+    required String reason,
+    String cancelledBy = '',
+  }) async {
+    final denied = RepoGuard.check('documents', warehouses: [doc.warehouse]);
+    if (denied != null) return EditCheck(ok: false, error: denied);
+    var rowsCount = 0;
+    var prev = '';
+    var reversal = <String, double>{};
+    final check = await db.transaction<EditCheck>(() async {
+      final old = await _rowsOf(doc.kind, doc.refNo);
+      if (old.isEmpty) return const EditCheck(ok: false, error: '✖ السند غير موجود — حدّث القائمة');
+      prev = old.first.status as String;
+      if (prev == 'CANCELLED') return const EditCheck(ok: false, error: '✖ السند ملغى سلفًا');
+      final before = _effectOfRows(doc.kind, old);
+      final verdict = await _checkTransition(before, const {});
+      if (!verdict.ok) return verdict;
+      rowsCount = old.length;
+      reversal = {for (final e in before.entries) '${e.key.$1}|${e.key.$2}': _r3(-e.value)};
+      final logJson = jsonEncode([
+        ...(jsonDecode(old.first.editLog as String) as List),
+        {'at': _stamp(), 'by': cancelledBy, 'summary': 'إلغاء المستند — السبب: $reason'},
+      ]);
+    switch (doc.kind) {
+      case DocKind.receipt:
+        await (db.update(db.receipts)..where((t) => t.refNo.equals(doc.refNo)))
+            .write(ReceiptsCompanion(
+          status: const Value('CANCELLED'),
+          prevStatus: Value(prev),
+          cancelReason: Value(reason),
+          cancelledBy: Value(cancelledBy),
+          editLog: Value(logJson),
+        ));
+        break;
+      case DocKind.issue:
+        await (db.update(db.issues)..where((t) => t.refNo.equals(doc.refNo))).write(IssuesCompanion(
+          status: const Value('CANCELLED'),
+          prevStatus: Value(prev),
+          cancelReason: Value(reason),
+          cancelledBy: Value(cancelledBy),
+          editLog: Value(logJson),
+        ));
+        break;
+      case DocKind.transfer:
+        await (db.update(db.transfers)..where((t) => t.refNo.equals(doc.refNo)))
+            .write(TransfersCompanion(
+          status: const Value('CANCELLED'),
+          prevStatus: Value(prev),
+          cancelReason: Value(reason),
+          cancelledBy: Value(cancelledBy),
+          editLog: Value(logJson),
+        ));
+        break;
+      case DocKind.returnDoc:
+        await (db.update(db.returns)..where((t) => t.refNo.equals(doc.refNo)))
+            .write(ReturnsCompanion(
+          status: const Value('CANCELLED'),
+          prevStatus: Value(prev),
+          cancelReason: Value(reason),
+          cancelledBy: Value(cancelledBy),
+          editLog: Value(logJson),
+        ));
+        break;
+    }
+      return verdict;
+    });
+    if (!check.ok) return check;
+
+    await AuditRepo(db).write(
+      'DOCUMENT_CANCELLED',
+      'document',
+      'إلغاء ${doc.kind.label} ${doc.refNo}',
+      details: {
+        'refNo': doc.refNo,
+        'docType': doc.kind.name,
+        'warehouse': doc.warehouse,
+        'target': doc.party,
+        'status': prev,
+        'itemCount': rowsCount,
+        'reason': reason,
+        'reversal': reversal,
+        'risk': 'critical',
+      },
+    );
+    return check;
+  }
+}
+// ==================== END FILE: lib/data/repos/documents_repo.dart ====================

@@ -14,3 +14,6 @@ export class VoucherPrintPrefs {
     return { ...this.raw };
   }
 }
+
+// MISSING: lib/domain/voucher_copies.dart (المرحلة 18)
+export const kAssetIssueLabel = '';
