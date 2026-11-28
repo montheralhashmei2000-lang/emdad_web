@@ -9,4 +9,19 @@ export class SignaturesRepo {
   static async install(_db: DriftDatabase): Promise<void> {
     // MISSING: تثبيت بنية التواقيع في مرحلة لاحقة
   }
+
+  // MISSING: lib/data/repos/signatures_repo.dart
+  async payloadOfStored(_refNo: string): Promise<Record<string, unknown> | null> {
+    return null;
+  }
+
+  // MISSING: lib/data/repos/signatures_repo.dart
+  async signManually(_opts: {
+    readonly docRef: string;
+    readonly status: string;
+    readonly payload: Record<string, unknown>;
+    readonly actorEmail: string;
+  }): Promise<void> {
+    // MISSING: lib/data/repos/signatures_repo.dart
+  }
 }

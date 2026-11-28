@@ -66,32 +66,44 @@ export class StocktakesTable extends DriftTable<Stocktake> {
   }
 }
 
-export const StocktakesCompanion = {
-  insert(data: {
-    id: CompanionInput<string>;
-    orderNo?: CompanionInput<string>;
-    type?: CompanionInput<string>;
-    date?: CompanionInput<string>;
-    warehouse?: CompanionInput<string>;
-    categoryId?: CompanionInput<string>;
-    categoryName?: CompanionInput<string>;
-    committee?: CompanionInput<string>;
-    freeze?: CompanionInput<boolean>;
-    status?: CompanionInput<string>;
-    itemsCount?: CompanionInput<number>;
-    notes?: CompanionInput<string>;
-    closedDate?: CompanionInput<string>;
-    createdBy?: CompanionInput<string>;
-    createdAt?: CompanionInput<Date>;
-    cancelReason?: CompanionInput<string>;
-    cancelledBy?: CompanionInput<string>;
-    closedBy?: CompanionInput<string>;
-    countedCount?: CompanionInput<number>;
-    varianceCount?: CompanionInput<number>;
-    adjustedCount?: CompanionInput<number>;
-  }) {
-    return data;
-  },
+export interface StocktakesCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  orderNo?: CompanionInput<string>;
+  type?: CompanionInput<string>;
+  date?: CompanionInput<string>;
+  warehouse?: CompanionInput<string>;
+  categoryId?: CompanionInput<string>;
+  categoryName?: CompanionInput<string>;
+  committee?: CompanionInput<string>;
+  freeze?: CompanionInput<boolean>;
+  status?: CompanionInput<string>;
+  itemsCount?: CompanionInput<number>;
+  notes?: CompanionInput<string>;
+  closedDate?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+  cancelReason?: CompanionInput<string>;
+  cancelledBy?: CompanionInput<string>;
+  closedBy?: CompanionInput<string>;
+  countedCount?: CompanionInput<number>;
+  varianceCount?: CompanionInput<number>;
+  adjustedCount?: CompanionInput<number>;
+}
+
+export interface StocktakesCompanionInsert extends StocktakesCompanionFields {
+  id: CompanionInput<string>;
+}
+
+export function StocktakesCompanion(
+  data: StocktakesCompanionFields,
+): StocktakesCompanionFields {
+  return data;
+}
+
+StocktakesCompanion.insert = function insert(
+  data: StocktakesCompanionInsert,
+): StocktakesCompanionInsert {
+  return data;
 };
 
 export interface StocktakeLine extends Record<string, unknown> {
@@ -133,3 +145,38 @@ export class StocktakeLinesTable extends DriftTable<StocktakeLine> {
     return [this.id];
   }
 }
+
+export interface StocktakeLinesCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  sessionId?: CompanionInput<string>;
+  itemId?: CompanionInput<string>;
+  itemCode?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  systemQty?: CompanionInput<number>;
+  countedQty?: CompanionInput<number | null>;
+  counts?: CompanionInput<string>;
+  variance?: CompanionInput<number | null>;
+  reason?: CompanionInput<string>;
+  decision?: CompanionInput<string>;
+  status?: CompanionInput<string>;
+  discovered?: CompanionInput<boolean>;
+}
+
+export interface StocktakeLinesCompanionInsert extends StocktakeLinesCompanionFields {
+  id: CompanionInput<string>;
+  sessionId: CompanionInput<string>;
+  itemId: CompanionInput<string>;
+}
+
+export function StocktakeLinesCompanion(
+  data: StocktakeLinesCompanionFields,
+): StocktakeLinesCompanionFields {
+  return data;
+}
+
+StocktakeLinesCompanion.insert = function insert(
+  data: StocktakeLinesCompanionInsert,
+): StocktakeLinesCompanionInsert {
+  return data;
+};

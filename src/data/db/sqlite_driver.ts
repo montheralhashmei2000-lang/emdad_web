@@ -258,6 +258,12 @@ export class GeneratedColumn<T = unknown> {
     return new ExprNode(`"${this.name}" = ?`, [p]);
   }
 
+  isNotValue(val: T): WhereNode {
+    const p = toSqlParam(val, this.type);
+    if (p === null) return new ExprNode(`"${this.name}" IS NOT NULL`);
+    return new ExprNode(`"${this.name}" != ?`, [p]);
+  }
+
   isIn(values: Iterable<T>): WhereNode {
     const arr = Array.from(values);
     if (arr.length === 0) return new ExprNode('0 = 1');

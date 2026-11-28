@@ -5,4 +5,5 @@ export enum TemplateKind {
   items = 'items',
   units = 'units',
   openingBalances = 'openingBalances',
+  stocktakeCount = 'stocktakeCount',
 }

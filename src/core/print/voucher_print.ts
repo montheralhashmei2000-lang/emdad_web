@@ -169,6 +169,7 @@ export interface VoucherPrintRequest {
   readonly warehouse: string;
   readonly party: string;
   readonly notes?: string;
+  readonly multiUnit?: boolean;
   readonly invoiceNo?: string;
   readonly audit?: string;
   readonly supervision?: string;
@@ -182,6 +183,7 @@ export interface VoucherPrintRequest {
   readonly recipientKind?: IssueRecipientKind;
   readonly fromStore?: StoreKind;
   readonly toStore?: StoreKind;
+  readonly meal?: string;
   readonly lines: readonly VoucherLine[];
   readonly saved?: boolean;
   readonly status?: string;

@@ -41,7 +41,7 @@ export function showSearchModal(_options: {
   showImdToast('// MISSING: lib/features/search/search_modal.dart');
 }
 
-// ═════════ المراحل 12–13: الطلبيات والجرد ═════════
+// ═════════ المرحلة 13: الطلبيات ═════════
 
 // MISSING: lib/features/inventory/ration_order_screen.dart
 export function RationOrderScreen() {
@@ -49,23 +49,6 @@ export function RationOrderScreen() {
     <MissingScreenStub
       sourcePath="lib/features/inventory/ration_order_screen.dart"
       screenName="RationOrderScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/stocktake/stocktake_screen.dart
-export function StocktakeScreen({
-  initialTab,
-  standalone,
-}: {
-  readonly initialTab?: string;
-  readonly standalone?: boolean;
-} = {}) {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/stocktake/stocktake_screen.dart"
-      screenName="StocktakeScreen"
-      extra={[initialTab, standalone ? 'standalone' : ''].filter(Boolean).join(', ')}
     />
   );
 }

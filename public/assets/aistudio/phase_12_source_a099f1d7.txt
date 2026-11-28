@@ -1,0 +1,2894 @@
+// المرحلة 12 — الجرد ومركز المستندات — الشيفرة المصدرية (Dart)
+// عدد الملفات: 8
+// فهرس الملفات:
+//   - lib/features/stocktake/stocktake_screen.dart (1140 سطر)
+//   - lib/features/stocktake/stocktake/stocktake_analysis_tab.dart (157 سطر)
+//   - lib/features/stocktake/stocktake/stocktake_consts.dart (45 سطر)
+//   - lib/data/repos/stocktake_repo.dart (399 سطر)
+//   - lib/domain/stocktake_scan.dart (88 سطر)
+//   - lib/features/documents/doc_log_view.dart (698 سطر)
+//   - lib/features/documents/doc_log/doc_log_edit_form.dart (285 سطر)
+//   - lib/features/documents/doc_log/doc_log_helpers.dart (54 سطر)
+
+
+// ==================== FILE: lib/features/stocktake/stocktake_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../domain/maker_checker.dart';
+
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/print/document_pdf.dart';
+import '../../core/print/print_format.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_scan.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_empty_state.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/settings_repo.dart';
+import '../../data/repos/stocktake_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/stocktake_scan.dart';
+import '../inventory/doc_kit.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../domain/print_forms.dart';
+import '../../data/migration/excel_templates/excel_templates.dart' show TemplateKind;
+import '../daily/carry_notice.dart';
+import '../excel_templates/excel_templates_dialog.dart';
+
+part 'stocktake/stocktake_consts.dart';
+part 'stocktake/stocktake_analysis_tab.dart';
+
+
+/// إدارة الجرد المخزني — نقل `stocktake-center.js` بتبويباته الخمسة:
+/// إنشاء أمر جرد · العد الفعلي · تحليل الفروقات · التسوية والاعتماد · سجل الجرد.
+/// العد يُدخل بالوحدات (حتى ثلاث) ويُحوَّل لوحدة الأساس، والفرق يُسوَّى في رصيد
+/// المستودع عند الاعتماد، وتجميد المستودع يمنع الحركات حتى الإغلاق أو الإلغاء.
+class StocktakeScreen extends StatefulWidget {
+  const StocktakeScreen({super.key, this.initialTab, this.standalone = false});
+
+  /// create | count | analysis | approve | history — يُفتح عليه القادم من
+  /// القائمة؛ `null` يعني الافتراضي («إنشاء أمر جرد»).
+  final String? initialTab;
+
+  /// `true` ⇒ الشاشة فُتحت من بند شجرةٍ مباشر لا من باب «إدارة الجرد»
+  /// الجامع، فيُخفى شريط التبويبات — التبويبة الواحدة هي الشاشة كلها.
+  final bool standalone;
+
+  @override
+  State<StocktakeScreen> createState() => _StocktakeScreenState();
+}
+
+class _StocktakeScreenState extends State<StocktakeScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+  late final StocktakeRepo _repo = StocktakeRepo(_db);
+  late final Perm _perm = Perm.of(context);
+
+  // إنشاء الأمر
+  final _committee = TextEditingController();
+  final _notes = TextEditingController();
+  String _date = imdToday();
+  String _warehouse = '';
+  String _type = 'FULL';
+  String _categoryId = '';
+  bool _freeze = true;
+
+  // العد والتحليل والسجل
+  final _q = TextEditingController();
+  final _histQ = TextEditingController();
+  final Map<String, Map<String, TextEditingController>> _counts = {};
+  String _addItemId = '';
+  bool _onlyVar = false;
+
+  late String _tab = widget.initialTab ?? 'create';
+  String _cur = '';
+  List<Warehouse> _warehouses = const [];
+  List<Category> _categories = const [];
+  List<Item> _items = const [];
+  List<Stocktake> _orders = const [];
+  List<StocktakeLine> _lines = const [];
+  bool _loading = true;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Ctrl+S وF5 وCtrl+P لهذه الصفحة (CLAUDE.md §8 البند 24): تُسجَّل في خانة الصفحة
+    // فلا تعمل إلا وهي الظاهرة.
+    ImdScreenActions.maybeOf(context)?.register(
+      onSave: () {
+        if (mounted && _tab == 'count') _saveCount();
+      },
+      onRefresh: () {
+        if (mounted) _load();
+      },
+    );
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant StocktakeScreen old) {
+    super.didUpdateWidget(old);
+    // التنقّل بين بنود الشجرة (كلها هذه الشاشة نفسها) يُعيد بناءها بتبويبٍ
+    // آخر؛ `_tab` مُهيَّأةٌ مرةً واحدة فقط عند الإنشاء فلا تتبع التنقّلات
+    // اللاحقة بلا هذا التحديث الصريح.
+    if (old.initialTab != widget.initialTab && widget.initialTab != null) {
+      final next = widget.initialTab!;
+      setState(() => _tab = next);
+      if (next != 'create' && next != 'history') _loadLines();
+    }
+  }
+
+  @override
+  void dispose() {
+    _committee.dispose();
+    _notes.dispose();
+    _q.dispose();
+    _histQ.dispose();
+    for (final m in _counts.values) {
+      for (final c in m.values) {
+        c.dispose();
+      }
+    }
+    super.dispose();
+  }
+
+  bool get _canWrite => _perm.admin || _perm.manage('stocktake');
+
+  /// العدّ: سطرٌ لم يُعدّ بعد = إضافة (`create`)، وتصحيح عدٍّ مسجَّل = `edit`.
+  /// فمدخل البيانات (إضافة فقط) يعدّ ما لم يُعدّ، ولا يغيّر عدًّا سبقه إليه غيره؛
+  /// ومن كان يملك `edit` يعدّ ويصحّح كما كان.
+  /// وما عدَّه هو نفسه في هذه الجلسة يبقى له (المسح المتكرر يزيد عدّ الصنف ذاته).
+  final Set<String> _countedHere = {};
+
+  bool _canCountLine(StocktakeLine l) =>
+      _perm.has('stocktake', PermAction.edit) ||
+      _countedHere.contains(l.id) ||
+      (l.countedQty == null && _perm.has('stocktake', PermAction.create));
+
+  /// هل يملك المستخدم أي صلاحية عدٍّ (إضافة أو تعديل)؟
+  bool get _canCountAny =>
+      _perm.has('stocktake', PermAction.edit) || _perm.has('stocktake', PermAction.create);
+
+  /// `loadBase()`
+  Future<void> _load() async {
+    final scope = _perm.scope;
+    final whs = await _catalog.warehouses(scope: scope);
+    final cats = await _catalog.categories();
+    final items = await _catalog.items();
+    final orders = await _repo.sessions();
+    if (!mounted) return;
+    setState(() {
+      _warehouses = whs;
+      _categories = cats;
+      _items = items;
+      _orders = orders;
+      if (_warehouse.isEmpty && whs.isNotEmpty) _warehouse = whs.first.name;
+      if (_cur.isNotEmpty && !orders.any((o) => o.id == _cur)) _cur = '';
+      _loading = false;
+    });
+  }
+
+  /// `loadLines(id)`
+  Future<void> _loadLines() async {
+    if (_cur.isEmpty) {
+      setState(() => _lines = const []);
+      return;
+    }
+    final rows = await _repo.lines(_cur);
+    rows.sort((a, b) => a.itemCode.compareTo(b.itemCode));
+    if (!mounted) return;
+    for (final m in _counts.values) {
+      for (final c in m.values) {
+        c.dispose();
+      }
+    }
+    _counts.clear();
+    for (final l in rows) {
+      final saved = StocktakeRepo.countsOf(l);
+      // سطر عُدَّ قبل تفصيل الوحدات: تُفكَّك كميته على الوحدات للعرض.
+      final shown = saved.isEmpty && l.countedQty != null
+          ? StocktakeRepo.split(l.countedQty!, _unitsOf(l))
+          : saved;
+      _counts[l.id] = {
+        for (final u in _unitsOf(l))
+          u.name: TextEditingController(
+              text: shown[u.name] == null ? '' : _plain(shown[u.name]!)),
+      };
+    }
+    setState(() => _lines = rows);
+  }
+
+  Stocktake? get _order {
+    for (final o in _orders) {
+      if (o.id == _cur) return o;
+    }
+    return null;
+  }
+
+  List<Stocktake> get _openOrders => _orders.where((o) => o.status == 'COUNTING').toList();
+
+  Item? _itemById(String id) {
+    for (final it in _items) {
+      if (it.id == id) return it;
+    }
+    return null;
+  }
+
+  /// `unitsOf(it)` — وحدات الصنف من الأكبر إلى الأصغر، ثلاث كحد أقصى.
+  List<ItemUnit> _unitsOf(StocktakeLine l) {
+    final it = _itemById(l.itemId);
+    final units = it == null
+        ? [ItemUnit(name: l.unitName.isEmpty ? 'وحدة' : l.unitName, factor: 1)]
+        : _catalog.unitsDescending(it);
+    return units.take(3).toList();
+  }
+
+  String _orderLabel(Stocktake o) =>
+      '${o.orderNo.isEmpty ? '#${o.id.substring(0, 6)}' : o.orderNo} — '
+      '${o.warehouse.isEmpty ? 'بدون مستودع' : o.warehouse} — ${o.date}'
+      '${o.status != 'COUNTING' ? ' (${_statuses[o.status]})' : ''}';
+
+  double? _varOf(StocktakeLine l) =>
+      l.countedQty == null ? null : ((l.countedQty! - l.systemQty) * 1000).round() / 1000;
+
+  static String _plain(double v) {
+    final r = (v * 1000).round() / 1000;
+    return r % 1 == 0 ? r.toInt().toString() : r.toString();
+  }
+
+  // ───────── 1) إنشاء أمر جرد ─────────
+  /// `createOrder()`
+  Future<void> _create() async {
+    if (!_perm.guard(context, 'stocktake', PermAction.create)) return;
+    if (_warehouse.isEmpty) {
+      showImdToast(context, '✖ اختر المستودع', error: true);
+      return;
+    }
+    if (_type == 'PARTIAL' && _categoryId.isEmpty) {
+      showImdToast(context, '✖ اختر التصنيف للجرد الجزئي', error: true);
+      return;
+    }
+    final dup = await _repo.openOrderOf(_warehouse);
+    if (dup != null) {
+      if (mounted) {
+        showImdToast(context, '✖ يوجد أمر جرد مفتوح لهذا المستودع: ${dup.orderNo}', error: true);
+      }
+      return;
+    }
+    final catName = _categories.where((c) => c.id == _categoryId).firstOrNull?.name ?? '';
+    setState(() => _busy = true);
+    final id = await _repo.createOrder(
+      warehouse: _warehouse,
+      date: _date,
+      type: _type,
+      categoryId: _categoryId,
+      categoryName: catName,
+      committee: _committee.text.trim(),
+      freeze: _freeze,
+      notes: _notes.text.trim(),
+      createdBy: _perm.email,
+    );
+    await _load();
+    if (!mounted) return;
+    final created = _orders.where((o) => o.id == id).firstOrNull;
+    setState(() {
+      _busy = false;
+      _cur = id;
+      _tab = 'count';
+    });
+    await _loadLines();
+    if (mounted) {
+      showImdToast(context,
+          '✔ أُنشئ أمر الجرد ${created?.orderNo ?? ''} — ${nf(created?.itemsCount ?? 0)} صنف');
+    }
+  }
+
+  // ───────── 2) العد الفعلي ─────────
+  /// `saveCount()`
+  Future<void> _saveCount() async {
+    if (_cur.isEmpty) {
+      showImdToast(context, '✖ اختر أمر الجرد', error: true);
+      return;
+    }
+    if (!_canCountAny) {
+      _perm.guard(context, 'stocktake', PermAction.create);
+      return;
+    }
+    var n = 0;
+    var denied = 0;
+    for (final l in _lines) {
+      final units = _unitsOf(l);
+      final entered = <String, double>{};
+      for (final u in units) {
+        final t = _counts[l.id]?[u.name]?.text.trim() ?? '';
+        if (t.isEmpty) continue;
+        entered[u.name] = double.tryParse(t) ?? 0;
+      }
+      final before = StocktakeRepo.countsOf(l);
+      if (entered.isEmpty && l.countedQty == null) continue;
+      if (entered.toString() == before.toString()) continue;
+      if (!_canCountLine(l)) {
+        denied++;
+        continue;
+      }
+      await _repo.saveCount(
+        lineId: l.id,
+        countsByUnit: entered,
+        factors: {for (final u in units) u.name: u.factor},
+      );
+      _countedHere.add(l.id);
+      n++;
+    }
+    if (!mounted) return;
+    if (denied > 0) {
+      showImdToast(context, '⚠ لم يُغيَّر ${nf(denied)} صنف سبق عدّه — تصحيح العد المسجَّل يتطلب صلاحية التعديل', error: true);
+    }
+    if (n == 0) {
+      if (denied == 0) showImdToast(context, 'لا توجد تغييرات للحفظ');
+      return;
+    }
+    showImdToast(context, '✔ حُفظ العد الفعلي (${nf(n)} صنف)');
+    await _loadLines();
+  }
+
+  /// `addItem()` — إضافة صنف مكتشف غير مدرج في الأمر.
+  Future<void> _addItem() async {
+    if (_cur.isEmpty) {
+      showImdToast(context, '✖ اختر أمر الجرد أولًا', error: true);
+      return;
+    }
+    if (!_canCountAny) {
+      _perm.guard(context, 'stocktake', PermAction.create);
+      return;
+    }
+    final it = _itemById(_addItemId);
+    if (it == null) {
+      showImdToast(context, '✖ اختر الصنف', error: true);
+      return;
+    }
+    await _repo.addDiscoveredItem(
+      sessionId: _cur,
+      item: it,
+      warehouse: _order?.warehouse ?? '',
+    );
+    await _load();
+    await _loadLines();
+    if (mounted) {
+      setState(() => _addItemId = '');
+      showImdToast(context, '✔ أُضيف الصنف «${it.name}» إلى الجرد');
+    }
+  }
+
+  /// عدّ بالمسح: مسحة الباركود = قطعة واحدة بأصغر وحدات الصنف، وتُحفظ فورًا
+  /// (العدّ بالمسح طويل، ولا يصح أن يضيع إن أُغلقت الشاشة قبل «حفظ العد»).
+  /// الصنف غير المدرج في الأمر يُضاف صنفًا مكتشفًا ثم يُعدّ. يُرجع سطر النتيجة.
+  Future<String> _onScan(String code) async {
+    final o = _order;
+    if (o == null || o.status != 'COUNTING' || !_canWrite) return '✖ اختر أمر جرد مفتوحًا لديك صلاحية العد فيه';
+    if (!_canCountAny) return '✖ لا تملك صلاحية العدّ في الجرد';
+    ScanResult resolve() => StocktakeScan.resolve(
+          code,
+          [for (final it in _items) (id: it.id, code: it.code, barcode: it.barcode)],
+          {for (final l in _lines) l.itemId: l.id},
+        );
+    var result = resolve();
+    if (result is ScanUnknown) {
+      // صنف عُرِّف بعد فتح الشاشة (من شاشة أخرى أو وصل بالمزامنة): إعادة قراءة مرة واحدة.
+      await _load();
+      result = resolve();
+    }
+    if (result is ScanUnknown) return '✖ الباركود «$code» غير معرّف لأي صنف';
+    if (result is ScanNotInOrder) {
+      final it = _itemById(result.itemId)!;
+      await _repo.addDiscoveredItem(sessionId: _cur, item: it, warehouse: o.warehouse);
+      await _load();
+      await _loadLines();
+      final line = _lines.where((l) => l.itemId == it.id).firstOrNull;
+      if (line == null) return '✖ تعذّر إضافة «${it.name}» إلى الجرد';
+      result = ScanCounted(it.id, line.id);
+    }
+    final counted = result as ScanCounted;
+    final line = _lines.firstWhere((l) => l.id == counted.lineId);
+    if (!_canCountLine(line)) return '✖ «${line.itemName}» سبق عدّه — تصحيح العد يتطلب صلاحية التعديل';
+    final units = _unitsOf(line);
+    final ctrls = _counts[line.id]!;
+    final current = <String, double>{
+      for (final u in units)
+        if (ctrls[u.name]!.text.trim().isNotEmpty) u.name: double.tryParse(ctrls[u.name]!.text.trim()) ?? 0,
+    };
+    final smallest = units.last;
+    final next = StocktakeScan.increment(current, smallest.name);
+    await _repo.saveCount(
+      lineId: line.id,
+      countsByUnit: next,
+      factors: {for (final u in units) u.name: u.factor},
+    );
+    _countedHere.add(line.id);
+    if (!mounted) return '';
+    setState(() => ctrls[smallest.name]!.text = _plain(next[smallest.name]!));
+    final fresh = (await _repo.lines(_cur)).firstWhere((l) => l.id == line.id);
+    if (!mounted) return '';
+    setState(() => _lines = [for (final l in _lines) l.id == fresh.id ? fresh : l]);
+    final discovered = line.discovered ? ' (صنف مكتشف)' : '';
+    return '✔ ${line.itemName}$discovered: ${nf(next[smallest.name]!)} ${smallest.name}';
+  }
+
+  /// `printBlank()` — استمارة عد فارغة.
+  Future<void> _printBlank() async {
+    if (!Perm.of(context).guard(context, 'stocktake', 'print')) return;
+    final o = _order;
+    if (o == null) {
+      showImdToast(context, '✖ اختر أمر الجرد أولًا', error: true);
+      return;
+    }
+    final layout = await SettingsRepo(_db).printLayoutFor(PrintForms.stocktakeSheet);
+    var i = 0;
+    await DocumentPdf.printDoc(
+      doc: PrintDoc(
+        title: 'استمارة جرد فعلي',
+        headers: const ['م', 'الكود', 'الصنف', 'الوحدات', 'الفعلي 1', 'الفعلي 2', 'الفعلي 3'],
+        columnFlex: const [1, 2, 6, 3, 2, 2, 2],
+        rows: [
+          for (final l in _lines)
+            [nf(++i), l.itemCode, l.itemName, _unitsOf(l).map((u) => u.name).join(' / '), '', '', ''],
+        ],
+        leftValues: {'date': o.date, 'refNo': o.orderNo, 'entryNo': o.orderNo},
+        fieldValues: {
+          'warehouse': o.warehouse,
+          'party': o.committee,
+          'notes': _types[o.type] ?? o.type,
+        },
+      ),
+      layout: layout,
+    );
+  }
+
+  // ───────── 3) تحليل الفروقات ─────────
+  /// `saveAnalysis()`
+  Future<void> _saveAnalysis(Map<String, (String reason, String decision)> edits) async {
+    if (_cur.isEmpty) return;
+    if (!_perm.guard(context, 'stocktake', PermAction.edit)) return;
+    var n = 0;
+    for (final l in _lines) {
+      final e = edits[l.id];
+      if (e == null) continue;
+      if (e.$1 == l.reason && e.$2 == l.decision) continue;
+      await _repo.setDecision(lineId: l.id, decision: e.$2, reason: e.$1);
+      n++;
+    }
+    if (!mounted) return;
+    if (n == 0) {
+      showImdToast(context, 'لا توجد تغييرات للحفظ');
+      return;
+    }
+    showImdToast(context, '✔ حُفظت الأسباب والقرارات (${nf(n)})');
+    await _loadLines();
+  }
+
+  /// طباعة أمر جرد — في أي مرحلة، بفروقٍ أو بدونها.
+  ///
+  /// [mode]: `full` محضر الجرد بكل أصنافه، `variance` ذوات الفروقات وحدها، `settle`
+  /// محضر التسوية (ما يُسوّى رصيده). أمرٌ بلا فروقات يُطبع محضره كاملًا وفيه «مطابق»
+  /// — كان «تقرير الفروقات» يرفض الطباعة فلا يبقى للجرد المطابق ورقة.
+  /// [order]/[lines] لأمرٍ من السجل غير المفتوح في التبويب.
+  Future<void> _printOrder(String mode, {Stocktake? order, List<StocktakeLine>? lines}) async {
+    if (!Perm.of(context).guard(context, 'stocktake', 'print')) return;
+    final o = order ?? _order;
+    if (o == null) {
+      showImdToast(context, '✖ اختر أمر الجرد أولًا', error: true);
+      return;
+    }
+    final all = lines ?? _lines;
+    final withVar = [for (final l in all) if (l.countedQty != null && _varOf(l) != 0) l];
+    final picked = switch (mode) {
+      'variance' => withVar,
+      'settle' => [for (final l in withVar) if ((l.decision.isEmpty ? 'ADJUST' : l.decision) == 'ADJUST') l],
+      _ => all,
+    };
+    final matched = mode != 'full' && picked.isEmpty;
+    final rows = matched ? all : picked;
+    final counted = all.where((l) => l.countedQty != null).length;
+    final summary = 'الأصناف: ${printNum(all.length)} — المعدود: ${printNum(counted)} — بها فروقات: '
+        '${printNum(withVar.length)} — مطابقة: ${printNum(counted - withVar.length)} — لم تُعد: ${printNum(all.length - counted)}';
+    final title = switch (mode) {
+      'variance' => 'تقرير فروقات الجرد',
+      'settle' => o.status == 'CLOSED' ? 'محضر التسوية المعتمدة' : 'محضر التسوية قبل الاعتماد',
+      _ => 'محضر الجرد الفعلي',
+    };
+    final layout =
+        await SettingsRepo(_db).printLayoutFor(mode == 'variance' ? PrintForms.stocktakeDiff : PrintForms.stocktakeRecord);
+    var i = 0;
+    String qty(StocktakeLine l, double v) {
+      final parts = StocktakeRepo.split(v, _unitsOf(l)).entries.where((e) => e.value != 0);
+      return parts.isEmpty
+          ? '${printNum(0)} ${l.unitName}'
+          : [for (final e in parts) '${printNum(e.value)} ${e.key}'].join(' و');
+    }
+
+    String diff(StocktakeLine l) {
+      final v = _varOf(l);
+      if (v == null) return '—';
+      if (v == 0) return 'مطابق';
+      return '${v > 0 ? '+' : '-'}${printNum(v.abs())} ${l.unitName}';
+    }
+
+    await DocumentPdf.printDoc(
+      doc: PrintDoc(
+        title: title,
+        headers: const ['م', 'الكود', 'الصنف', 'الدفتري', 'الفعلي', 'الفرق', 'السبب', 'القرار'],
+        columnFlex: const [1, 2, 5, 3, 3, 2, 3, 3],
+        rows: [
+          for (final l in rows)
+            [
+              printNum(++i),
+              l.itemCode,
+              l.discovered ? '${l.itemName} (مكتشف)' : l.itemName,
+              qty(l, l.systemQty),
+              l.countedQty == null ? 'لم يُعد' : qty(l, l.countedQty!),
+              diff(l),
+              l.reason.isEmpty ? '—' : l.reason,
+              (_varOf(l) ?? 0) == 0 ? '—' : (_decisions[l.decision.isEmpty ? 'ADJUST' : l.decision] ?? l.decision),
+            ],
+        ],
+        footerNote: matched ? '$summary\nمطابق: لا فروقات في هذا الأمر.' : summary,
+        leftValues: {'date': o.date, 'refNo': o.orderNo, 'entryNo': o.orderNo},
+        fieldValues: {
+          'warehouse': o.warehouse,
+          'party': o.committee,
+          'notes': [
+            _types[o.type] ?? o.type,
+            _statuses[o.status] ?? o.status,
+            if (o.closedDate.isNotEmpty) 'أُغلق ${printDate(o.closedDate)}',
+          ].join(' — '),
+        },
+      ),
+      layout: layout,
+    );
+  }
+
+  /// عرض أمر جرد من السجل بأصنافه — اطلاعٌ وطباعة، لا انتقالٌ إلى تبويبٍ آخر.
+  Future<void> _viewOrder(Stocktake o) async {
+    final lines = await _repo.lines(o.id);
+    if (!mounted) return;
+    final withVar = lines.where((l) => l.countedQty != null && _varOf(l) != 0).length;
+    String diff(StocktakeLine l) {
+      final v = _varOf(l);
+      return v == null ? '—' : (v == 0 ? 'مطابق' : _sg(v));
+    }
+
+    await showImdModal<void>(
+      context,
+      title: 'أمر الجرد ${o.orderNo.isEmpty ? '#${o.id.substring(0, 6)}' : o.orderNo}',
+      icon: 'clipboard',
+      maxWidth: 1000,
+      builder: (ctx) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        ImdChipsRow(bottom: 8, children: [
+          ImdChip(o.warehouse.isEmpty ? '—' : o.warehouse, tone: ImdTone.off, icon: 'warehouse'),
+          ImdChip(_types[o.type] ?? o.type, tone: ImdTone.code),
+          ImdChip(_statuses[o.status] ?? o.status, tone: _statusTone(o.status)),
+          ImdChip('الأصناف: ${nf(lines.length)}', tone: ImdTone.off),
+          ImdChip('بها فروقات: ${nf(withVar)}', tone: withVar == 0 ? ImdTone.ok : ImdTone.err),
+        ]),
+        ImdTable(
+          columns: const [
+            ImdCol('الكود'),
+            ImdCol('الصنف'),
+            ImdCol('الدفتري', numeric: true),
+            ImdCol('الفعلي', numeric: true),
+            ImdCol('الفرق', numeric: true),
+            ImdCol('السبب'),
+            ImdCol('القرار'),
+          ],
+          pageSize: 50,
+          empty: 'لا أصناف في هذا الأمر',
+          rows: [
+            for (final l in lines)
+              [
+                Text(l.itemCode),
+                Text(l.itemName),
+                Text('${nf(l.systemQty)} ${l.unitName}'),
+                Text(l.countedQty == null ? 'لم يُعد' : '${nf(l.countedQty!)} ${l.unitName}'),
+                Text(diff(l)),
+                Text(l.reason.isEmpty ? '—' : l.reason),
+                Text((_varOf(l) ?? 0) == 0
+                    ? '—'
+                    : (_decisions[l.decision.isEmpty ? 'ADJUST' : l.decision] ?? l.decision)),
+              ],
+          ],
+        ),
+      ]),
+      actions: (ctx) => [
+        ImdButton.outline(label: 'إغلاق', onPressed: () => Navigator.of(ctx).pop()),
+        ImdButton.outline(
+          label: 'تقرير الفروقات',
+          icon: 'printer',
+          onPressed: () => _printOrder('variance', order: o, lines: lines),
+        ),
+        ImdButton(
+          label: o.status == 'CLOSED' ? 'طباعة محضر التسوية' : 'طباعة محضر الجرد',
+          icon: 'printer',
+          onPressed: () => _printOrder(o.status == 'CLOSED' ? 'settle' : 'full', order: o, lines: lines),
+        ),
+      ],
+    );
+  }
+
+  // ───────── 4) التسوية والاعتماد ─────────
+  /// `approve()`
+  Future<void> _approve() async {
+    final o = _order;
+    if (o == null) return;
+    if (!_perm.guard(context, 'stocktake', PermAction.approve)) return;
+    final counted = _lines.where((l) => l.countedQty != null).toList();
+    final adjust =
+        counted.where((l) => _varOf(l) != 0 && (l.decision.isEmpty ? 'ADJUST' : l.decision) == 'ADJUST');
+    if (counted.any((l) => _varOf(l) != 0 && l.decision == 'RECOUNT')) {
+      showImdToast(context, '✖ توجد أصناف بقرار إعادة العد', error: true);
+      return;
+    }
+    final ok = await imdConfirm(
+      context,
+      'اعتماد التسوية سيعدّل أرصدة ${nf(adjust.length)} صنف ويغلق أمر الجرد ${o.orderNo}. متابعة؟',
+      ok: 'اعتماد',
+    );
+    if (!ok) return;
+    try {
+      await _repo.approve(sessionId: _cur, approvedBy: _perm.email, exempt: _perm.admin);
+    } on ApprovalBlocked catch (e) {
+      if (mounted) showImdToast(context, '✖ ${e.message}', error: true);
+      return;
+    }
+    await _load();
+    await _loadLines();
+    if (mounted) {
+      setState(() => _tab = 'history');
+      showImdToast(context, '✔ اعتُمدت التسوية وأُغلق أمر الجرد');
+    }
+  }
+
+  /// `cancelOrder()`
+  Future<void> _cancel() async {
+    final o = _order;
+    if (o == null) return;
+    if (!_perm.guard(context, 'stocktake', PermAction.delete)) return;
+    final why = await imdPrompt(context, 'سبب إلغاء أمر الجرد ${o.orderNo}:', ok: 'إلغاء الأمر');
+    if (why == null) return;
+    await _repo.cancelOrder(sessionId: _cur, reason: why.trim(), cancelledBy: _perm.email);
+    await _load();
+    if (mounted) {
+      setState(() {
+        _cur = '';
+        _tab = 'history';
+      });
+      showImdToast(context, '✔ أُلغي أمر الجرد ورُفع تجميد المستودع');
+    }
+  }
+
+  // ───────── الواجهة ─────────
+  @override
+  Widget build(BuildContext context) {
+    return ImdPage(children: [
+      ImdPageTitle(
+        title: switch (_tab) {
+          'create' => 'إنشاء أمر جرد',
+          'count' => 'العد الفعلي',
+          'analysis' => 'تحليل الفروقات',
+          'approve' => 'التسوية والاعتماد',
+          _ => 'سجل الجرد',
+        },
+        icon: switch (_tab) {
+          'create' => 'plus-square',
+          'count' => 'clipboard',
+          'analysis' => 'scale',
+          'approve' => 'check-circle',
+          _ => 'clock',
+        },
+        subtitle: widget.standalone
+            ? null
+            : 'أوامر الجرد، العد الفعلي بالوحدات، تحليل الفروقات، واعتماد التسوية',
+        actions: _tab == 'count'
+            ? [ExcelTemplatesButton(kind: TemplateKind.stocktakeCount, sessionId: _cur, onImported: _loadLines)]
+            : null,
+      ),
+      if (!widget.standalone)
+        ImdItabs(
+          value: _tab,
+          onChanged: (v) async {
+            setState(() => _tab = v);
+            if (v != 'create' && v != 'history') await _loadLines();
+          },
+          tabs: const [
+            ImdTab('create', 'إنشاء أمر جرد', icon: 'plus-square'),
+            ImdTab('count', 'العد الفعلي', icon: 'clipboard'),
+            ImdTab('analysis', 'تحليل الفروقات', icon: 'scale'),
+            ImdTab('approve', 'التسوية والاعتماد', icon: 'check-circle'),
+            ImdTab('history', 'سجل الجرد', icon: 'clock'),
+          ],
+        ),
+      if (_tab != 'history') ...[
+        ImdWorkflowSteps(
+          const ['إنشاء أمر الجرد', 'إدخال العد الفعلي', 'مراجعة الفروقات', 'اعتماد التسوية'],
+          activeIndex: switch (_tab) {
+            'count' => 1,
+            'analysis' => 2,
+            'approve' => 3,
+            _ => 0,
+          },
+        ),
+        if (_tab != 'create' && _cur.isEmpty)
+          const ImdAlert('اختر أمر جرد مفتوحًا من القائمة لعرض الخطوة التالية.', tone: ImdTone.info),
+      ],
+      const SizedBox(height: 12),
+      if (_loading)
+        const ImdLd('جارٍ التحميل…')
+      else
+        switch (_tab) {
+          'count' => _countTab(),
+          'analysis' => _AnalysisTab(state: this),
+          'approve' => _approveTab(),
+          'history' => _historyTab(),
+          _ => _createTab(),
+        },
+    ]);
+  }
+
+  /// منتقي أمر الجرد أعلى التبويبات (`orderPicker`).
+  Widget _orderPicker({required bool onlyOpen}) {
+    final list = onlyOpen ? _openOrders : _orders;
+    return ImdFit(
+      width: 340,
+      child: ImdLabeled(
+        'أمر الجرد:',
+        ImdSelect<String>(
+          hint: '— اختر أمر الجرد —',
+          items: [for (final o in list) (o.id, _orderLabel(o))],
+          value: list.any((o) => o.id == _cur) ? _cur : '',
+          onChanged: (v) async {
+            setState(() => _cur = v ?? '');
+            await _loadLines();
+          },
+        ),
+        size: 11,
+      ),
+    );
+  }
+
+  Widget _createTab() {
+    final w = _canWrite;
+    return ImdGrid(columns: 2, minItemWidth: 340, children: [
+      ImdPanel(
+        title: 'أمر جرد جديد',
+        icon: 'plus-square',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (!w) const ImdNote('عرض فقط — إنشاء أوامر الجرد يتطلب صلاحية.'),
+          ImdLabeled(
+            'المستودع:',
+            ImdSelect<String>(
+              items: [
+                for (final x in _warehouses) (x.name, x.code.isEmpty ? x.name : '${x.code} — ${x.name}')
+              ],
+              value: _warehouse,
+              onChanged: w ? (v) => setState(() => _warehouse = v ?? '') : null,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'نوع الجرد:',
+            ImdSelect<String>(
+              items: [for (final e in _types.entries) (e.key, e.value)],
+              value: _type,
+              onChanged: w
+                  ? (v) => setState(() {
+                        _type = v ?? 'FULL';
+                        if (_type != 'PARTIAL') _categoryId = '';
+                      })
+                  : null,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'التصنيف (للجرد الجزئي):',
+            ImdSelect<String>(
+              hint: 'كل التصنيفات',
+              items: [for (final c in _categories) (c.id, c.name)],
+              value: _categoryId,
+              onChanged: w && _type == 'PARTIAL' ? (v) => setState(() => _categoryId = v ?? '') : null,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ImdLabeled('تاريخ البدء:', ImdDateField(value: _date, onChanged: (v) => setState(() => _date = v), enabled: w)),
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'أعضاء اللجنة:',
+            ImdFld(
+              controller: _committee,
+              enabled: w,
+              hint: 'أسماء أعضاء اللجنة (مفصولين بفاصلة)',
+            ),
+          ),
+          const SizedBox(height: 10),
+          ImdCheckbox(
+            value: _freeze,
+            label: 'تجميد المستودع (منع الحركات حتى الاعتماد)',
+            onChanged: w ? (v) => setState(() => _freeze = v) : null,
+          ),
+          const SizedBox(height: 10),
+          ImdLabeled('ملاحظات:', ImdFld(controller: _notes, enabled: w)),
+          const SizedBox(height: 14),
+          ImdButton(
+            label: 'إنشاء أمر الجرد وسحب الأرصدة الدفترية',
+            icon: 'check-circle',
+            expand: true,
+            busy: _busy,
+            onPressed: w && !_busy ? _create : null,
+          ),
+        ]),
+      ),
+      ImdPanel(
+        title: 'أوامر الجرد قيد التنفيذ',
+        icon: 'hourglass',
+        child: ImdTable(
+          columns: const [
+            ImdCol('رقم الأمر'),
+            ImdCol('المستودع'),
+            ImdCol('النوع'),
+            ImdCol('التاريخ'),
+            ImdCol('تجميد'),
+          ],
+          pageSize: 50,
+          empty: 'لا توجد أوامر جرد مفتوحة',
+          onRowTap: (i) async {
+            setState(() {
+              _cur = _openOrders[i].id;
+              _tab = 'count';
+            });
+            await _loadLines();
+          },
+          rows: [
+            for (final o in _openOrders)
+              [
+                Text(o.orderNo.isEmpty ? '—' : o.orderNo,
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+                Text(o.warehouse.isEmpty ? '—' : o.warehouse),
+                Text(_types[o.type] ?? o.type),
+                Text(arDay(o.date)),
+                o.freeze ? const ImdChip('مجمّد', tone: ImdTone.pend) : const Text('—'),
+              ],
+          ],
+        ),
+      ),
+    ]);
+  }
+
+  Widget _countTab() {
+    final o = _order;
+    final open = o?.status == 'COUNTING' && _canWrite;
+    final q = _q.text.trim().toLowerCase();
+    final rows = _lines
+        .where((l) =>
+            q.isEmpty ||
+            l.itemCode.toLowerCase().contains(q) ||
+            l.itemName.toLowerCase().contains(q))
+        .toList();
+    final done = _lines.where((l) => l.countedQty != null).length;
+    final inList = {for (final l in _lines) l.itemId};
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdPanel(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.end, children: [
+            _orderPicker(onlyOpen: true),
+            ImdButton.outline(label: 'طباعة استمارة الجرد (فارغة)', icon: 'printer', onPressed: _printBlank),
+          ]),
+          const SizedBox(height: 10),
+          Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.end, children: [
+            ImdFit(
+              width: 340,
+              child: ImdLabeled(
+                'إضافة صنف مكتشف:',
+                ImdSelect<String>(
+                  hint: '— اختر صنفًا غير مدرج —',
+                  items: [
+                    for (final it in _items.where((x) => !inList.contains(x.id)))
+                      (it.id, it.code.isEmpty ? it.name : '${it.code} — ${it.name}')
+                  ],
+                  value: _addItemId,
+                  onChanged: open ? (v) => setState(() => _addItemId = v ?? '') : null,
+                ),
+                size: 11,
+              ),
+            ),
+            ImdButton(
+              label: 'إضافة للجرد',
+              icon: 'plus',
+              kind: ImdBtnKind.warn,
+              onPressed: open ? _addItem : null,
+            ),
+          ]),
+          if (open) ...[
+            const SizedBox(height: 10),
+            ImdLabeled(
+              'العدّ بالمسح (كل مسحة = قطعة واحدة بأصغر وحدة، وتُحفظ فورًا):',
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(
+                  child: ImdBarcodeInput(
+                    hint: 'امسح بقارئ USB أو اكتب كود الصنف ثم Enter…',
+                    onSubmit: (code) async {
+                      final msg = await _onScan(code);
+                      if (mounted && msg.isNotEmpty) showImdToast(context, msg, error: msg.startsWith('✖'));
+                    },
+                  ),
+                ),
+                if (ImdScanner.supported) ...[
+                  const SizedBox(width: 10),
+                  ImdButton(
+                    label: 'مسح متواصل بالكاميرا',
+                    icon: 'camera',
+                    onPressed: () => ImdScanner.scanMany(context, onCode: _onScan),
+                  ),
+                ],
+              ]),
+              size: 11,
+            ),
+          ],
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'بحث في الجدول:',
+            ImdFld(
+              controller: _q,
+              hint: 'ابحث برقم أو اسم الصنف…',
+              onChanged: (_) => setState(() {}),
+            ),
+            size: 11,
+          ),
+        ]),
+      ),
+      if (_cur.isEmpty)
+        ImdEmptyState.noData(
+          title: 'اختر أمر جرد مفتوحًا لبدء العد',
+          message: 'العدّ يجري داخل أمر جرد: اختر أمرًا مفتوحًا من القائمة أعلاه، '
+              'أو أنشئ أمرًا جديدًا للمستودع الذي تجرده.',
+          // في الوضع المستقل تبويبةٌ واحدة بلا شريط، فلا وجهة ينقل إليها الزر.
+          action: widget.standalone
+              ? null
+              : ImdButton(
+                  label: 'إنشاء أمر جرد',
+                  icon: 'plus',
+                  onPressed: () => setState(() => _tab = 'create'),
+                ),
+        )
+      else
+        // جدول إدخالٍ: صفوفٌ ملتصقة وحقول العدّ بارتفاع الصفّ نفسه.
+        ImdEntryTable(
+          minWidth: 900,
+          columns: const [
+            ImdCol('الكود', width: 110),
+            ImdCol('الصنف', flex: 2),
+            ImdCol('الوحدة 1', width: 110),
+            ImdCol('الفعلي 1', width: 110),
+            ImdCol('الوحدة 2', width: 110),
+            ImdCol('الفعلي 2', width: 110),
+            ImdCol('الوحدة 3', width: 110),
+            ImdCol('الفعلي 3', width: 110),
+          ],
+          rowKeys: [for (final l in rows) ValueKey(l.id)],
+          pageSize: 50,
+          empty: _lines.isEmpty ? 'لا توجد أصناف في هذا الأمر' : 'لا نتائج مطابقة للبحث',
+          rows: [for (final l in rows) _countRow(l, open)],
+        ),
+      const SizedBox(height: 12),
+      Wrap(spacing: 10, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        ImdButton(
+          label: 'حفظ العد الفعلي',
+          icon: 'save',
+          onPressed: open ? _saveCount : null,
+        ),
+        Text('تم عدّ ${nf(done)} من ${nf(_lines.length)} صنف',
+            style: TextStyle(fontSize: 12, color: context.imd.muted)),
+      ]),
+    ]);
+  }
+
+  List<Widget> _countRow(StocktakeLine l, bool open) {
+    final units = _unitsOf(l);
+    final cells = <Widget>[
+      ImdEntryTable.textCell(Text(l.itemCode.isEmpty ? '—' : l.itemCode, style: const TextStyle(fontWeight: FontWeight.w700))),
+      ImdEntryTable.textCell(Text(l.itemName)),
+    ];
+    for (var i = 0; i < 3; i++) {
+      if (i >= units.length) {
+        cells..add(ImdEntryTable.textCell(const Text('—')))..add(ImdEntryTable.cell(const SizedBox.shrink()));
+        continue;
+      }
+      final u = units[i];
+      cells.add(ImdEntryTable.textCell(Text(u.factor == 1 ? u.name : '${u.name} ×${nf(u.factor)}')));
+      cells.add(ImdEntryTable.cell(ImdFld(
+        controller: _counts[l.id]![u.name]!,
+        number: true,
+        dense: true,
+        enabled: open,
+      )));
+    }
+    return cells;
+  }
+
+  Widget _approveTab() {
+    final o = _order;
+    final counted = _lines.where((l) => l.countedQty != null).toList();
+    final withVar = counted.where((l) => _varOf(l) != 0).toList();
+    final recount = withVar.where((l) => l.decision == 'RECOUNT').toList();
+    final adjust = withVar.where((l) => (l.decision.isEmpty ? 'ADJUST' : l.decision) == 'ADJUST').toList();
+    final warnings = <String>[
+      if (o != null && counted.length < _lines.length)
+        'يوجد ${nf(_lines.length - counted.length)} صنف لم يُعد — لن تُعدّل أرصدتها.',
+      if (recount.isNotEmpty)
+        'يوجد ${nf(recount.length)} صنف بقرار «إعادة العد» — عدّل القرار أو أعد العد قبل الاعتماد.',
+    ];
+    final canApprove =
+        _canWrite && o != null && o.status == 'COUNTING' && counted.isNotEmpty && recount.isEmpty;
+
+    return ImdPanel(
+      title: 'ملخص أمر الجرد',
+      icon: 'info',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        _orderPicker(onlyOpen: true),
+        const SizedBox(height: 12),
+        ImdGrid(columns: 4, minItemWidth: 170, gap: 10, children: [
+          _sumCell('رقم الأمر', o?.orderNo ?? '-'),
+          _sumCell('المستودع', o?.warehouse ?? '-'),
+          _sumCell('إجمالي الأصناف', o == null ? '-' : nf(_lines.length)),
+          _sumCell('تم جردها', o == null ? '-' : nf(counted.length)),
+          _sumCell('أصناف بها فروقات', o == null ? '-' : nf(withVar.length)),
+          _sumCell('ستُسوّى', o == null ? '-' : nf(adjust.length)),
+          _sumCell('تجميد المستودع', o == null ? '-' : (o.freeze ? 'مجمّد' : 'غير مجمّد')),
+        ]),
+        if (warnings.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          ImdNote(warnings.join('\n')),
+        ],
+        if (o != null && o.status == 'COUNTING') StocktakeCarryNotice(warehouse: o.warehouse),
+        const SizedBox(height: 14),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          ImdButton.outline(
+            label: 'طباعة محضر التسوية',
+            icon: 'printer',
+            onPressed: o == null ? null : () => _printOrder('settle'),
+          ),
+          ImdButton(
+            label: 'اعتماد التسوية وإغلاق الجرد',
+            icon: 'check-circle',
+            onPressed: canApprove ? _approve : null,
+          ),
+          ImdButton(
+            label: 'إلغاء أمر الجرد (ورفع التجميد)',
+            icon: 'x',
+            kind: ImdBtnKind.danger,
+            onPressed: _canWrite && o != null && o.status == 'COUNTING' ? _cancel : null,
+          ),
+        ]),
+      ]),
+    );
+  }
+
+  /// خليةٌ في شريط ملخّص الجرد: عنوانٌ فوق قيمة.
+  Widget _sumCell(String label, String value) {
+    final c = context.imd;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: c.bg,
+        border: Border.all(color: c.line),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+        Text(label, style: TextStyle(fontSize: 12, color: c.muted)),
+        Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: c.text)),
+      ]),
+    );
+  }
+
+  Widget _historyTab() {
+    final q = _histQ.text.trim().toLowerCase();
+    final rows = _orders
+        .where((o) =>
+            q.isEmpty || o.orderNo.toLowerCase().contains(q) || o.warehouse.toLowerCase().contains(q))
+        .toList();
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdPanel(
+        child: ImdSearchBar(
+          controller: _histQ,
+          hint: 'بحث برقم الأمر أو المستودع…',
+          onChanged: (_) => setState(() {}),
+          actions: [
+            ImdButton(
+              label: 'تحديث',
+              icon: 'refresh',
+              onPressed: () async {
+                await _load();
+                if (mounted) showImdToast(context, '✔ تم التحديث');
+              },
+            ),
+          ],
+        ),
+      ),
+      ImdTable(
+        columns: const [
+          ImdCol('رقم الأمر'),
+          ImdCol('المستودع'),
+          ImdCol('النوع'),
+          ImdCol('تاريخ البدء'),
+          ImdCol('تاريخ الإغلاق'),
+          ImdCol('الأصناف', numeric: true),
+          ImdCol('الفروقات', numeric: true),
+          ImdCol('الحالة'),
+        ],
+        pageSize: 50,
+        empty: 'لا توجد أوامر جرد',
+        // النقر يعرض الأمر ويطبعه هنا — كان ينقل إلى «تحليل الفروقات» فيُفتح
+        // التبويب نفسه من مكانين.
+        onRowTap: (i) => _viewOrder(rows[i]),
+        rows: [
+          for (final o in rows)
+            [
+              Text(o.orderNo.isEmpty ? '#${o.id.substring(0, 6)}' : o.orderNo,
+                  style: const TextStyle(fontWeight: FontWeight.w700)),
+              Text(o.warehouse.isEmpty ? '—' : o.warehouse),
+              Text(_types[o.type] ?? o.type),
+              Text(arDay(o.date)),
+              Text(o.closedDate.isEmpty ? '—' : arDay(o.closedDate)),
+              Text(nf(o.itemsCount)),
+              Text(o.status == 'COUNTING' ? '—' : nf(o.varianceCount)),
+              ImdChip(_statuses[o.status] ?? o.status, tone: _statusTone(o.status)),
+            ],
+        ],
+      ),
+    ]);
+  }
+}
+// ==================== END FILE: lib/features/stocktake/stocktake_screen.dart ====================
+
+// ==================== FILE: lib/features/stocktake/stocktake/stocktake_analysis_tab.dart ====================
+part of '../stocktake_screen.dart';
+
+/// تبويب تحليل الفروقات — يحتفظ بتعديلات السبب والقرار قبل حفظها.
+class _AnalysisTab extends StatefulWidget {
+  const _AnalysisTab({required this.state});
+  final _StocktakeScreenState state;
+
+  @override
+  State<_AnalysisTab> createState() => _AnalysisTabState();
+}
+
+class _AnalysisTabState extends State<_AnalysisTab> {
+  final _edits = <String, (String, String)>{};
+
+  _StocktakeScreenState get s => widget.state;
+
+  (String, String) _valueOf(StocktakeLine l) =>
+      _edits[l.id] ?? (l.reason, l.decision.isEmpty ? 'ADJUST' : l.decision);
+
+  @override
+  Widget build(BuildContext context) {
+    final o = s._order;
+    final open = o?.status == 'COUNTING' && s._canWrite;
+    final counted = s._lines.where((l) => l.countedQty != null).toList();
+    final withVar = counted.where((l) => s._varOf(l) != 0).toList();
+    final rows =
+        s._lines.where((l) => !s._onlyVar || (l.countedQty != null && s._varOf(l) != 0)).toList();
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdPanel(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.end, children: [
+            s._orderPicker(onlyOpen: false),
+            ImdButton.outline(label: 'طباعة محضر الجرد', icon: 'printer', onPressed: () => s._printOrder('full')),
+            ImdButton.outline(label: 'تقرير الفروقات', icon: 'printer', onPressed: () => s._printOrder('variance')),
+            ImdCheckbox(
+              value: s._onlyVar,
+              label: 'الأصناف التي بها فروقات فقط',
+              onChanged: (v) => s.setState(() => s._onlyVar = v),
+            ),
+          ]),
+          const SizedBox(height: 10),
+          ImdChipsRow(bottom: 0, children: [
+            ImdChip('المعدود: ${nf(counted.length)} / ${nf(s._lines.length)}', tone: ImdTone.ok),
+            ImdChip('بها فروقات: ${nf(withVar.length)}',
+                tone: withVar.isEmpty ? ImdTone.ok : ImdTone.err),
+            ImdChip('لم تُعد: ${nf(s._lines.length - counted.length)}', tone: ImdTone.pend),
+            if (o != null) ImdChip(_statuses[o.status] ?? '', tone: _statusTone(o.status)),
+          ]),
+        ]),
+      ),
+      if (s._cur.isEmpty)
+        const ImdEmptyState.noData(
+          title: 'اختر أمر الجرد لعرض الفروقات',
+          message: 'الفروقات تُحسب بمقارنة المعدود بالرصيد الدفتري، '
+              'فاختر أمر الجرد من القائمة أعلاه لعرضها.',
+        )
+      else
+        ImdTable(
+          minWidth: 1100,
+          columns: const [
+            ImdCol('الصنف'),
+            ImdCol('و١'),
+            ImdCol('دفتري ١', numeric: true),
+            ImdCol('فعلي ١', numeric: true),
+            ImdCol('الفرق ١', numeric: true),
+            ImdCol('و٢'),
+            ImdCol('دفتري ٢', numeric: true),
+            ImdCol('فعلي ٢', numeric: true),
+            ImdCol('الفرق ٢', numeric: true),
+            ImdCol('الفرق (أساس)', numeric: true),
+            ImdCol('السبب', auto: false, width: 150),
+            ImdCol('القرار', auto: false, width: 140),
+          ],
+          pageSize: 50,
+          empty: 'لا توجد أصناف للعرض',
+          rows: [for (final l in rows) _row(l, open)],
+        ),
+      const SizedBox(height: 12),
+      Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: ImdButton(
+          label: 'حفظ الأسباب والقرارات',
+          icon: 'save',
+          onPressed: open && _edits.isNotEmpty
+              ? () async {
+                  await s._saveAnalysis(_edits);
+                  if (mounted) setState(_edits.clear);
+                }
+              : null,
+        ),
+      ),
+    ]);
+  }
+
+  List<Widget> _row(StocktakeLine l, bool open) {
+    final c = context.imd;
+    final units = s._unitsOf(l);
+    final has = l.countedQty != null;
+    final book = StocktakeRepo.split(l.systemQty, units);
+    final actual = has ? StocktakeRepo.split(l.countedQty!, units) : const <String, double>{};
+    final v = s._varOf(l);
+    final (reason, decision) = _valueOf(l);
+
+    Widget diff(double? d) => Text(
+          d == null ? '—' : _sg(d),
+          style: TextStyle(
+            fontWeight: d != null && d != 0 ? FontWeight.w700 : FontWeight.w400,
+            color: d == null || d == 0 ? c.text : (d > 0 ? c.success : c.danger),
+          ),
+        );
+
+    final cells = <Widget>[
+      Wrap(spacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        Text(l.itemCode, style: const TextStyle(fontWeight: FontWeight.w700)),
+        Text(l.itemName),
+        if (l.discovered) const ImdChip('مكتشف', tone: ImdTone.code),
+      ]),
+    ];
+    for (var i = 0; i < 2; i++) {
+      if (i >= units.length) {
+        cells..add(const Text('—'))..add(const Text(''))..add(const Text(''))..add(const Text(''));
+        continue;
+      }
+      final u = units[i];
+      final b = book[u.name] ?? 0;
+      final a = actual[u.name] ?? 0;
+      cells
+        ..add(Text(u.name))
+        ..add(Text(nf(b)))
+        ..add(Text(has ? nf(a) : '—'))
+        ..add(diff(has ? ((a - b) * 1000).round() / 1000 : null));
+    }
+    cells
+      ..add(v == null
+          ? const ImdChip('لم يُعد', tone: ImdTone.pend)
+          : Text('${_sg(v)} ${units.last.name}',
+              style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: v == 0 ? c.text : (v > 0 ? c.success : c.danger))))
+      ..add(ImdSelect<String>(
+        dense: true,
+        hint: '—',
+        items: [for (final r in _reasons) (r, r.isEmpty ? '—' : r)],
+        value: reason,
+        onChanged: open ? (val) => setState(() => _edits[l.id] = (val ?? '', decision)) : null,
+      ))
+      ..add(ImdSelect<String>(
+        dense: true,
+        items: [for (final e in _decisions.entries) (e.key, e.value)],
+        value: decision,
+        onChanged: open ? (val) => setState(() => _edits[l.id] = (reason, val ?? 'ADJUST')) : null,
+      ));
+    return cells;
+  }
+}
+// ==================== END FILE: lib/features/stocktake/stocktake/stocktake_analysis_tab.dart ====================
+
+// ==================== FILE: lib/features/stocktake/stocktake/stocktake_consts.dart ====================
+part of '../stocktake_screen.dart';
+
+const _types = <String, String>{
+  'FULL': 'جرد كامل',
+  'PARTIAL': 'جرد جزئي (تصنيف)',
+  'SURPRISE': 'جرد مفاجئ',
+  'CYCLE': 'جرد دوري',
+};
+
+const _statuses = <String, String>{
+  'COUNTING': 'قيد التنفيذ',
+  'CLOSED': 'معتمد ومغلق',
+  'CANCELLED': 'ملغى',
+};
+
+ImdTone _statusTone(String s) => switch (s) {
+      'COUNTING' => ImdTone.pend,
+      'CLOSED' => ImdTone.ok,
+      'CANCELLED' => ImdTone.off,
+      _ => ImdTone.code,
+    };
+
+const _reasons = <String>[
+  '',
+  'تلف',
+  'فقد / عجز',
+  'خطأ في الإدخال',
+  'حركة غير مسجلة',
+  'خطأ في وحدة القياس',
+  'زيادة غير مبررة',
+  'أخرى',
+];
+
+const _decisions = <String, String>{
+  'ADJUST': 'تسوية الرصيد',
+  'IGNORE': 'تجاهل الفرق',
+  'RECOUNT': 'إعادة العد',
+};
+
+/// الفرق بإشارته كما في `SG()`.
+String _sg(double n) {
+  final v = (n * 1000).round() / 1000;
+  return '${v > 0 ? '+' : (v < 0 ? '-' : '')}${nf(v.abs())}';
+}
+// ==================== END FILE: lib/features/stocktake/stocktake/stocktake_consts.dart ====================
+
+// ==================== FILE: lib/data/repos/stocktake_repo.dart ====================
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../../domain/maker_checker.dart';
+import '../db/app_database.dart';
+import 'audit_repo.dart';
+import 'catalog_repo.dart';
+import 'doc_numbering.dart';
+import 'movements_repo.dart';
+
+/// دورة الجرد الكاملة: إنشاء الأمر ← العد الفعلي ← تحليل الفروقات ←
+/// التسوية والاعتماد ← السجل. قواعدها:
+/// • رصيد الدفاتر يُلتقط من دفتر أرصدة المستودع لحظة إنشاء الأمر.
+/// • تجميد المستودع يمنع أي حركة عليه ما دام الأمر مفتوحًا.
+/// • الاعتماد يكتب فرق كل صنف تسويةً في رصيد المستودع، ثم يُغلق الأمر.
+class StocktakeRepo {
+  StocktakeRepo(this.db);
+
+  final AppDatabase db;
+
+  static const String counting = 'COUNTING';
+  static const String review = 'REVIEW';
+  static const String closed = 'CLOSED';
+  static const String cancelled = 'CANCELLED';
+
+  static const String decisionAdjust = 'ADJUST';
+  static const String decisionIgnore = 'IGNORE';
+  static const String decisionRecount = 'RECOUNT';
+
+  Future<List<Stocktake>> allSessions() => db.select(db.stocktakes).get();
+
+  Future<List<Stocktake>> sessions({String? warehouse, String? status}) async {
+    final q = db.select(db.stocktakes);
+    if (warehouse != null && warehouse.isNotEmpty) {
+      q.where((t) => t.warehouse.equals(warehouse));
+    }
+    if (status != null && status.isNotEmpty) q.where((t) => t.status.equals(status));
+    final rows = await q.get();
+    rows.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return rows;
+  }
+
+  Future<Stocktake?> sessionById(String id) async {
+    final rows = await (db.select(db.stocktakes)..where((t) => t.id.equals(id))).get();
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  /// أمر جرد مفتوح يجمّد المستودع (إن وُجد) — تستخدمه شاشات الحركات للمنع.
+  Future<Stocktake?> frozenOrderOf(String warehouse) async {
+    final rows = await (db.select(db.stocktakes)
+          ..where((t) =>
+              t.warehouse.equals(warehouse) &
+              t.freeze.equals(true) &
+              t.status.isNotValue(closed)))
+        .get();
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  Future<List<StocktakeLine>> lines(String sessionId) async {
+    final rows = await (db.select(db.stocktakeLines)
+          ..where((t) => t.sessionId.equals(sessionId)))
+        .get();
+    rows.sort((a, b) => a.itemName.compareTo(b.itemName));
+    return rows;
+  }
+
+  /// إنشاء أمر جرد والتقاط رصيد الدفاتر لكل صنف في المستودع المحدد.
+  Future<String> createOrder({
+    required String warehouse,
+    required String date,
+    String type = 'FULL',
+    String categoryId = '',
+    String categoryName = '',
+    String committee = '',
+    bool freeze = true,
+    String notes = '',
+    String createdBy = '',
+  }) async {
+    final catalog = CatalogRepo(db);
+    final moves = MovementsRepo(db);
+    final balances = await moves.balances(warehouse: warehouse);
+    final items = await catalog.items();
+    // `PARTIAL` = جرد جزئي بتصنيف محدد، وما عداه يشمل كل الأصناف.
+    final scoped = (type == 'PARTIAL' && categoryId.isNotEmpty)
+        ? items.where((i) => i.categoryId == categoryId).toList()
+        : items;
+
+    final id = Ids.next('stk');
+    final orderNo = await _nextOrderNo();
+
+    // الأمر وسطوره معًا: انقطاعٌ بينهما كان يترك أمرًا «قيد العد» بلا سطور يجمّد
+    // المستودع ولا يُعدّ فيه شيء.
+    await db.transaction(() async {
+    await db.into(db.stocktakes).insert(StocktakesCompanion.insert(
+          id: id,
+          orderNo: Value(orderNo),
+          type: Value(type),
+          date: Value(date),
+          warehouse: Value(warehouse),
+          categoryId: Value(categoryId),
+          categoryName: Value(categoryName),
+          committee: Value(committee),
+          freeze: Value(freeze),
+          status: const Value(counting),
+          itemsCount: Value(scoped.length),
+          notes: Value(notes),
+          createdBy: Value(createdBy),
+        ));
+
+    await db.batch((b) {
+      for (final item in scoped) {
+        b.insert(
+          db.stocktakeLines,
+          StocktakeLinesCompanion.insert(
+            id: Ids.next('stl-${item.id}'),
+            sessionId: id,
+            itemId: item.id,
+            itemCode: Value(item.code),
+            itemName: Value(item.name),
+            unitName: Value(item.baseUnit),
+            systemQty: Value(balances[item.id] ?? 0),
+          ),
+        );
+      }
+    });
+    });
+    return id;
+  }
+
+  /// `nextNo()` — STK-<السنة>-<رمز الجهاز>-<تسلسل من ثلاث خانات> لأوامر السنة الحالية.
+  ///
+  /// رمز الجهاز (انظر [DocNumbering]) يمنع أن يحمل أمرا جرد من فرعين الرقم نفسه
+  /// بعد المزامنة. التسلسل يُكمل من أوامر هذا الجهاز ومن الصيغة القديمة بلا رمز.
+  Future<String> _nextOrderNo() async {
+    final year = DateTime.now().year;
+    final code = await DocNumbering(db).deviceCode();
+    final re = RegExp('^STK-$year-(?:$code-)?(\\d+)\$');
+    var max = 0;
+    for (final o in await db.select(db.stocktakes).get()) {
+      final m = re.firstMatch(o.orderNo);
+      final n = m == null ? 0 : int.parse(m.group(1)!);
+      if (n > max) max = n;
+    }
+    return 'STK-$year-$code-${(max + 1).toString().padLeft(3, '0')}';
+  }
+
+  /// أمر جرد مفتوح على المستودع (مجمّدًا كان أو لا) — يمنع فتح أمر ثانٍ له.
+  Future<Stocktake?> openOrderOf(String warehouse) async {
+    final rows = await (db.select(db.stocktakes)
+          ..where((t) => t.warehouse.equals(warehouse) & t.status.equals(counting)))
+        .get();
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  /// تسجيل العد الفعلي لصنف: كميات بالوحدات المختلفة تُحوَّل إلى وحدة الأساس.
+  Future<void> saveCount({
+    required String lineId,
+    required Map<String, double> countsByUnit,
+    required Map<String, double> factors,
+  }) async {
+    var base = 0.0;
+    countsByUnit.forEach((unit, qty) {
+      base += qty * (factors[unit] ?? 1);
+    });
+    base = _round(base);
+
+    final rows = await (db.select(db.stocktakeLines)..where((t) => t.id.equals(lineId))).get();
+    if (rows.isEmpty) return;
+    final line = rows.first;
+
+    await (db.update(db.stocktakeLines)..where((t) => t.id.equals(lineId))).write(
+      StocktakeLinesCompanion(
+        counts: Value(jsonEncode(countsByUnit)),
+        countedQty: Value(base),
+        variance: Value(_round(base - line.systemQty)),
+        status: const Value('COUNTED'),
+      ),
+    );
+  }
+
+  /// `addItem()` — صنف مكتشف أثناء العد يُضاف للأمر برصيد دفتري لحظي.
+  Future<void> addDiscoveredItem({
+    required String sessionId,
+    required Item item,
+    required String warehouse,
+  }) async {
+    final balances = await MovementsRepo(db).balances(warehouse: warehouse);
+    await db.into(db.stocktakeLines).insert(StocktakeLinesCompanion.insert(
+          id: Ids.next('stl'),
+          sessionId: sessionId,
+          itemId: item.id,
+          itemCode: Value(item.code),
+          itemName: Value(item.name),
+          unitName: Value(item.baseUnit),
+          systemQty: Value(_round(balances[item.id] ?? 0)),
+          discovered: const Value(true),
+        ));
+    final session = await sessionById(sessionId);
+    if (session != null) {
+      await (db.update(db.stocktakes)..where((t) => t.id.equals(sessionId)))
+          .write(StocktakesCompanion(itemsCount: Value(session.itemsCount + 1)));
+    }
+  }
+
+  /// `cancelOrder()` — إلغاء الأمر ورفع التجميد مع حفظ السبب.
+  Future<void> cancelOrder({
+    required String sessionId,
+    required String reason,
+    String cancelledBy = '',
+  }) async {
+    final session = await sessionById(sessionId);
+    if (session == null) return;
+    await (db.update(db.stocktakes)..where((t) => t.id.equals(sessionId))).write(StocktakesCompanion(
+      status: const Value(cancelled),
+      freeze: const Value(false),
+      cancelReason: Value(reason),
+      cancelledBy: Value(cancelledBy),
+      closedDate: Value(_today()),
+    ));
+    await AuditRepo(db).write(
+      'STOCKTAKE_CANCELLED',
+      'stocktake',
+      'إلغاء أمر الجرد ${session.orderNo}',
+      details: {
+        'refNo': session.orderNo,
+        'warehouse': session.warehouse,
+        'status': cancelled,
+        'reason': reason,
+        'risk': 'sensitive',
+      },
+    );
+  }
+
+  Future<void> setDecision({
+    required String lineId,
+    required String decision,
+    String reason = '',
+  }) =>
+      (db.update(db.stocktakeLines)..where((t) => t.id.equals(lineId))).write(
+        StocktakeLinesCompanion(decision: Value(decision), reason: Value(reason)),
+      );
+
+  Future<void> moveToReview(String sessionId) =>
+      (db.update(db.stocktakes)..where((t) => t.id.equals(sessionId)))
+          .write(const StocktakesCompanion(status: Value(review)));
+
+  /// اعتماد التسوية: تُكتب فروق الأصناف المقرَّر تسويتها كحركات تسوية على
+  /// المستودع، ثم يُغلق الأمر ويُفك التجميد. الأصناف المهملة أو المطلوب
+  /// إعادة عدّها لا تُغيِّر الرصيد.
+  ///
+  /// **في معاملة واحدة** (M-3): كان كل سطر يُكتب وحده ثم يُغلق الأمر، فانقطاعٌ في
+  /// المنتصف يترك تسوياتٍ جزئية والمستودع مجمَّدًا، وإعادة الاعتماد تفشل لأن
+  /// معرّف التسوية حتميٌّ والإدراج عادي. الآن: الكل أو لا شيء، والإدراج يحتمل
+  /// التكرار، والأمر المغلق لا يُعتمد ثانيةً.
+  Future<int> approve({
+    required String sessionId,
+    String approvedBy = '',
+    bool exempt = false,
+  }) async {
+    // فصل المهام: من فتح أمر الجرد لا يعتمد تسويته ([exempt] = مدير أو مالك).
+    final opened = await sessionById(sessionId);
+    if (opened != null) {
+      final self = MakerChecker.violation(
+          createdBy: opened.createdBy, actor: approvedBy, exempt: exempt, doc: 'أمر الجرد ${opened.orderNo}');
+      if (self != null) throw ApprovalBlocked(self);
+    }
+    var applied = 0;
+    var totalAdjusted = 0.0;
+    var bookDrift = 0;
+    Stocktake? session;
+    await db.transaction(() async {
+    session = await sessionById(sessionId);
+    if (session == null || session!.status == closed || session!.status == cancelled) return;
+    // الفرق يُحسب على رصيد الدفاتر **الآن** لا على لقطة فتح الأمر: حركاتٌ من
+    // أجهزةٍ أخرى تصل بالمزامنة أثناء الجرد (وقعت قبل العدّ فعلًا)، أو جردٌ بلا
+    // تجميد، كانت تُنتج تسويةً خاطئة بقدرها. والسطر يُحدَّث بالرصيد والفرق
+    // المعتمَدين ليطابق التقريرُ التسويةَ.
+    final book = await MovementsRepo(db).balances(warehouse: session!.warehouse);
+    final rows = <StocktakeLine>[];
+    for (final l in await lines(sessionId)) {
+      final counted = l.countedQty;
+      if (counted == null) {
+        rows.add(l);
+        continue;
+      }
+      final now = book[l.itemId] ?? 0;
+      if ((now - l.systemQty).abs() < 1e-9) {
+        rows.add(l);
+        continue;
+      }
+      bookDrift++;
+      final variance = ((counted - now) * 1000).round() / 1000;
+      await (db.update(db.stocktakeLines)..where((t) => t.id.equals(l.id)))
+          .write(StocktakeLinesCompanion(systemQty: Value(now), variance: Value(variance)));
+      rows.add(l.copyWith(systemQty: now, variance: Value(variance)));
+    }
+
+    for (final l in rows) {
+      final variance = l.variance ?? 0;
+      if (l.decision != decisionAdjust || variance == 0 || l.countedQty == null) continue;
+      await db.into(db.adjustments).insertOnConflictUpdate(AdjustmentsCompanion.insert(
+            id: 'adj-${l.id}',
+            refNo: Value(session!.orderNo),
+            date: Value(session!.date),
+            warehouse: Value(session!.warehouse),
+            itemId: Value(l.itemId),
+            itemCode: Value(l.itemCode),
+            itemName: Value(l.itemName),
+            unitName: Value(l.unitName),
+            qty: Value(variance),
+            baseQty: Value(variance),
+            createdBy: Value(approvedBy),
+            sessionId: Value(sessionId),
+            reason: Value(l.reason),
+            approvedBy: Value(approvedBy),
+          ));
+      await (db.update(db.stocktakeLines)..where((t) => t.id.equals(l.id)))
+          .write(const StocktakeLinesCompanion(status: Value('SETTLED')));
+      totalAdjusted += variance.abs();
+      applied++;
+    }
+
+    final counted = rows.where((l) => l.countedQty != null).toList();
+    final varied = counted.where((l) => (l.variance ?? 0) != 0).length;
+    await (db.update(db.stocktakes)..where((t) => t.id.equals(sessionId))).write(
+      StocktakesCompanion(
+        status: const Value(closed),
+        freeze: const Value(false),
+        closedDate: Value(_today()),
+        closedBy: Value(approvedBy),
+        countedCount: Value(counted.length),
+        varianceCount: Value(varied),
+        adjustedCount: Value(applied),
+      ),
+    );
+    });
+    final done = session;
+    if (done == null || done.status == closed || done.status == cancelled) return 0;
+
+    await AuditRepo(db).write(
+      'STOCKTAKE_POSTED',
+      'stocktake',
+      'اعتماد تسوية الجرد ${done.orderNo}',
+      details: {
+        'refNo': done.orderNo,
+        'warehouse': done.warehouse,
+        'status': closed,
+        'itemCount': applied,
+        'totalBaseQty': totalAdjusted,
+        // أصنافٌ تغيّر رصيدها الدفتري منذ فتح الأمر فأُعيد حساب فرقها.
+        'bookDrift': bookDrift,
+        'risk': 'critical',
+      },
+    );
+    return applied;
+  }
+
+  Future<void> deleteSession(String sessionId) async {
+    await (db.delete(db.stocktakeLines)..where((t) => t.sessionId.equals(sessionId))).go();
+    await (db.delete(db.stocktakes)..where((t) => t.id.equals(sessionId))).go();
+  }
+
+  static Map<String, double> countsOf(StocktakeLine line) {
+    final raw = jsonDecode(line.counts);
+    if (raw is! Map) return {};
+    return raw.map((k, v) => MapEntry(k.toString(), (v as num).toDouble()));
+  }
+
+  /// توزيع كمية بوحدة الأساس على الوحدات من الأكبر إلى الأصغر (للعرض).
+  static Map<String, double> split(double baseQty, List<ItemUnit> unitsDescending) {
+    final out = <String, double>{};
+    var rest = baseQty.abs();
+    for (var i = 0; i < unitsDescending.length; i++) {
+      final u = unitsDescending[i];
+      final f = u.factor <= 0 ? 1.0 : u.factor;
+      if (i == unitsDescending.length - 1) {
+        out[u.name] = _round(rest / f);
+      } else {
+        final whole = (rest / f).floor().toDouble();
+        if (whole > 0) out[u.name] = whole;
+        rest = _round(rest - whole * f);
+      }
+    }
+    if (baseQty < 0) {
+      out.updateAll((key, value) => -value);
+    }
+    return out;
+  }
+
+  static String _today() {
+    final n = DateTime.now();
+    return '${n.year.toString().padLeft(4, '0')}-${n.month.toString().padLeft(2, '0')}-${n.day.toString().padLeft(2, '0')}';
+  }
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+}
+// ==================== END FILE: lib/data/repos/stocktake_repo.dart ====================
+
+// ==================== FILE: lib/domain/stocktake_scan.dart ====================
+/// العد بالمسح في الجرد: كل مسحة لباركود صنف = قطعة واحدة بأصغر وحداته.
+library;
+
+/// نتيجة مطابقة باركود ممسوح مع أصناف النظام وسطور أمر الجرد.
+sealed class ScanResult {
+  const ScanResult();
+}
+
+/// الصنف مدرج في أمر الجرد.
+class ScanCounted extends ScanResult {
+  const ScanCounted(this.itemId, this.lineId);
+  final String itemId;
+  final String lineId;
+}
+
+/// الصنف معروف لكنه غير مدرج في الأمر (صنف مكتشف).
+class ScanNotInOrder extends ScanResult {
+  const ScanNotInOrder(this.itemId);
+  final String itemId;
+}
+
+/// لا صنف بهذا الباركود ولا بهذا الكود.
+class ScanUnknown extends ScanResult {
+  const ScanUnknown(this.code);
+  final String code;
+}
+
+class StocktakeScan {
+  const StocktakeScan._();
+
+  /// يطابق الباركود أولًا ثم كود الصنف (قارئ USB أو إدخال يدوي للكود).
+  static ScanResult resolve(
+    String raw,
+    Iterable<({String id, String code, String barcode})> items,
+    Map<String, String> lineByItem,
+  ) {
+    final code = raw.trim();
+    if (code.isEmpty) return ScanUnknown(code);
+    String? itemId;
+    for (final it in items) {
+      if (it.barcode.isNotEmpty && it.barcode == code) {
+        itemId = it.id;
+        break;
+      }
+    }
+    if (itemId == null) {
+      final lower = code.toLowerCase();
+      for (final it in items) {
+        if (it.code.isNotEmpty && it.code.toLowerCase() == lower) {
+          itemId = it.id;
+          break;
+        }
+      }
+    }
+    if (itemId == null) return ScanUnknown(code);
+    final line = lineByItem[itemId];
+    return line == null ? ScanNotInOrder(itemId) : ScanCounted(itemId, line);
+  }
+
+  /// العدّ بعد مسحة واحدة: +1 في أصغر وحدة ([smallestUnit])، وبقية الوحدات كما هي.
+  static Map<String, double> increment(Map<String, double> counts, String smallestUnit) =>
+      {...counts, smallestUnit: (counts[smallestUnit] ?? 0) + 1};
+}
+
+/// يمنع احتساب مسحة واحدة مرتين: الكاميرا تقرأ الباركود نفسه عدة مرات في
+/// الثانية ما دام أمامها. التكرار خلال [window] يُتجاهل، وبعدها يُعدّ قطعة جديدة.
+class ScanDebouncer {
+  ScanDebouncer({this.window = const Duration(milliseconds: 1200), DateTime Function()? clock})
+      : _clock = clock ?? DateTime.now;
+
+  final Duration window;
+  final DateTime Function() _clock;
+  String _last = '';
+  DateTime _at = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// هل تُحتسب هذه القراءة؟
+  bool accept(String code) {
+    final now = _clock();
+    if (code == _last && now.difference(_at) < window) {
+      _at = now; // ما دام الباركود أمام الكاميرا تمتد المهلة.
+      return false;
+    }
+    _last = code;
+    _at = now;
+    return true;
+  }
+}
+// ==================== END FILE: lib/domain/stocktake_scan.dart ====================
+
+// ==================== FILE: lib/features/documents/doc_log_view.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/print/voucher_print.dart';
+import '../../core/print/voucher_print_dialog.dart';
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_icon.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_shimmer.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/documents_repo.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../data/repos/movements_repo.dart';
+import '../../data/repos/settings_repo.dart';
+import '../../data/repos/signatures_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/document_edit.dart';
+import '../../domain/esign_policy.dart';
+import '../../domain/voucher_context.dart';
+import '../inventory/doc_kit.dart';
+import '../../domain/cylinders.dart' show CylAction;
+
+part 'doc_log/doc_log_helpers.dart';
+part 'doc_log/doc_log_edit_form.dart';
+
+
+/// سجل المستندات — نقل مطابق لـ `documents-center.js`:
+/// عرض وإعادة طباعة وتعديل وإلغاء سندات الاستلام والصرف والتحويل والمرتجعات.
+/// الصلاحيات: `documents.<action>` أو صلاحية شاشة المستند نفسها، والنطاق `canWh`،
+/// والمستودع المجمّد للجرد يمنع التعديل والإلغاء.
+class DocLogView extends StatefulWidget {
+  const DocLogView({super.key, this.kinds, this.embedded = false, this.extraActions});
+
+  /// أنواع السندات المعروضة. `null` يعني كل ما يسمح به المستخدم — تستعمله
+  /// الشاشة العامة، بينما تمرّر كل شاشة حركة نوعها وحده.
+  final Set<DocKind>? kinds;
+
+  /// مدمج داخل تبويب شاشة أخرى: بلا عنوان صفحة ولا مرشّح نوع.
+  final bool embedded;
+
+  /// أزرار إضافية خاصة بالشاشة المضيفة تُعرض بجوار الإجراءات القياسية
+  /// (مثل «تعديل القوة» في أوامر الصرف). `reload` يعيد تحميل السجل بعدها.
+  final List<Widget> Function(DocumentSummary doc, Future<void> Function() reload)? extraActions;
+
+  @override
+  State<DocLogView> createState() => _DocLogViewState();
+}
+
+class _DocLogViewState extends State<DocLogView> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final DocumentsRepo _repo = DocumentsRepo(_db);
+  late final MovementsRepo _mv = MovementsRepo(_db);
+  late final Perm _perm = Perm.of(context);
+
+  final _q = TextEditingController();
+
+  DocKind? _type;
+  String _from = '';
+  String _to = '';
+  String _wh = '';
+  String _status = '';
+
+  List<DocumentSummary>? _docs;
+  List<Item> _items = const [];
+  List<Warehouse> _whs = const [];
+  List<Supplier> _sups = const [];
+
+  /// وضع التوقيع الإلكتروني (H-5): في اليدوي يظهر زرّ «توقيع» لمن يملك صلاحيته.
+  ESignMode _esignMode = ESignMode.auto;
+
+  bool get _canSign {
+    final auth = context.read<AuthService>();
+    final u = auth.currentUser;
+    return u != null && ESignPolicy.canSign(role: u.role, permissions: auth.permissionsOf(u));
+  }
+
+  /// أسماء الأصناف داخل كل سند — يحتاجها البحث داخل السطور لا الرؤوس وحدها.
+  final _lineText = <String, String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _q.dispose();
+    super.dispose();
+  }
+
+  // ───────── الصلاحيات ─────────
+  bool _dp(String action) => _perm.has('documents', action);
+  bool _allowed(_DocType t) => _dp(PermAction.view) || _perm.has(t.perm, PermAction.view);
+  List<_DocType> get _allowedTypes {
+    final only = widget.kinds;
+    return _types
+        .where((t) => _allowed(t) && (only == null || only.contains(t.kind)))
+        .toList();
+  }
+
+  bool _canPrint(_DocType t) => _dp(PermAction.print) || _perm.has(t.perm, PermAction.print);
+  bool _canEdit(DocumentSummary g) {
+    final t = _typeOf(g.kind);
+    return g.status != 'CANCELLED' &&
+        _perm.canWh(g.warehouse) &&
+        (_dp(PermAction.edit) || _perm.has(t.perm, PermAction.edit)) &&
+        g.editable;
+  }
+
+  bool _canDelete(DocumentSummary g) {
+    final t = _typeOf(g.kind);
+    return g.status != 'CANCELLED' &&
+        _perm.canWh(g.warehouse) &&
+        (_dp(PermAction.delete) || _perm.has(t.perm, PermAction.delete));
+  }
+
+  // ───────── التحميل ─────────
+  /// `load()`
+  Future<void> _load() async {
+    final kinds = _allowedTypes.map((t) => t.kind).toSet();
+    final docs = await _repo.list(kinds: kinds, scope: _perm.scope);
+    final catalog = CatalogRepo(_db);
+    final items = await catalog.items();
+    final whs = await catalog.warehouses();
+    final sups = await catalog.suppliers();
+    final esignMode = await SettingsRepo(_db).esignMode();
+
+    _lineText.clear();
+    for (final d in docs) {
+      final ls = await _repo.lines(d.kind, d.refNo);
+      _lineText['${d.kind.name}:${d.refNo}'] = ls.map((l) => l.itemName).join(' ').toLowerCase();
+    }
+    if (!mounted) return;
+    setState(() {
+      _docs = docs;
+      _items = items;
+      _whs = whs;
+      _sups = sups;
+      _esignMode = esignMode;
+    });
+  }
+
+  /// توقيعٌ إلكترونيٌّ يدويٌّ لسندٍ محفوظ باسم القائد — في الوضع اليدوي، وبصلاحية
+  /// `esign.approve` (المالك ومن مُنحها صراحةً).
+  Future<void> _sign(DocumentSummary g) async {
+    if (!_canSign) {
+      showImdToast(context, '✖ التوقيع الإلكتروني لمن مُنح صلاحيته وحده', error: true);
+      return;
+    }
+    final ok = await imdConfirm(
+      context,
+      'توقيع ${_typeOf(g.kind).label} «${g.refNo}» إلكترونيًّا باسم القائد؟\n'
+      'يُطبع رمز التحقق على كل نسخةٍ منه بعد اليوم، ويسقط إن عُدِّل السند.',
+      ok: 'توقيع',
+    );
+    if (!ok || !mounted) return;
+    final signatures = SignaturesRepo(_db);
+    try {
+      final payload = await signatures.payloadOfStored(g.refNo);
+      if (payload == null) throw StateError('✖ السند غير موجود — حدّث القائمة');
+      await signatures.signManually(
+        docRef: g.refNo,
+        status: g.status,
+        payload: payload,
+        actorEmail: _perm.email,
+      );
+      if (mounted) showImdToast(context, '✔ وُقِّع السند ${g.refNo}');
+    } on StateError catch (e) {
+      if (mounted) showImdToast(context, e.message, error: true);
+    }
+  }
+
+  /// زر «تحديث» في شريط المرشّحات.
+  Future<void> _refresh() async {
+    await _load();
+    if (mounted) showImdToast(context, '✔ تم التحديث');
+  }
+
+  /// التصفية — الحالة الفارغة تُخفي الملغى.
+  List<DocumentSummary> _filtered() {
+    final q = _q.text.trim().toLowerCase();
+    return (_docs ?? const <DocumentSummary>[]).where((g) {
+      if (_type != null && g.kind != _type) return false;
+      if (_from.isNotEmpty && g.date.compareTo(_from) < 0) return false;
+      if (_to.isNotEmpty && g.date.compareTo(_to) > 0) return false;
+      if (_wh.isNotEmpty && g.warehouse != _wh && g.party != _wh) return false;
+      if (_status.isNotEmpty) {
+        if (g.status != _status) return false;
+      } else if (g.status == 'CANCELLED') {
+        return false;
+      }
+      if (q.isEmpty) return true;
+      final line = _lineText['${g.kind.name}:${g.refNo}'] ?? '';
+      return [g.refNo, g.party, g.warehouse, g.createdBy]
+              .any((v) => v.toLowerCase().contains(q)) ||
+          line.contains(q);
+    }).toList();
+  }
+
+  /// `statusLbl(g)` — المرتجع غير الملغى يعرض نوعه وحالته بدل كلمة «معتمد».
+  String _statusLabel(DocumentSummary g) {
+    if (g.kind == DocKind.returnDoc && g.status != 'CANCELLED') {
+      return g.returnType == 'TO_SUPPLIER' ? 'إلى مورد' : 'من وحدة — ${g.condition}';
+    }
+    return _statusLabels[g.status] ?? (g.status.isEmpty ? '—' : g.status);
+  }
+
+  Item? _itemById(String id) {
+    for (final it in _items) {
+      if (it.id == id) return it;
+    }
+    return null;
+  }
+
+  // ───────── الواجهة ─────────
+  @override
+  Widget build(BuildContext context) {
+    final types = _allowedTypes;
+    if (types.isEmpty) {
+      const denied = ImdPanel(child: ImdLd('لا تملك صلاحية عرض أي نوع من المستندات.'));
+      return widget.embedded ? denied : const ImdPage(children: [denied]);
+    }
+    final scope = _perm.scope;
+    final rows = _filtered();
+
+    final body = <Widget>[
+      if (!widget.embedded)
+        ImdPageTitle(
+          title: 'سجل المستندات',
+          icon: 'folder',
+          subtitle: 'عرض وطباعة وتعديل سندات الاستلام والصرف والتحويل والمرتجعات حسب صلاحياتك'
+              '${scope == null ? '' : ' — نطاقك: ${scope.join('، ')}'}',
+        ),
+      ImdPanel(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdGrid(columns: 6, minItemWidth: 170, gap: 12, children: [
+            if (types.length > 1)
+              ImdLabeled(
+                'نوع المستند',
+                ImdSelect<String>(
+                  items: [('', 'الكل'), for (final t in types) (t.kind.name, t.label)],
+                  value: _type?.name ?? '',
+                  onChanged: (v) => setState(() =>
+                      _type = (v == null || v.isEmpty) ? null : DocKind.values.byName(v)),
+                ),
+              ),
+            ImdLabeled('من تاريخ', ImdDateField(value: _from, onChanged: (v) => setState(() => _from = v))),
+            ImdLabeled('إلى تاريخ', ImdDateField(value: _to, onChanged: (v) => setState(() => _to = v))),
+            ImdLabeled(
+              'المستودع',
+              ImdSelect<String>(
+                items: [
+                  ('', 'الكل'),
+                  for (final w in _whs.where((w) => _perm.canWh(w.name))) (w.name, w.name),
+                ],
+                value: _wh,
+                onChanged: (v) => setState(() => _wh = v ?? ''),
+              ),
+            ),
+            ImdLabeled(
+              'الحالة',
+              ImdSelect<String>(
+                items: [
+                  ('', 'الكل (بدون الملغى)'),
+                  for (final e in _statusLabels.entries) (e.key, e.value),
+                ],
+                value: _status,
+                onChanged: (v) => setState(() => _status = v ?? ''),
+              ),
+            ),
+            ImdLabeled(
+              'بحث',
+              ImdFld(
+                controller: _q,
+                hint: 'رقم السند، الجهة، الصنف…',
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+          ]),
+          const SizedBox(height: 12),
+          Row(children: [
+            ImdButton.outline(
+              label: 'تحديث',
+              icon: 'refresh',
+              small: true,
+              onPressed: _refresh,
+            ),
+            const SizedBox(width: 8),
+            ImdChip('المستندات: ${nf(rows.length)}', tone: ImdTone.ok),
+          ]),
+        ]),
+      ),
+      const SizedBox(height: 16),
+      if (_docs == null)
+        const ImdShimmerTable(rows: 8, columns: 8)
+      else
+        ImdTable(
+          columns: const [
+            ImdCol('النوع'),
+            ImdCol('رقم السند'),
+            ImdCol('التاريخ'),
+            ImdCol('المستودع'),
+            ImdCol('الجهة'),
+            ImdCol('الأصناف', numeric: true),
+            ImdCol('الحالة'),
+            ImdCol('المُنشئ'),
+            ImdCol(''),
+          ],
+          pageSize: 50,
+          empty: 'لا توجد مستندات مطابقة',
+          values: [
+            for (final g in rows)
+              [
+                _typeOf(g.kind).label,
+                g.refNo,
+                g.date.isEmpty ? '—' : g.date,
+                g.warehouse.isEmpty ? '—' : g.warehouse,
+                g.party.isEmpty ? '—' : g.party,
+                nf(g.linesCount),
+                _statusLabel(g),
+                g.createdBy.isEmpty ? '—' : g.createdBy,
+                '',
+              ],
+          ],
+          rows: [
+            for (final g in rows) _row(g),
+          ],
+        ),
+    ];
+
+    // مدمجًا: تُعاد قائمة العناصر داخل عمود لتضعها الشاشة المضيفة في تبويبها.
+    return widget.embedded
+        ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: body)
+        : ImdPage(children: body);
+  }
+
+  List<Widget> _row(DocumentSummary g) {
+    final t = _typeOf(g.kind);
+    return [
+      // أيقونة ونص مضمَّنان كما في `ic(ty.icon)+' '+ty.label` — يلتفان معًا عند ضيق العمود.
+      Text.rich(TextSpan(children: [
+        WidgetSpan(
+          alignment: PlaceholderAlignment.middle,
+          child: Padding(
+            padding: const EdgeInsetsDirectional.only(end: 6),
+            child: ImdIcon(t.icon, size: 15, color: context.imd.muted),
+          ),
+        ),
+        TextSpan(text: t.label),
+      ])),
+      Wrap(spacing: 6, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        Text(g.refNo, style: const TextStyle(fontWeight: FontWeight.w700)),
+        if (g.editCount > 0) ImdChip('معدّل ${nf(g.editCount)}', tone: ImdTone.code),
+      ]),
+      Text(g.date.isEmpty ? '—' : arDay(g.date)),
+      Text(g.warehouse.isEmpty ? '—' : g.warehouse),
+      Text(g.party.isEmpty ? '—' : g.party),
+      Text(nf(g.linesCount)),
+      ImdChip(_statusLabel(g), tone: _statusTone(g.status)),
+      Text(g.createdBy.isEmpty ? '—' : g.createdBy),
+      Wrap(spacing: 6, runSpacing: 6, children: [
+        ImdButton.outline(label: 'عرض', icon: 'eye', small: true, onPressed: () => _view(g)),
+        if (_canPrint(t))
+          ImdButton.outline(label: 'طباعة', icon: 'printer', small: true, onPressed: () => _print(g)),
+        if (_canEdit(g)) ImdButton(label: 'تعديل', icon: 'edit', small: true, onPressed: () => _edit(g)),
+        if (_esignMode == ESignMode.manual && ESignPolicy.signable(g.status) && _canSign)
+          ImdButton.outline(label: 'توقيع', icon: 'key', small: true, onPressed: () => _sign(g)),
+        if (_canDelete(g))
+          ImdButton(
+            label: 'إلغاء',
+            icon: 'ban',
+            small: true,
+            kind: ImdBtnKind.danger,
+            onPressed: () => _cancel(g),
+          ),
+        ...?widget.extraActions?.call(g, _load),
+      ]),
+    ];
+  }
+
+  // ───────── عرض ─────────
+  /// `viewDoc(g)`
+  Future<void> _view(DocumentSummary g) async {
+    final t = _typeOf(g.kind);
+    final lines = await _repo.lines(g.kind, g.refNo);
+    if (!mounted) return;
+    await showImdModal<void>(
+      context,
+      title: '${t.label} — ${g.refNo}',
+      icon: t.icon,
+      maxWidth: 980,
+      builder: (ctx) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        ImdGrid(columns: 6, minItemWidth: 180, gap: 8, children: [
+          _info('التاريخ', g.date.isEmpty ? '—' : g.date),
+          _info('المستودع', g.warehouse.isEmpty ? '—' : g.warehouse),
+          _info(t.partyLbl, g.party.isEmpty ? '—' : g.party),
+          _info('الحالة', _statusLabel(g)),
+          _info('المُنشئ', g.createdBy.isEmpty ? '—' : g.createdBy),
+          _info('ملاحظات', g.notes.isEmpty ? '—' : g.notes),
+        ]),
+        const SizedBox(height: 10),
+        ImdTable(
+          columns: [
+            const ImdCol('م', numeric: true),
+            const ImdCol('الكود'),
+            const ImdCol('الصنف'),
+            const ImdCol('الكمية', numeric: true),
+            const ImdCol('الوحدة'),
+            const ImdCol('بوحدة الأساس', numeric: true),
+            if (g.kind == DocKind.issue) const ImdCol('المستفيد'),
+            const ImdCol('ملاحظات'),
+          ],
+          pageSize: 50,
+          rows: [
+            for (final (i, l) in lines.indexed)
+              [
+                Text(nf(i + 1)),
+                Text(l.itemCode),
+                Text(l.itemName),
+                Text(nf(l.qty)),
+                Text(l.unitName),
+                Text('${nf(l.baseQty)} ${_itemById(l.itemId)?.baseUnit ?? ''}'.trim()),
+                if (g.kind == DocKind.issue)
+                  Text(l.beneficiaryUnitName.isEmpty ? '—' : l.beneficiaryUnitName),
+                Text(l.notes.isEmpty ? '—' : l.notes),
+              ],
+          ],
+        ),
+        if (g.editLog.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          Row(children: [
+            ImdIcon('clock', size: 16, color: ctx.imd.accent),
+            const SizedBox(width: 6),
+            Text('سجل التعديلات',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: ctx.imd.text)),
+            const SizedBox(width: 8),
+            ImdChip('${nf(g.editLog.length)} تعديل', tone: ImdTone.info),
+          ]),
+          const SizedBox(height: 6),
+          // ثلاثة أعمدة لا سطرٌ متصل: «من غيّر وماذا ومتى» سؤالٌ يُقرأ بالمسح
+          // لا بالقراءة، والسطر المتصل يخفي الثلاثة في بعضها.
+          ImdTable(
+            columns: const [
+              ImdCol('متى', width: 150),
+              ImdCol('مَن', width: 140),
+              ImdCol('ما تغيّر', flex: 3),
+            ],
+            rows: [
+              for (final e in g.editLog)
+                [
+                  Text(_stamp(e.at)),
+                  Text(e.by.isEmpty ? '—' : e.by),
+                  Text(e.summary.isEmpty ? '—' : e.summary),
+                ],
+            ],
+          ),
+        ],
+        if (g.cancelReason.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          ImdNote('سبب الإلغاء: ${g.cancelReason}'),
+        ],
+      ]),
+      actions: (ctx) => [ImdButton.outline(label: 'إغلاق', onPressed: () => Navigator.of(ctx).pop())],
+    );
+  }
+
+  /// طابع التعديل مقروءًا: يُخزَّن ISO كاملًا («2026-09-29T14:33:07.123»)،
+  /// وعرضُه خامًا يُغرق العمود في تفاصيل لا تُقرأ. وما تعذّر تحليله يُعرض كما
+  /// هو: طابعٌ غريبٌ خيرٌ من خانةٍ فارغة عند المراجعة.
+  static String _stamp(String iso) {
+    final t = DateTime.tryParse(iso);
+    if (t == null) return iso.isEmpty ? '—' : arDigits(iso);
+    final hh = t.hour.toString().padLeft(2, '0');
+    final mm = t.minute.toString().padLeft(2, '0');
+    return '${arDate(t)} · ${arDigits('$hh:$mm')}';
+  }
+
+  Widget _info(String label, String value) => Builder(builder: (ctx) {
+        final c = ctx.imd;
+        return Container(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          decoration: BoxDecoration(
+            color: c.bg,
+            border: Border.all(color: c.line),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Text(label, style: TextStyle(fontSize: 11.5, color: c.muted)),
+            Text(value, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: c.text)),
+          ]),
+        );
+      });
+
+  // ───────── طباعة ─────────
+  /// `printDoc(g)`
+  Future<void> _print(DocumentSummary g) async {
+    final t = _typeOf(g.kind);
+    if (!_canPrint(t)) {
+      showImdToast(context, '✖ لا تملك صلاحية طباعة المستندات المحفوظة', error: true);
+      return;
+    }
+    final lines = await _repo.lines(g.kind, g.refNo);
+    final raw = await _repo.rawLines(g.kind, g.refNo);
+    if (lines.isEmpty || raw.isEmpty || !mounted) return;
+    final head = raw.first;
+    // الصرف متعدد الجهات (targetType = 3) يُطبع بعمود الوحدة المستفيدة.
+    final multi = g.kind == DocKind.issue && (head.targetType as int) == 3;
+    final kind = switch (g.kind) {
+      DocKind.receipt => VoucherKind.receive,
+      DocKind.issue => VoucherKind.issue,
+      DocKind.transfer => VoucherKind.transfer,
+      DocKind.returnDoc =>
+        g.returnType == 'TO_SUPPLIER' ? VoucherKind.returnToSupplier : VoucherKind.returnFromUnit,
+    };
+    // الورق والنسخ: أمر الصرف بنسخ المستودع/المستلم/السائق، والتحويل بنسخ
+    // المصدر/الهدف/السائق، وغيرهما الورق وحده.
+    // أمر صرفٍ أو تحويلٍ كل أصنافه أصولٌ ثابتة يُطبع بلا قوةٍ ولا مدة إعاشة.
+    final catalog = CatalogRepo(_db);
+    final assetIds = await catalog.assetIdsAmong([for (final l in lines) l.itemId]);
+    final assets = VoucherData.isAssetVoucher([for (final l in lines) l.itemId], assetIds);
+    // جهة الصرف ونوع المخزن كما حُفظا: مطبخٌ أو فرنٌ أو استثنائي، ومن رئيسيٍّ أو فرعي.
+    final mains = {for (final w in await catalog.warehouses()) if (w.isMain) w.name};
+    var recipient = IssueRecipientKind.unit;
+    var meal = '';
+    if (g.kind == DocKind.issue) {
+      meal = await MealDispatchRepo(_db).mealLabelOfIssue(g.refNo);
+      final facilityId = head.facilityId as String;
+      final facility = facilityId.isEmpty
+          ? null
+          : (await catalog.facilities()).where((f) => f.id == facilityId).firstOrNull;
+      recipient = IssueRecipientKind.fromTarget(head.targetType as int, facilityType: facility?.fType ?? '');
+    }
+    if (!mounted) return;
+    final options = await askVoucherPrint(context, _db, kind);
+    if (options == null || !mounted) return;
+    try {
+      await VoucherPrint.print(
+        db: _db,
+        title: t.label,
+        kind: kind,
+        options: options,
+        refNo: g.refNo,
+        date: g.date,
+        warehouse: g.warehouse,
+        party: g.party,
+        notes: g.notes,
+        multiUnit: multi,
+        invoiceNo: g.kind == DocKind.receipt ? head.invoiceNo as String : '',
+        audit: g.kind == DocKind.receipt ? head.audit as String : '',
+        supervision: g.kind == DocKind.receipt ? head.supervision as String : '',
+        statusLabel: _statusLabel(g),
+        saved: true,
+        status: g.status,
+        condition: g.kind == DocKind.returnDoc ? g.condition : '',
+        origRef: g.kind == DocKind.returnDoc ? head.origRef as String : '',
+        strength: g.kind == DocKind.issue && !assets
+            ? nf(head.soldierCount as num)
+            // تحويلٌ بحسب الاستحقاق: قوته مسجَّلة مع السند، والعادي صفر.
+            : (g.kind == DocKind.transfer && !assets && (head.strength as num) > 0 ? nf(head.strength as num) : ''),
+        receiver: g.kind == DocKind.issue ? (head.receiverName as String) : '',
+        days: g.kind == DocKind.issue && !assets
+            ? nf(head.durationDays as num)
+            : (g.kind == DocKind.transfer && !assets && (head.strength as num) > 0 ? nf(head.durationDays as num) : ''),
+        campName: g.kind == DocKind.transfer ? (head.campName as String) : '',
+        assets: assets,
+        recipientKind: recipient,
+        fromStore: StoreKind.of(g.warehouse, mains),
+        toStore: g.kind == DocKind.transfer ? StoreKind.of(g.party, mains) : StoreKind.unknown,
+        meal: meal,
+        lines: [
+          for (final l in lines)
+            VoucherLine(
+              itemName: l.itemName,
+              unitName: l.unitName,
+              qty: l.qty,
+              itemCode: l.itemCode,
+              notes: l.notes,
+              operation: CylAction.label(l.cylinderAction),
+              beneficiary: l.beneficiaryUnitName,
+            ),
+        ],
+      );
+    } catch (e) {
+      if (mounted) showImdToast(context, '✖ خدمة الطباعة غير متاحة: $e', error: true);
+    }
+  }
+
+  // ───────── فحوص مشتركة ─────────
+  /// `checkWrite(g, action, newWh)`
+  Future<bool> _checkWrite(DocumentSummary g, String action, {String newWh = ''}) async {
+    final t = _typeOf(g.kind);
+    if (!(_dp(action) || _perm.has(t.perm, action))) {
+      showImdToast(context,
+          '✖ لا تملك صلاحية ${action == PermAction.edit ? 'تعديل' : 'إلغاء'} المستندات المحفوظة (${t.label})',
+          error: true);
+      return false;
+    }
+    // نطاق الصلاحيات: التحويل يُفحص على مستودعه المصدر فقط، والباقي على كل مستودعاته.
+    final all = <String>{
+      g.warehouse,
+      if (g.destWarehouse.isNotEmpty) g.destWarehouse,
+      if (newWh.isNotEmpty) newWh,
+    }..removeWhere((w) => w.isEmpty);
+    final src = g.kind == DocKind.transfer
+        ? (<String>{g.warehouse, if (newWh.isNotEmpty) newWh}..removeWhere((w) => w.isEmpty))
+        : all;
+    for (final w in src) {
+      if (!_perm.canWh(w)) {
+        showImdToast(context, Perm.scopeBlock(w), error: true);
+        return false;
+      }
+    }
+    for (final w in all) {
+      final no = await _mv.frozenOrder(w);
+      if (no != null) {
+        if (mounted) showImdToast(context, '✖ المستودع «$w» مجمّد بسبب الجرد $no', error: true);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // ───────── تعديل ─────────
+  /// `editDoc(g)`
+  Future<void> _edit(DocumentSummary g) async {
+    final t = _typeOf(g.kind);
+    if (!g.editable) {
+      showImdToast(context, '✖ لا يمكن تعديل هذا المستند في حالته الحالية', error: true);
+      return;
+    }
+    final lines = await _repo.lines(g.kind, g.refNo);
+    if (!mounted) return;
+    final saved = await showImdModal<bool>(
+      context,
+      title: 'تعديل ${t.label} — ${g.refNo}',
+      icon: 'edit',
+      maxWidth: 980,
+      builder: (ctx) => _EditForm(
+        doc: g,
+        type: t,
+        lines: lines,
+        items: _items,
+        warehouses: _whs,
+        suppliers: _sups,
+        perm: _perm,
+        repo: _repo,
+        mv: _mv,
+        catalog: CatalogRepo(_db),
+        checkWrite: (newWh) => _checkWrite(g, PermAction.edit, newWh: newWh),
+      ),
+    );
+    if (saved == true) {
+      await _load();
+      if (mounted) showImdToast(context, '✔ حُفظ تعديل المستند ${g.refNo}');
+    }
+  }
+
+  // ───────── إلغاء ─────────
+  /// `cancelDoc(g)`
+  Future<void> _cancel(DocumentSummary g) async {
+    final t = _typeOf(g.kind);
+    if (!await _checkWrite(g, PermAction.delete)) return;
+    if (!mounted) return;
+    final affects = g.context.sign != 0;
+    final why = await imdPrompt(
+      context,
+      'إلغاء ${t.label} «${g.refNo}»${affects ? ' سيعكس أثره على الأرصدة' : ''}.\nاكتب سبب الإلغاء:',
+      ok: 'تأكيد الإلغاء',
+    );
+    if (why == null) return;
+    if (why.trim().isEmpty) {
+      if (mounted) showImdToast(context, '✖ سبب الإلغاء مطلوب', error: true);
+      return;
+    }
+    final check = await _repo.cancel(
+      doc: g,
+      reason: why.trim(),
+      cancelledBy: _perm.email,
+    );
+    if (!mounted) return;
+    if (!check.ok) {
+      showImdToast(context, _stockMessage(check, _itemById(check.itemId)), error: true);
+      return;
+    }
+    await _load();
+    if (mounted) {
+      showImdToast(context,
+          '✔ أُلغي المستند ${g.refNo}${affects ? ' وعُكس أثره على الأرصدة' : ''}');
+    }
+  }
+}
+// ==================== END FILE: lib/features/documents/doc_log_view.dart ====================
+
+// ==================== FILE: lib/features/documents/doc_log/doc_log_edit_form.dart ====================
+part of '../doc_log_view.dart';
+
+/// نموذج التعديل داخل النافذة — سطور قابلة للإضافة والحذف مع حقول الرأس وسبب التعديل.
+class _EditForm extends StatefulWidget {
+  const _EditForm({
+    required this.doc,
+    required this.type,
+    required this.lines,
+    required this.items,
+    required this.warehouses,
+    required this.suppliers,
+    required this.perm,
+    required this.repo,
+    required this.mv,
+    required this.catalog,
+    required this.checkWrite,
+  });
+
+  final DocumentSummary doc;
+  final _DocType type;
+  final List<DocumentLineRow> lines;
+  final List<Item> items;
+  final List<Warehouse> warehouses;
+  final List<Supplier> suppliers;
+  final Perm perm;
+  final DocumentsRepo repo;
+  final MovementsRepo mv;
+  final CatalogRepo catalog;
+  final Future<bool> Function(String newWh) checkWrite;
+
+  @override
+  State<_EditForm> createState() => _EditFormState();
+}
+
+class _EditRow {
+  _EditRow({required this.itemId, required this.unitName, required this.qty, required this.notes, this.source});
+  String itemId;
+  String unitName;
+  final TextEditingController qty;
+  final TextEditingController notes;
+
+  /// السطر الأصلي — منه تُنقل حقول المستفيد وإجراء الأسطوانة.
+  DocumentLineRow? source;
+}
+
+class _EditFormState extends State<_EditForm> {
+  late String _date = widget.doc.date;
+  late String _wh = widget.doc.warehouse;
+  late final TextEditingController _party = TextEditingController(text: widget.doc.party);
+  late final TextEditingController _notes = TextEditingController(text: widget.doc.notes);
+  final _reason = TextEditingController();
+  final _rows = <_EditRow>[];
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    for (final l in widget.lines) {
+      _rows.add(_EditRow(
+        itemId: l.itemId,
+        unitName: l.unitName,
+        qty: TextEditingController(text: _plain(l.qty)),
+        notes: TextEditingController(text: l.notes),
+        source: l,
+      ));
+    }
+  }
+
+  @override
+  void dispose() {
+    _party.dispose();
+    _notes.dispose();
+    _reason.dispose();
+    for (final r in _rows) {
+      r.qty.dispose();
+      r.notes.dispose();
+    }
+    super.dispose();
+  }
+
+  Item? _itemById(String id) {
+    for (final it in widget.items) {
+      if (it.id == id) return it;
+    }
+    return null;
+  }
+
+  /// `unitsOf(it)`
+  List<(String, double)> _unitsOf(Item? it) {
+    if (it == null) return const [('وحدة', 1)];
+    return [for (final u in widget.catalog.unitsOf(it)) (u.name, u.factor <= 0 ? 1.0 : u.factor)];
+  }
+
+  double _factorOf(Item? it, String unitName) {
+    for (final u in _unitsOf(it)) {
+      if (u.$1 == unitName) return u.$2;
+    }
+    return 1;
+  }
+
+  Future<void> _save() async {
+    final reason = _reason.text.trim();
+    if (reason.isEmpty) {
+      showImdToast(context, '✖ اكتب سبب التعديل', error: true);
+      return;
+    }
+    final party = _party.text.trim();
+    if (widget.doc.kind == DocKind.transfer && party == _wh) {
+      showImdToast(context, '✖ لا يمكن التحويل إلى نفس المستودع', error: true);
+      return;
+    }
+
+    final out = <DocumentLineRow>[];
+    for (final r in _rows) {
+      if (r.itemId.isEmpty) continue;
+      final it = _itemById(r.itemId);
+      final q = double.tryParse(r.qty.text.trim()) ?? 0;
+      if (q <= 0) {
+        showImdToast(context, '✖ كمية غير صالحة للصنف ${it?.name ?? ''}', error: true);
+        return;
+      }
+      final f = _factorOf(it, r.unitName);
+      out.add(DocumentLineRow(
+        id: r.source?.id ?? '',
+        itemId: r.itemId,
+        itemCode: it?.code ?? '',
+        itemName: it?.name ?? '',
+        unitName: r.unitName.isNotEmpty ? r.unitName : (it?.baseUnit ?? ''),
+        factor: f,
+        qty: q,
+        baseQty: (q * f * 1000).round() / 1000,
+        notes: r.notes.text.trim(),
+        beneficiaryUnitId: r.source?.beneficiaryUnitId ?? '',
+        beneficiaryUnitName: r.source?.beneficiaryUnitName ?? '',
+        cylinderAction: r.source?.cylinderAction ?? '',
+        expiryDate: r.source?.expiryDate ?? '',
+      ));
+    }
+    if (out.isEmpty) {
+      showImdToast(context, '✖ يجب أن يحتوي المستند على صنف واحد على الأقل', error: true);
+      return;
+    }
+    if (!await widget.checkWrite(_wh)) return;
+
+    setState(() => _busy = true);
+    try {
+      final check = await widget.repo.saveEdit(
+        doc: widget.doc,
+        rows: out,
+        reason: reason,
+        date: _date.isNotEmpty ? _date : widget.doc.date,
+        warehouse: _wh,
+        party: party,
+        headNotes: _notes.text.trim(),
+        actor: widget.perm.email,
+      );
+      if (!mounted) return;
+      if (!check.ok) {
+        setState(() => _busy = false);
+        showImdToast(context, _stockMessage(check, _itemById(check.itemId)), error: true);
+        return;
+      }
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _busy = false);
+        showImdToast(context, '✖ $e', error: true);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final doc = widget.doc;
+    final t = widget.type;
+    final isTransfer = doc.kind == DocKind.transfer;
+    final supplierLike = doc.kind == DocKind.receipt || doc.returnType == 'TO_SUPPLIER';
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (doc.context.sign != 0)
+        ImdNote('المستند ${_statusLabels[doc.status] ?? doc.status}: '
+            'سيُطبَّق فرق الكميات فقط على الأرصدة عند الحفظ.'),
+      const SizedBox(height: 10),
+      ImdGrid(columns: 4, minItemWidth: 200, gap: 10, children: [
+        ImdLabeled('التاريخ', ImdDateField(value: _date, onChanged: (v) => setState(() => _date = v))),
+        ImdLabeled(
+          isTransfer ? 'من المستودع' : 'المستودع',
+          ImdSelect<String>(
+            items: [
+              for (final w in widget.warehouses.where((w) => widget.perm.canWh(w.name) || w.name == _wh))
+                (w.name, w.name),
+            ],
+            value: _wh,
+            onChanged: (v) => setState(() => _wh = v ?? _wh),
+          ),
+        ),
+        ImdLabeled(
+          t.partyLbl,
+          isTransfer
+              ? ImdSelect<String>(
+                  items: [for (final w in widget.warehouses) (w.name, w.name)],
+                  value: _party.text,
+                  onChanged: (v) => setState(() => _party.text = v ?? ''),
+                )
+              : ImdFld(
+                  controller: _party,
+                  hint: supplierLike && widget.suppliers.isNotEmpty ? widget.suppliers.first.name : null,
+                ),
+        ),
+        ImdLabeled('ملاحظات', ImdFld(controller: _notes)),
+      ]),
+      const SizedBox(height: 10),
+      ImdLabeled('سبب التعديل *', ImdFld(controller: _reason, hint: 'مطلوب لسجل التدقيق')),
+      const SizedBox(height: 12),
+      ImdTable(
+        columns: const [
+          ImdCol('الصنف', auto: false, flex: 4),
+          ImdCol('الوحدة', auto: false, flex: 2),
+          ImdCol('الكمية', auto: false, flex: 2),
+          ImdCol('ملاحظات', auto: false, flex: 3),
+          ImdCol('', width: 52),
+        ],
+        pageSize: 50,
+        rows: [
+          for (final (i, r) in _rows.indexed) _lineRow(i, r),
+        ],
+      ),
+      const SizedBox(height: 10),
+      Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: ImdButton.outline(
+          label: 'إضافة سطر',
+          icon: 'plus',
+          small: true,
+          onPressed: () => setState(() => _rows.add(_EditRow(
+                itemId: '',
+                unitName: '',
+                qty: TextEditingController(),
+                notes: TextEditingController(),
+              ))),
+        ),
+      ),
+      const SizedBox(height: 14),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        ImdButton(label: 'حفظ التعديلات', icon: 'save', onPressed: _busy ? null : _save),
+        ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(context).pop(false)),
+      ]),
+    ]);
+  }
+
+  List<Widget> _lineRow(int i, _EditRow r) {
+    final it = _itemById(r.itemId);
+    final units = _unitsOf(it);
+    if (r.unitName.isEmpty && units.isNotEmpty) r.unitName = units.first.$1;
+    return [
+      ImdItemPicker(
+        items: widget.items,
+        value: r.itemId,
+        onChanged: (id) => setState(() {
+          r.itemId = id;
+          r.unitName = _unitsOf(_itemById(id)).first.$1;
+        }),
+      ),
+      ImdSelect<String>(
+        dense: true,
+        items: [for (final u in units) (u.$1, u.$2 == 1 ? u.$1 : '${u.$1} ×${nf(u.$2)}')],
+        value: r.unitName,
+        onChanged: (v) => setState(() => r.unitName = v ?? r.unitName),
+      ),
+      ImdFld(controller: r.qty, number: true, dense: true),
+      ImdFld(controller: r.notes, dense: true),
+      ImdIconButton(
+        icon: 'trash',
+        kind: ImdBtnKind.danger,
+        tooltip: 'حذف السطر',
+        onPressed: () => setState(() {
+          final row = _rows.removeAt(i);
+          row.qty.dispose();
+          row.notes.dispose();
+        }),
+      ),
+    ];
+  }
+}
+// ==================== END FILE: lib/features/documents/doc_log/doc_log_edit_form.dart ====================
+
+// ==================== FILE: lib/features/documents/doc_log/doc_log_helpers.dart ====================
+part of '../doc_log_view.dart';
+
+/// أنواع السندات المعروضة في السجل.
+class _DocType {
+  const _DocType(this.kind, this.label, this.icon, this.perm, this.partyLbl);
+  final DocKind kind;
+  final String label;
+  final String icon;
+
+  /// الشاشة التي تُشتق منها الصلاحية حين لا يملك المستخدم صلاحية `documents`.
+  final String perm;
+  final String partyLbl;
+}
+
+const _types = <_DocType>[
+  _DocType(DocKind.receipt, 'استلام بضاعة', 'download', 'receive', 'المورد'),
+  _DocType(DocKind.issue, 'صرف بضاعة', 'upload', 'issue', 'الجهة المستفيدة'),
+  _DocType(DocKind.transfer, 'تحويل مخزني', 'repeat', 'transfer', 'إلى المستودع'),
+  _DocType(DocKind.returnDoc, 'مرتجعات', 'undo', 'returns', 'الجهة'),
+];
+
+_DocType _typeOf(DocKind k) => _types.firstWhere((t) => t.kind == k);
+
+/// `STATUS` و`STATUS_CHIP`.
+const _statusLabels = <String, String>{
+  'COMPLETED': 'معتمد',
+  'DRAFT': 'مسودة',
+  'ORDER': 'أمر معلق',
+  'PENDING': 'قيد الاستلام',
+  'RECEIVED': 'مستلم',
+  'REJECTED': 'مرفوض',
+  'CANCELLED': 'ملغى',
+};
+
+/// رسالة نقص الرصيد بنص `editDoc()`: «✖ الرصيد لا يكفي للصنف …».
+String _stockMessage(EditCheck check, Item? item) => check.error.isNotEmpty
+    ? check.error
+    : '✖ الرصيد لا يكفي للصنف «${item?.name ?? check.itemId}»'
+        '${check.warehouse.isEmpty ? '' : ' في مستودع «${check.warehouse}»'} (المتاح ${nf(check.available)})';
+
+/// نص الكمية داخل حقل الإدخال — أرقام لاتينية كما في `input type=number`.
+String _plain(double v) {
+  final r = (v * 1000).round() / 1000;
+  return r % 1 == 0 ? r.toInt().toString() : r.toString();
+}
+
+ImdTone _statusTone(String s) => switch (s) {
+      'COMPLETED' || 'RECEIVED' => ImdTone.ok,
+      'DRAFT' => ImdTone.off,
+      'ORDER' || 'PENDING' => ImdTone.pend,
+      'REJECTED' || 'CANCELLED' => ImdTone.err,
+      _ => ImdTone.code,
+    };
+// ==================== END FILE: lib/features/documents/doc_log/doc_log_helpers.dart ====================

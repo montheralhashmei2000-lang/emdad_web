@@ -79,7 +79,6 @@ import {
   SettingsScreen,
   showSearchModal,
   StockAlertsScreen,
-  StocktakeScreen,
   StrengthScreen,
 } from './pending_screens_stubs';
 import { AssetsScreen } from '../catalog/assets_screen';
@@ -95,6 +94,7 @@ import { PendingScreen } from '../inventory/pending_screen';
 import { ReceiveScreen } from '../inventory/receive_screen';
 import { ReturnsScreen } from '../inventory/returns_screen';
 import { TransferScreen } from '../inventory/transfer_screen';
+import { StocktakeScreen } from '../stocktake/stocktake_screen';
 import { HomeShellBottomNav } from './shell/home_shell_bottom_nav';
 import {
   homeShellMenu,

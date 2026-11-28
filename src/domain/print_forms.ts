@@ -12,4 +12,13 @@ export class PrintForms {
 
   // MISSING: lib/domain/print_forms.dart
   static readonly opening = 'opening';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly stocktakeSheet = 'stocktakeSheet';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly stocktakeDiff = 'stocktakeDiff';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly stocktakeRecord = 'stocktakeRecord';
 }

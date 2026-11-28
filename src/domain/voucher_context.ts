@@ -10,6 +10,9 @@ export class IssueRecipientKind {
   }
 
   // MISSING: lib/domain/voucher_context.dart
+  static readonly unit = new IssueRecipientKind('unit');
+
+  // MISSING: lib/domain/voucher_context.dart
   static fromTarget(
     _type: number,
     _opts?: { readonly facilityType?: string },
@@ -25,6 +28,9 @@ export class StoreKind {
   private constructor(key: string) {
     this.key = key;
   }
+
+  // MISSING: lib/domain/voucher_context.dart
+  static readonly unknown = new StoreKind('');
 
   // MISSING: lib/domain/voucher_context.dart
   static of(

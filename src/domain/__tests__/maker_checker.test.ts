@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AppDatabase } from '../../data/db/app_database';
-import { NativeDatabase } from '../../data/db/sqlite_driver';
+import { AppDatabase, StocktakesCompanion } from '../../data/db/app_database';
+import { NativeDatabase, Value } from '../../data/db/sqlite_driver';
 import { CatalogRepo } from '../../data/repos/catalog_repo';
 import {
   DestructionBlocked,
   DestructionsRepo,
 } from '../../data/repos/destructions_repo';
 import { DocLineInput, MovementsRepo } from '../../data/repos/movements_repo';
+import { StocktakeRepo } from '../../data/repos/stocktake_repo';
 import { CommitteeMember, DestructionStatus } from '../destruction';
-import { MakerChecker } from '../maker_checker';
+import { ApprovalBlocked, MakerChecker } from '../maker_checker';
 
 /// فصل المهام: المُنشئ لا يعتمد ما أنشأه (طلب المالك 2026-10-26).
 describe('maker_checker_test', () => {
@@ -167,9 +168,22 @@ describe('maker_checker_test', () => {
       expect(row.status).toBe(DestructionStatus.completed);
     });
 
-    // MISSING: lib/data/repos/stocktake_repo.dart
-    it.skip('تسوية الجرد: من فتح الأمر لا يعتمدها', () => {
-      // يعتمد على StocktakeRepo (المرحلة 12).
+    it('تسوية الجرد: من فتح الأمر لا يعتمدها', async () => {
+      await db.into(db.stocktakes).insert(
+        StocktakesCompanion.insert({
+          id: 'st1',
+          orderNo: Value.of('ST-1'),
+          warehouse: Value.of(wh),
+          createdBy: Value.of('maker@imdad.local'),
+        }),
+      );
+      const repo = new StocktakeRepo(db);
+      await expect(
+        repo.approve({ sessionId: 'st1', approvedBy: 'maker@imdad.local' }),
+      ).rejects.toThrow(ApprovalBlocked);
+      await repo.approve({ sessionId: 'st1', approvedBy: 'checker@imdad.local' });
+      const s = await repo.sessionById('st1');
+      expect(s!.status).toBe(StocktakeRepo.closed);
     });
   });
 });

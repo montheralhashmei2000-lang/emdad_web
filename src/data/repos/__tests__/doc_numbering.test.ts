@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AppDatabase, ReceiptsCompanion } from '../../db/app_database';
+import {
+  AppDatabase,
+  ReceiptsCompanion,
+  StocktakesCompanion,
+} from '../../db/app_database';
 import { NativeDatabase, Value } from '../../db/sqlite_driver';
 import { CatalogRepo, ItemUnit } from '../catalog_repo';
 import { DocNumbering } from '../doc_numbering';
 import { DocLineInput, MovementsRepo } from '../movements_repo';
+import { StocktakeRepo } from '../stocktake_repo';
 
 /// ترقيم السندات برمز الجهاز وعدّاد مخزَّن.
 describe('doc_numbering_test', () => {
@@ -94,8 +99,25 @@ describe('doc_numbering_test', () => {
     // يعتمد على جدول sync_marks (المرحلة 16).
   });
 
-  // MISSING: lib/data/repos/stocktake_repo.dart
-  it.skip('أوامر الجرد تحمل رمز الجهاز وتُكمل من الصيغة القديمة', () => {
-    // يعتمد على StocktakeRepo (المرحلة 11).
+  it('أوامر الجرد تحمل رمز الجهاز وتُكمل من الصيغة القديمة', async () => {
+    const year = new Date().getFullYear();
+    await db.into(db.stocktakes).insert(
+      StocktakesCompanion.insert({
+        id: 'st-old',
+        orderNo: Value.of(`STK-${year}-007`),
+        status: Value.of('CLOSED'),
+        warehouse: Value.of('الرئيسي'),
+      }),
+    );
+    const code = await new DocNumbering(db).deviceCode();
+    const id = await new StocktakeRepo(db).createOrder({
+      warehouse: 'الرئيسي',
+      date: '2026-09-20',
+    });
+    const order = await db
+      .select(db.stocktakes)
+      .where((t) => t.id.equals(id))
+      .getSingle();
+    expect(order.orderNo).toBe(`STK-${year}-${code}-008`);
   });
 });
