@@ -9,4 +9,7 @@ export class PrintForms {
 
   // MISSING: lib/domain/print_forms.dart
   static readonly assetCustody = 'assetCustody';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly opening = 'opening';
 }

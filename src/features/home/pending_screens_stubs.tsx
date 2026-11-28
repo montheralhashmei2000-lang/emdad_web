@@ -41,57 +41,7 @@ export function showSearchModal(_options: {
   showImdToast('// MISSING: lib/features/search/search_modal.dart');
 }
 
-// ═════════ المراحل 11–13: العمليات المخزنية والطلبيات والجرد ═════════
-
-// MISSING: lib/features/inventory/transfer_screen.dart
-export function TransferScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/transfer_screen.dart"
-      screenName="TransferScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/inventory/returns_screen.dart
-export function ReturnsScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/returns_screen.dart"
-      screenName="ReturnsScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/inventory/opening_screen.dart
-export function OpeningScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/opening_screen.dart"
-      screenName="OpeningScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/inventory/destruction_screen.dart
-export function DestructionScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/destruction_screen.dart"
-      screenName="DestructionScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/inventory/pending_screen.dart
-export function PendingScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/pending_screen.dart"
-      screenName="PendingScreen"
-    />
-  );
-}
+// ═════════ المراحل 12–13: الطلبيات والجرد ═════════
 
 // MISSING: lib/features/inventory/ration_order_screen.dart
 export function RationOrderScreen() {

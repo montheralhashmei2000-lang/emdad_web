@@ -5,6 +5,7 @@ import type { TemplateKind } from '../../data/migration/excel_templates/excel_te
 
 export interface ExcelTemplatesButtonProps {
   readonly kind: TemplateKind;
+  readonly warehouse?: string;
   readonly onImported?: () => void | Promise<void>;
 }
 

@@ -45,8 +45,15 @@ export class UnitNode {
   }
 }
 
+// MISSING: lib/domain/strength.dart
+export enum StrengthSource {
+  campRecord = 'campRecord',
+}
+
 export interface CampStrengthTotal {
   readonly total: number;
+  readonly source?: StrengthSource;
+  readonly unitsCounted?: number;
 }
 
 export class StrengthCalculator {

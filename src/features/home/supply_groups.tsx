@@ -5,8 +5,13 @@ import { KitchensScreen } from '../catalog/kitchens_screen';
 import { SuppliersScreen } from '../catalog/suppliers_screen';
 import { UnitsScreen } from '../catalog/units_screen';
 import { WarehousesScreen } from '../catalog/warehouses_screen';
+import { DestructionScreen } from '../inventory/destruction_screen';
 import { IssueScreen } from '../inventory/issue_screen';
+import { OpeningScreen } from '../inventory/opening_screen';
+import { PendingScreen } from '../inventory/pending_screen';
 import { ReceiveScreen } from '../inventory/receive_screen';
+import { ReturnsScreen } from '../inventory/returns_screen';
+import { TransferScreen } from '../inventory/transfer_screen';
 import {
   ActivityIntelScreen,
   ActualEntitlementScreen,
@@ -15,19 +20,14 @@ import {
   CampLedgerScreen,
   CampSettlementScreen,
   DailyOperationsScreen,
-  DestructionScreen,
   ExecutiveCmdScreen,
   HealthOpsScreen,
-  OpeningScreen,
-  PendingScreen,
   RationOrderScreen,
   RatiosScreen,
   ReportsCenterScreen,
-  ReturnsScreen,
   SensitiveOpsScreen,
   StockAlertsScreen,
   StrengthScreen,
-  TransferScreen,
 } from './pending_screens_stubs';
 
 /// أبواب قسم الإمداد والتموين.

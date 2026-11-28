@@ -169,6 +169,13 @@
 | `lib/features/inventory/issue/issue_form_body_part.dart` | `src/features/inventory/issue/issue_form_body_part.tsx` |
 | `lib/features/inventory/issue/issue_log_part.dart` | `src/features/inventory/issue/issue_log_part.tsx` |
 | `lib/features/inventory/issue_screen.dart` | `src/features/inventory/issue_screen.tsx` |
+| `lib/domain/destruction.dart` | `src/domain/destruction.ts` |
+| `lib/data/repos/destructions_repo.dart` | `src/data/repos/destructions_repo.ts` |
+| `lib/features/inventory/opening_screen.dart` | `src/features/inventory/opening_screen.tsx` |
+| `lib/features/inventory/pending_screen.dart` | `src/features/inventory/pending_screen.tsx` |
+| `lib/features/inventory/destruction_screen.dart` | `src/features/inventory/destruction_screen.tsx` |
+| `lib/features/inventory/returns_screen.dart` | `src/features/inventory/returns_screen.tsx` |
+| `lib/features/inventory/transfer_screen.dart` | `src/features/inventory/transfer_screen.tsx` |
 
 ## ملاحظات التحويل والمنصة
 - `iso_date.ts` و`date_span.ts`: السنوات `0–99` عولجت عبر `setFullYear(y, mo - 1, d)` لمنع تحويلها تلقائياً في JS إلى `1900–1999`.
@@ -267,6 +274,20 @@
   - تحويل `receive_screen.tsx` (`ReceiveScreen` مع النموذج والمسودات و`DocLogView` وألسنة السندات المعلّقة `ImdDocTabsBar` ومسح الباركود والدمج التلقائي، وإخفاء زر نسخ السطر قبل اختيار الصنف وحفظه من الدمج التلقائي بـ`noAuto`، والتحكم بحقل تاريخ الانتهاء عبر `SettingsRepo.identity().showExpiry`، وتسجيل اختصارات `ImdScreenActions` وتنبيه `ImdPageDirty`)، و`issue_drafts_view.tsx` (`IssueDraftsView` بتصفية `approvableIssues()` وحذف المسودات مع `AuditRepo.write('ISSUE_DRAFT_DELETED', ...)`).
   - تحويل شاشة الصرف كاملةً (`issue_screen.tsx` وأجزائها التسعة `src/features/inventory/issue/*_part`): توحيد الحالة المتغيّرة في `IssueBaseState` (`issue_base_part.ts`) دون استيرادات دائرية أو إغلاقات قديمة، مع التبويبات الثلاث فقط في `ImdTargetPills` (`وحدة مستفيدة`، `مطبخ / فرن`، `استثنائي / مخصص`)، ومؤشري `assetIssue` و`mixedAssets`، والحفظ التلقائي وترحيل مفتاح الاسترداد القديم `imdad.issue.recovery.<userId>` إلى `SettingsRepo.writeIssueRecovery`، وتحويل `type === 3` القديم إلى `0`، وإتاحة `controllerRef` لكشف `debugIsPristine()` في اختبارات الخطوة ٣، وربط `DocLogView` بزر `القوة` ونافذة تعديل القوة (`issue_log_part.tsx`).
   - تفعيل `ReceiveScreen` و`IssueScreen` الحقيقيتين داخل `src/features/home/home_shell.tsx` و`src/features/home/supply_groups.tsx` وحذف بديليهما فقط من `src/features/home/pending_screens_stubs.tsx` مع الإبقاء التام على بدائل المراحل 11–27.
+- **المرحلة 11 — الدفعة ١ (تحديث جدول الحركات، البدائل الصورية الدنيا، ونطاق ومستودع الإتلاف وشاشتا الأرصدة الافتتاحية والأوامر المعلقة)**:
+  - تحديث `src/data/db/tables/movement_tables.ts`: إضافة `DestructionsCompanion` (`DestructionsCompanionFields` و`DestructionsCompanionInsert` ودالة التحديث + `.insert`) وإعادة تصديره تلقائياً عبر `app_database.ts`.
+  - إنشاء البديل الصوري الأدنى `src/core/print/destruction_print.ts` (`// MISSING: lib/core/print/destruction_print.dart`) بتوقيعَي `DestructionPrint.docOf` و`DestructionPrint.print` فقط، وتوسيع التواقيع الدنيا دون اختراع منطق في البدائل القائمة (`ration_repo.ts` بـ`RationOrderFull`/`readyForTransfer`/`linkTransfer`، و`print_forms.ts` بـ`PrintForms.opening`، و`excel_templates.ts` بـ`TemplateKind.openingBalances`، و`excel_templates_dialog.tsx` بخاصية `warehouse?`، و`voucher_print.ts` بـ`VoucherKind.returnFromUnit`/`returnToSupplier` وحقول `condition`/`origRef`/`toStore`/`campName`/`statusLabel`/`saved`/`status` مع إبقاء `VoucherData.isAssetVoucher`، و`strength.ts` بـ`StrengthSource.campRecord`).
+  - استبدال البديل المؤقت `src/domain/destruction.ts` بالكامل (`DestructionStatus`، `DestructionChoices`، `CommitteeMember`، `DestructionLine`، `DestructionRules`) مع الحفاظ التام على `DestructionStatus.completed` وإزالة تعليق `// MISSING: lib/domain/destruction.dart` من `asset_register_repo.ts`.
+  - تحويل `src/data/repos/destructions_repo.ts` (`DestructionBlocked`، `DestructionDoc`، `DestructionsRepo`) بالالتزام الحرفي بـ`MakerChecker` و`DocNumbering` و`AuditRepo` وفحص تجميد المستودع والرصيد داخل المعاملة وكتابة أسطر الإتلاف السالبة في `adjustments`.
+  - تحويل `src/features/inventory/opening_screen.tsx` (`OpeningScreen`) بالترتيب الحرفي لأعمدة `ImdEntryTable` (عمود `وحدة الصنف` بين `الحالة` و`الرصيد الافتتاحي` وعرض جميع الوحدات المعرَّفة من `catalog.unitsDescending(x)`) مع تسجيل اختصارات `ImdScreenActions` (`onSave`/`onPrint`/`onRefresh`) وتنبيه `ImdPageDirty`، وتحويل `src/features/inventory/pending_screen.tsx` (`PendingScreen`) مع الحفاظ التام على صلاحيات `Perm` وتدفقات `approveIssues`/`rejectIssueRows` والنصوص العربية في RTL.
+- **المرحلة 11 — الدفعة ٢ (شاشات الإتلاف والمرتجعات والتحويل وتفعيل شاشات المرحلة 11 الخمس في القشرة)**:
+  - تحويل `src/features/inventory/destruction_screen.tsx` (`DestructionScreen`: نموذج محضر الإتلاف، تشكيل اللجنة `CommitteeMember`، أسباب وطرق الإتلاف `DestructionChoices`، فحص القواعد `DestructionRules`، تدفق المسودة والاعتماد والإلغاء عبر `DestructionsRepo` و`MakerChecker`، والطباعة عبر البديل الأدنى `DestructionPrint`، مع تسجيل `ImdScreenActions` و`ImdPageDirty` وتمرير `tooltip` صريح لكل `ImdIconButton`).
+  - تحويل `src/features/inventory/returns_screen.tsx` (`ReturnsScreen`: مرتجع من وحدة ومرتجع إلى مورّد، حالة الصنف والمرجع الأصلي، التجميع التلقائي للأسطر `consolidateLines`، خيارات الأسطوانات `CylAction.returnOptions`، السندات المعلّقة عبر `ImdDocTabsBar`، السجل المضمّن عبر `DocLogView({ kinds: new Set([DocKind.returnDoc]), embedded: true })`، والطباعة عبر بديلَي `voucher_print.ts` و`voucher_print_dialog.ts`، مع تسجيل `ImdScreenActions` و`ImdPageDirty`).
+  - تحويل `src/features/inventory/transfer_screen.tsx` (`TransferScreen`: التحويل بين المستودعات بدورة الاستلام والرفض و`AuditRepo`، سحب الطلبيات المعتمدة وربطها عبر بديل `RationRepo`، والاحتساب التلقائي بالاستحقاقات ومطابقة المقرر عبر البدائل الدنيا `DailyRepo`/`Entitlements`/`EntitlementGroups`/`Strength`/`ActiveEntitlements`، وخيارات الأسطوانات `CylAction.transferOptions`، والسندات المعلّقة عبر `ImdDocTabsBar`، والسجل المضمّن عبر `DocLogView({ kinds: new Set([DocKind.transfer]), embedded: true })`، والطباعة عبر `VoucherPrint`/`askVoucherPrint`، مع تسجيل `ImdScreenActions` و`ImdPageDirty`).
+  - تفعيل شاشات المرحلة 11 الخمس الحقيقية (`OpeningScreen`، `PendingScreen`، `DestructionScreen`، `ReturnsScreen`، `TransferScreen`) داخل `src/features/home/home_shell.tsx` و`src/features/home/supply_groups.tsx` وحذف بدائلها الخمسة فقط من `src/features/home/pending_screens_stubs.tsx` مع الإبقاء التام على بدائل المراحل 12–27.
+- **المرحلة 11 — الخطوة ٣ (اختبارات المرحلة 11 وتفعيل الحالات الأربع المؤجلة)**:
+  - تحويل `test/destruction_assets_test.dart` ← `src/data/repos/__tests__/destruction_assets.test.ts` (8 حالات: 6 فعّالة + حالتان مؤجَّلتان للطباعة بـ`it.skip` ووسم `// MISSING` للمرحلة 18).
+  - تفعيل الحالات الأربع المؤجَّلة من المرحلتين 5 و10: حالتا مجموعة «الأرصدة الافتتاحية» في `src/features/inventory/__tests__/compact_entry.test.tsx` (ليكتمل الملف 7/7)، وحالتا محضر الإتلاف في `src/domain/__tests__/maker_checker.test.ts` (ليصبح 4/5 ناجحة مع إبقاء حالة تسوية الجرد وحدها مؤجَّلة للمرحلة 12).
 
 ## ملفات الاختبارات المحوَّلة (المرحلة 1)
 
@@ -388,6 +409,12 @@
 | `test/single_entry_test.dart` | `src/features/home/__tests__/single_entry.test.ts` |
 | `test/compact_entry_test.dart` | `src/features/inventory/__tests__/compact_entry.test.tsx` |
 
+## ملفات الاختبارات المحوَّلة (المرحلة 11)
+
+| ملف الاختبار (Dart) | ملف Vitest المقابل |
+|---|---|
+| `test/destruction_assets_test.dart` | `src/data/repos/__tests__/destruction_assets.test.ts` |
+
 ## ربط مؤجل لمراحل لاحقة
 
 | الملف الحالي | الرمز / الاعتماد الناقص | مرحلة التنفيذ المستهدفة | حالة البديل المؤقت |
@@ -409,29 +436,29 @@
 | `src/data/repos/settings_repo.ts` | `lib/domain/esign_policy.dart` (`EsignPolicy`) | المرحلة 18 | بديل صوري مؤقت `src/domain/esign_policy.ts` موسوم بـ`// MISSING` دون قواعد التوقيع الإلكتروني |
 | `src/data/repos/settings_repo.ts` | `lib/domain/print_layout.dart` (`PrintLayout`, `PrintHeaderFooter`) | المرحلة 18 | بديل صوري مؤقت `src/domain/print_layout.ts` موسوم بـ`// MISSING` دون اختراع تخطيطات طباعة |
 | `src/data/repos/settings_repo.ts` و`issue_form_body_part.tsx` | `lib/domain/voucher_copies.dart` (`VoucherPrintPrefs`، `kAssetIssueLabel`) | المرحلة 18 | بديل صوري مؤقت `src/domain/voucher_copies.ts` موسوم بـ`// MISSING` دون قواعد نسخ السندات أو نص تسمية الأصول |
-| `src/features/home/home_shell.tsx` و`supply_groups.tsx` و`home_shell_topbar.tsx` | شاشات المراحل 11–27 و`NotificationBell` و`showSearchModal` (بعد استبدال شاشات المراحل 7 و8 و10 بالملفات الفعلية) | المراحل 11–27 | بدائل صورية مجمّعة في `src/features/home/pending_screens_stubs.tsx` (معتمدة على `src/features/home/missing_screen_stub.tsx`) موسومة بـ`// MISSING` |
+| `src/features/home/home_shell.tsx` و`supply_groups.tsx` و`home_shell_topbar.tsx` | شاشات المراحل 12–27 و`NotificationBell` و`showSearchModal` (بعد استبدال شاشات المراحل 7 و8 و10 و11 بالملفات الفعلية) | المراحل 12–27 | بدائل صورية مجمّعة في `src/features/home/pending_screens_stubs.tsx` (معتمدة على `src/features/home/missing_screen_stub.tsx`) موسومة بـ`// MISSING` |
 | `src/features/home/home_shell.tsx` | `lib/data/repos/reports_repo.dart` (`ReportId`) | المرحلة 19 | بديل أدنى `src/data/repos/reports_repo.ts` موسوم بـ`// MISSING` يصدّر تعداد `ReportId` فقط |
 | `src/features/home/supply_groups.tsx` و`warehouses_screen.tsx` | `lib/data/repos/camp_ledger_repo.dart` (`CampLedgerRepo`، `SettlementResult`، `mainWarehouse`، `setMainWarehouse`) | المرحلة 15 | بديل أدنى `src/data/repos/camp_ledger_repo.ts` موسوم بـ`// MISSING` (موسَّع بتوقيعَي `mainWarehouse` و`setMainWarehouse` دون منطق) |
 | `src/App.tsx` | `lib/data/backup/backup_scheduler.dart` (`BackupScheduler`) | المرحلة 16 | بديل أدنى `src/data/backup/backup_scheduler.ts` موسوم بـ`// MISSING` |
 | `src/domain/group_classifier.ts` وشاشة الصرف | `lib/domain/entitlement_groups.dart` (`GroupMember`، `EntitlementGroup`، `EntitlementGroups`، `GroupAllocator`، `GroupUnitGuess`) | المرحلة 15 | بديل أدنى `src/domain/entitlement_groups.ts` موسوم بـ`// MISSING` دون اختراع منطق |
 | `src/domain/group_classifier.ts` | `lib/domain/official_rations.dart` (`OfficialRationItemSpec`، `RationStandard`، `RationCycle`، `RationVariant`، `OfficialMerge`) | المرحلة 15 | بديل أدنى `src/domain/official_rations.ts` موسوم بـ`// MISSING` دون اختراع جداول استحقاق |
 | `src/domain/group_classifier.ts` | `lib/domain/standard_rations.dart` (`StandardIngredient`، `StandardRations`) | المرحلة 15 | بديل أدنى `src/domain/standard_rations.ts` موسوم بـ`// MISSING` دون اختراع حصص قياسية |
-| شاشات الكتالوج (`authorities_screen.tsx`) | `lib/data/repos/ration_repo.dart` (`RationOpResult`، `RationRepo`) | المرحلة 15 | بديل أدنى `src/data/repos/ration_repo.ts` موسوم بـ`// MISSING` دون اختراع قواعد صرف |
-| شاشات الكتالوج | `lib/data/migration/excel_templates/excel_templates.dart` (`TemplateKind`) | المرحلة 21 | بديل أدنى `src/data/migration/excel_templates/excel_templates.ts` موسوم بـ`// MISSING` |
-| شاشات الكتالوج | `lib/features/excel_templates/excel_templates_dialog.dart` (`ExcelTemplatesButton`) | المرحلة 21 | بديل أدنى `src/features/excel_templates/excel_templates_dialog.tsx` موسوم بـ`// MISSING` |
-| `src/data/repos/asset_register_repo.ts` | `lib/domain/destruction.dart` (`DestructionStatus.completed`) | المرحلة 11 | بديل أدنى `src/domain/destruction.ts` موسوم بـ`// MISSING` دون اختراع قواعد إتلاف |
-| شاشات المرحلة 8 (`asset_register_view.tsx`) | `lib/domain/print_forms.dart` (`PrintForms.assetRegister`، `PrintForms.assetCustody`) | المرحلة 18 | بديل أدنى `src/domain/print_forms.ts` موسوم بـ`// MISSING` دون اختراع نماذج طباعة |
+| شاشات الكتالوج والتحويل (`authorities_screen.tsx`، `transfer_screen.tsx`) | `lib/data/repos/ration_repo.dart` (`RationOpResult`، `RationOrderFull`، `RationRepo` مع `readyForTransfer`/`linkTransfer`) | المرحلة 15 | بديل أدنى `src/data/repos/ration_repo.ts` موسوم بـ`// MISSING` دون اختراع قواعد صرف |
+| شاشات الكتالوج والأرصدة الافتتاحية | `lib/data/migration/excel_templates/excel_templates.dart` (`TemplateKind` بما فيها `openingBalances`) | المرحلة 21 | بديل أدنى `src/data/migration/excel_templates/excel_templates.ts` موسوم بـ`// MISSING` |
+| شاشات الكتالوج والأرصدة الافتتاحية | `lib/features/excel_templates/excel_templates_dialog.dart` (`ExcelTemplatesButton` مع `warehouse?`) | المرحلة 21 | بديل أدنى `src/features/excel_templates/excel_templates_dialog.tsx` موسوم بـ`// MISSING` |
+| شاشات المراحل 8 و11 (`asset_register_view.tsx`، `opening_screen.tsx`) | `lib/domain/print_forms.dart` (`PrintForms.assetRegister`، `PrintForms.assetCustody`، `PrintForms.opening`) | المرحلة 18 | بديل أدنى `src/domain/print_forms.ts` موسوم بـ`// MISSING` دون اختراع نماذج طباعة |
 | `src/core/print/barcode_labels.tsx` | `lib/core/print/print_preview.dart` (`showPrintPreview`) | المرحلة 18 | بديل أدنى `src/core/print/print_preview.ts` موسوم بـ`// MISSING` دون اختراع عارض PDF |
-| شاشات المرحلة 8 (`asset_register_view.tsx`) | `lib/core/print/document_pdf.dart` (`DocumentPdf.printDoc`، `PrintDoc`، `PrintSection`) | المرحلة 18 | بديل أدنى `src/core/print/document_pdf.ts` موسوم بـ`// MISSING` دون اختراع قالب طباعة |
-| شاشات المرحلة 8 (`asset_register_view.tsx`) | `lib/core/print/print_format.dart` (`printMoney`، `printDate`، `printNum`) | المرحلة 18 | بديل أدنى `src/core/print/print_format.ts` موسوم بـ`// MISSING` دون اختراع قواعد تنسيق |
-| `src/domain/stock_forecast.ts` وشاشة الصرف | `lib/domain/strength.dart` (`StrengthCalculator` مع `campStrengthOn`/`unitStrengthOn`/`facilityStrengthOn`، `StrengthRecord`، `UnitNode`) | المرحلة 12 | بديل هيكلي أدنى `src/domain/strength.ts` موسوم بـ`// MISSING` دون اختراع منطق حساب القوة |
-| شاشات المرحلة 10 (`receive_screen.tsx`، `issue_screen.tsx`) | `lib/features/documents/doc_log_view.dart` (`DocLogView`) | المرحلة 11 | بديل صوري أدنى `src/features/documents/doc_log_view.tsx` موسوم بـ`// MISSING` دون اختراع منطق سجل |
+| شاشات المراحل 8 و11 (`asset_register_view.tsx`، `opening_screen.tsx`) | `lib/core/print/document_pdf.dart` (`DocumentPdf.printDoc`، `PrintDoc`، `PrintSection`) | المرحلة 18 | بديل أدنى `src/core/print/document_pdf.ts` موسوم بـ`// MISSING` دون اختراع قالب طباعة |
+| شاشات المراحل 8 و11 (`asset_register_view.tsx`، `opening_screen.tsx`) | `lib/core/print/print_format.dart` (`printMoney`، `printDate`، `printNum`) | المرحلة 18 | بديل أدنى `src/core/print/print_format.ts` موسوم بـ`// MISSING` دون اختراع قواعد تنسيق |
+| `src/domain/stock_forecast.ts` وشاشات الصرف والتحويل | `lib/domain/strength.dart` (`StrengthSource.campRecord`، `StrengthCalculator`، `StrengthRecord`، `UnitNode`) | المرحلة 12 | بديل هيكلي أدنى `src/domain/strength.ts` موسوم بـ`// MISSING` دون اختراع منطق حساب القوة |
+| شاشات المراحل 10 و11 (`receive_screen.tsx`، `issue_screen.tsx`) | `lib/features/documents/doc_log_view.dart` (`DocLogView`) | المرحلة 12 | بديل صوري أدنى `src/features/documents/doc_log_view.tsx` موسوم بـ`// MISSING` دون اختراع منطق سجل |
 | شاشة الصرف (`issue_autosave_part.ts`) | `lib/data/repos/daily_repo.dart` (`DailyRepo`) | المرحلة 12 | بديل صوري أدنى `src/data/repos/daily_repo.ts` موسوم بـ`// MISSING` دون اختراع حسابات تشغيل يومي |
 | شاشة الصرف (`issue_form_body_part.tsx`) | `lib/domain/entitlement_source.dart` (`ActiveEntitlements`) | المرحلة 15 | بديل صوري أدنى `src/domain/entitlement_source.ts` موسوم بـ`// MISSING` دون اختراع منطق |
 | شاشة الصرف (`issue_beneficiary_part.ts`) | `lib/domain/entitlements.dart` (`Entitlement`، `EntitlementFill`) | المرحلة 12/15 | بديل صوري أدنى `src/domain/entitlements.ts` موسوم بـ`// MISSING` دون اختراع قواعد استحقاق |
 | شاشة الصرف (`issue_submit_part.ts`) | `lib/domain/voucher_context.dart` (`IssueRecipientKind`، `StoreKind`) | المرحلة 18 | بديل صوري أدنى `src/domain/voucher_context.ts` موسوم بـ`// MISSING` دون اختراع سياق طباعة |
-| شاشات المرحلة 10 (`receive_screen.tsx`، `issue_screen.tsx`) | `lib/core/print/voucher_print.dart` (`VoucherKind`، `VoucherLine`، `VoucherData`، `VoucherPrint`) | المرحلة 18 | بديل صوري أدنى `src/core/print/voucher_print.ts` موسوم بـ`// MISSING` دون اختراع منطق طباعة أو قواعد أصول |
-| شاشات المرحلة 10 (`receive_screen.tsx`، `issue_screen.tsx`) | `lib/core/print/voucher_print_dialog.dart` (`VoucherPrintOptions`، `askVoucherPrint`) | المرحلة 18 | بديل صوري أدنى `src/core/print/voucher_print_dialog.ts` موسوم بـ`// MISSING` دون اختراع حوار طباعة |
+| شاشات المراحل 10 و11 (`receive_screen.tsx`، `issue_screen.tsx`، `returns_screen.tsx`، `transfer_screen.tsx`) | `lib/core/print/voucher_print.dart` (`VoucherKind` بما فيها `returnFromUnit`/`returnToSupplier`، `VoucherLine`، `VoucherData` مع `condition`/`origRef`/`toStore`/`campName`/`statusLabel`/`saved`/`status` و`isAssetVoucher`، `VoucherPrint`) | المرحلة 18 | بديل صوري أدنى `src/core/print/voucher_print.ts` موسوم بـ`// MISSING` دون اختراع منطق طباعة أو قواعد أصول |
+| شاشات المراحل 10 و11 (`receive_screen.tsx`، `issue_screen.tsx`) | `lib/core/print/voucher_print_dialog.dart` (`VoucherPrintOptions`، `askVoucherPrint`) | المرحلة 18 | بديل صوري أدنى `src/core/print/voucher_print_dialog.ts` موسوم بـ`// MISSING` دون اختراع حوار طباعة |
+| شاشة الإتلاف (`destruction_screen.tsx`) | `lib/core/print/destruction_print.dart` (`DestructionPrint.print`، `DestructionPrint.docOf`) | المرحلة 18 | بديل صوري أدنى `src/core/print/destruction_print.ts` موسوم بـ`// MISSING` دون اختراع قالب طباعة |
 
 ## اختبارات مؤجلة
 
@@ -451,7 +478,7 @@
 | `src/data/repos/__tests__/doc_numbering.test.ts` | حالتان متبقيتان بعد تفعيل 5 حالات في المرحلة 9 (`العدّاد خارج المزامنة: لا يُسجَّل له أثر في sync_marks`، `أوامر الجرد تحمل رمز الجهاز وتُكمل من الصيغة القديمة`) | `lib/data/sync/sync_marks.dart`، `lib/data/repos/stocktake_repo.dart` | المرحلتان 11 و 16 |
 | `src/data/repos/__tests__/report_numbering.test.ts` | الرقم في سطر الذيل بجوار رقم الصفحة | `lib/core/print/document_pdf.dart` | المرحلة 18 |
 | `src/data/repos/__tests__/audit_prune.test.ts` | الحذف يترك شاهدًا فينتقل إلى النظراء | `lib/data/sync/sync_marks.dart` | المرحلة 16 |
-| `src/domain/__tests__/maker_checker.test.ts` | `في المستودعات` (3 حالات: محضر الإتلاف ×2، تسوية الجرد) | `lib/data/repos/destructions_repo.dart`، `lib/data/repos/stocktake_repo.dart`، `lib/domain/destruction.dart` | المرحلة 11 |
+| `src/domain/__tests__/maker_checker.test.ts` | `في المستودعات` (حالة واحدة متبقية بعد تفعيل حالتَي محضر الإتلاف في المرحلة 11): `تسوية الجرد: من فتح الأمر لا يعتمدها` | `lib/data/repos/stocktake_repo.dart` | المرحلة 12 |
 | `src/domain/__tests__/section_block.test.tsx` | `المستودع والتوقيع`: 4 حالات توقيع الأقسام وفكّ الحجب (`إضافة الحجب بلا توقيع`، `فكّ الحجب مع مفتاح المالك`، `فكّ الحجب بلا مفتاح`، `إضافة حجبٍ بعد فكٍّ موقَّع`) | `lib/core/security/esign.dart`، `device_activation.dart`، `owner_signature.dart` | مرحلة لاحقة |
 | `src/domain/__tests__/section_block.test.tsx` | `القشرة` (حالة واحدة متبقية بعد تفعيل 3 حالات في المرحلة 6): `حجب admin.users: قسم «المستخدمون» يختفي من داخل الإعدادات وبقية الأقسام تبقى` | `lib/features/settings/settings_screen.dart` | المرحلة 20 |
 | `src/core/security/__tests__/duplicate_username.test.ts` | فحص السلامة يكشف الاسم المكرّر ويسكت عن المفرد | `lib/data/repos/selfcheck_repo.dart` | مرحلة لاحقة |
@@ -468,4 +495,5 @@
 | `src/data/repos/__tests__/ledger_scope.test.ts` | جميع الحالات (6 حالات: مفاتيح النطاق، سجل الوحدة والمستودع، نطاقٌ مجهول لا يبني شيئًا، تصفية نطاقٍ واحد، التصفية التلقائية لا تعدّ تصفية نطاقٍ تصفيةً للشهر كله، تقرير الاستحقاق الفعلي بوحدة التقارير الافتراضية للصنف) | `lib/data/repos/camp_ledger_repo.dart`، `lib/data/repos/daily_repo.dart`، `lib/data/repos/entitlement_account_repo.dart`، `lib/domain/entitlement_actual.dart`، `lib/domain/entitlement_scope.dart` | المرحلة 15 |
 | `src/features/home/__tests__/single_entry.test.ts` | رجوع الأقسام المضمَّنة إلى الإعدادات وحدها | `lib/features/settings/*_screen.dart` | المرحلة 20 |
 | `src/features/home/__tests__/single_entry.test.ts` | لوحات «اختصارات» صحة النظام والقيادة وذكاء النشاط أُزيلت | `lib/features/insights/*_screen.dart`، `lib/features/home/dashboard_screen.dart` | المرحلتان 22 و23 |
-| `src/features/inventory/__tests__/compact_entry.test.tsx` | مجموعة «الأرصدة الافتتاحية» (حالتان: عمود وحدة الصنف بين الحالة والرصيد، الوحدات المعرَّفة كلها معروضة للاختيار) | `lib/features/inventory/opening_screen.dart` | المرحلة 11 |
+| `src/data/repos/__tests__/destruction_assets.test.ts` | `المحضر يُطبع رسميًّا بلجنته وأصنافه` | `lib/core/print/destruction_print.dart`، `lib/core/print/document_pdf.dart` | المرحلة 18 |
+| `src/data/repos/__tests__/destruction_assets.test.ts` | `اسم المستلم يُحفظ في سند الصرف ويُطبع` | `lib/core/print/voucher_print.dart` | المرحلة 18 |

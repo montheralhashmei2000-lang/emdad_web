@@ -1,0 +1,206 @@
+// المرحلة 11 — التحويل والمرتجعات والأرصدة الافتتاحية والإتلاف والأوامر المعلقة — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 1
+// فهرس الملفات:
+//   - test/destruction_assets_test.dart (199 سطر)
+
+
+// ==================== FILE: test/destruction_assets_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/print/destruction_print.dart';
+import 'package:imdad/core/print/document_pdf.dart';
+import 'package:imdad/core/print/voucher_print.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/asset_register_repo.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/destructions_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/domain/asset_register.dart';
+import 'package:imdad/domain/assets.dart';
+import 'package:imdad/domain/destruction.dart';
+
+/// محضر الإتلاف، والأصول الثابتة أصنافًا مخزنية بعُهدها لدى الوحدات والمطابخ والأفران.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo moves;
+  late CatalogRepo catalog;
+  late DestructionsRepo destructions;
+  late AssetRegisterRepo register;
+  const wh = 'المخزن الرئيسي';
+  const today = '2026-10-20';
+
+  DocLineInput line(Item it, double qty, {String unit = 'قطعة', double factor = 1}) =>
+      DocLineInput(itemId: it.id, itemCode: it.code, itemName: it.name, unitName: unit, factor: factor, qty: qty);
+
+  Future<Item> item(String id, String name, {bool asset = false}) async {
+    await catalog.saveItem(
+      id: id,
+      code: id.toUpperCase(),
+      name: name,
+      baseUnit: 'قطعة',
+      isAsset: asset ? true : null,
+      assetType: asset ? AssetType.kitchen : null,
+      lifespanMonths: asset ? 60 : null,
+      unitValue: asset ? 250 : null,
+    );
+    return (await (db.select(db.items)..where((t) => t.id.equals(id))).getSingle());
+  }
+
+  Future<void> receive(Item it, double qty) async {
+    final r = await moves.saveReceipt(warehouse: wh, supplier: 'المورد', date: '2026-10-01', lines: [line(it, qty)], invoiceNo: 'INV-1');
+    expect(r.ok, isTrue, reason: r.error);
+  }
+
+  const committee = [
+    CommitteeMember(name: 'أحمد', rank: 'نقيب', role: 'رئيس اللجنة'),
+    CommitteeMember(name: 'سالم', rank: 'ملازم', role: 'عضو'),
+  ];
+
+  setUp(() async {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    moves = MovementsRepo(db);
+    catalog = CatalogRepo(db);
+    destructions = DestructionsRepo(db);
+    register = AssetRegisterRepo(db);
+    await catalog.quickAddWarehouse(wh);
+  });
+  tearDown(() => db.close());
+
+  group('محضر الإتلاف', () {
+    test('المسودة لا تمسّ الرصيد، والاعتماد يخصم، والإلغاء يعيد', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 100);
+      final ref = await destructions.nextRef();
+      expect(ref, startsWith('إت-'));
+
+      final id = await destructions.save(refNo: ref, date: today, warehouse: wh, lines: [line(rice, 30)], reason: 'انتهاء الصلاحية');
+      expect(await moves.balanceOf('rice', warehouse: wh), 100, reason: 'المسودة لا تمسّ الرصيد');
+
+      await destructions.save(
+          id: id, refNo: ref, date: today, warehouse: wh, lines: [line(rice, 30)], reason: 'انتهاء الصلاحية', committee: committee, approve: true);
+      expect(await moves.balanceOf('rice', warehouse: wh), 70);
+      final doc = (await destructions.byId(id))!;
+      expect((doc.head.status, doc.lines.single.baseQty, doc.lines.single.status), (DestructionStatus.completed, -30, 'COMPLETED'));
+
+      // المعتمد لا يُعدَّل؛ يُلغى فتعود الكمية.
+      await expectLater(
+          () => destructions.save(id: id, refNo: ref, date: today, warehouse: wh, lines: [line(rice, 1)], committee: committee, reason: 'x', approve: true),
+          throwsA(isA<DestructionBlocked>()));
+      await expectLater(() => destructions.cancel(id, reason: ''), throwsA(isA<DestructionBlocked>()));
+      await destructions.cancel(id, reason: 'خطأ في الكمية');
+      expect(await moves.balanceOf('rice', warehouse: wh), 100);
+      expect((await destructions.byId(id))!.head.status, DestructionStatus.cancelled);
+    });
+
+    test('لا يُعتمد بلا سببٍ ولجنة، ولا فوق الرصيد، ولا بتاريخٍ قادم', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 10);
+      Future<void> approve({String reason = 'تلف', List<CommitteeMember> c = committee, double qty = 5, String date = today}) =>
+          destructions.save(refNo: '', date: date, warehouse: wh, lines: [line(rice, qty)], reason: reason, committee: c, approve: true);
+      await expectLater(() => approve(reason: ''), throwsA(isA<DestructionBlocked>()));
+      await expectLater(() => approve(c: const [CommitteeMember(name: 'أحمد')]), throwsA(isA<DestructionBlocked>()));
+      await expectLater(() => approve(qty: 11), throwsA(predicate((e) => e is DestructionBlocked && e.message.contains('لا يكفي'))));
+      await expectLater(() => approve(date: '2999-01-01'), throwsA(isA<DestructionBlocked>()));
+      expect(await moves.balanceOf('rice', warehouse: wh), 10);
+      await approve();
+      expect(await moves.balanceOf('rice', warehouse: wh), 5);
+    });
+
+    test('المحضر يُطبع رسميًّا بلجنته وأصنافه', () async {
+      final pot = await item('pot', 'قدر طبخ 750 لتر', asset: true);
+      await receive(pot, 4);
+      final id = await destructions.save(
+          refNo: '', date: today, warehouse: wh, lines: [line(pot, 1)], reason: 'عطب غير قابل للإصلاح', method: 'التكسير والتقطيع', committee: committee, approve: true);
+      final doc = (await destructions.byId(id))!;
+      final pd = DestructionPrint.docOf(doc, items: {pot.id: pot});
+      expect(pd.title, 'محضر إتلاف');
+      expect(pd.signatureLines.first, 'رئيس اللجنة\nنقيب أحمد');
+      expect(pd.sections.last.rows.single[3], 'أصل ثابت');
+      expect(pd.sections.first.note, contains('التكسير والتقطيع'));
+      final bytes = await DocumentPdf.build(doc: pd);
+      expect(String.fromCharCodes(bytes.take(5)), '%PDF-');
+    });
+  });
+
+  group('الأصول الثابتة', () {
+    test('توريدٌ ثم صرفٌ لمطبخٍ باسم المستلم ولوحدة، ومرتجعٌ وإتلاف — كلها من السندات', () async {
+      final pot = await item('pot', 'قدر طبخ 750 لتر', asset: true);
+      await item('rice', 'أرز');
+      final kitchen = await catalog.saveFacility(name: 'مطبخ الثنية', fType: 'KITCHEN', warehouse: wh);
+      final unit = await catalog.saveUnit(code: 'U1', name: 'معسكر 23');
+      await receive(pot, 10);
+
+      var r = await moves.saveIssue(
+          warehouse: wh, recipientDisplay: 'مطبخ الثنية (مطبخ)', date: '2026-10-02', lines: [line(pot, 3)], targetType: 1, facilityId: kitchen, receiverName: 'رقيب علي');
+      expect(r.ok, isTrue, reason: r.error);
+      r = await moves.saveIssue(warehouse: wh, recipientDisplay: 'U1 — معسكر 23', date: '2026-10-03', lines: [line(pot, 2)], targetType: 0, unitId: unit);
+      expect(r.ok, isTrue, reason: r.error);
+      r = await moves.saveReturn(warehouse: wh, party: 'معسكر 23', date: '2026-10-04', lines: [line(pot, 1)], beneficiaryUnitId: unit, beneficiaryUnitName: 'معسكر 23');
+      expect(r.ok, isTrue, reason: r.error);
+      await destructions.save(refNo: '', date: today, warehouse: wh, lines: [line(pot, 1)], reason: 'عطب', committee: committee, approve: true);
+
+      final reg = await register.load();
+      expect(reg.items.map((e) => e.item.id), ['pot'], reason: 'الأرز صنفٌ مخزني لا أصل');
+      final row = reg.items.single;
+      // 10 − 3 − 2 + 1 − 1 = 5 في المستودع، و3 + (2 − 1) = 4 في العهد، و1 متلف.
+      expect((row.inStock, row.inCustody, row.destroyed, row.total), (5, 4, 1, 9));
+      expect(row.value, 9 * 250);
+      expect(row.firstDate, '2026-10-01');
+
+      final byHolder = {for (final h in reg.holdings) h.holderName: h};
+      expect(byHolder['مطبخ الثنية (مطبخ)']!.holderKind, AssetHolderKind.facility);
+      expect(byHolder['مطبخ الثنية (مطبخ)']!.qty, 3);
+      expect(byHolder['مطبخ الثنية (مطبخ)']!.receivers, {'رقيب علي'});
+      expect((byHolder['معسكر 23']!.holderKind, byHolder['معسكر 23']!.qty), (AssetHolderKind.unit, 1));
+
+      final kinds = [for (final m in await register.moves(itemId: 'pot')) m.kind];
+      expect(kinds.toSet(), {'توريد', 'صرف', 'مرتجع من جهة', 'إتلاف'});
+    });
+
+    test('المرتجع بلا معرّف الجهة يُنسب إليها باسمها', () {
+      final h = assetHoldings(const [
+        AssetCustodyMove(itemId: 'p', holderKind: AssetHolderKind.facility, holderId: 'f1', holderName: 'فرن 1', baseQty: 4, date: '2026-10-01'),
+        AssetCustodyMove(itemId: 'p', holderKind: AssetHolderKind.other, holderName: 'فرن 1', baseQty: -4, date: '2026-10-05'),
+      ]);
+      expect(h, isEmpty);
+    });
+
+    test('بيانات الأصل في بطاقة الصنف تبقى لمن يحفظ الصنف ولا يعرفها', () async {
+      final pot = await item('pot', 'قدر', asset: true);
+      // حفظٌ من مسارٍ لا يعرف الأصول (استيراد/إضافة سريعة) لا يُسقط الصفة.
+      await catalog.saveItem(id: pot.id, code: pot.code, name: 'قدر كبير', baseUnit: 'قطعة');
+      final again = await (db.select(db.items)..where((t) => t.id.equals('pot'))).getSingle();
+      expect((again.isAsset, again.assetType, again.lifespanMonths, again.unitValue), (true, AssetType.kitchen, 60, 250));
+      await register.markAsset('pot', isAsset: false);
+      expect((await register.assetItems()), isEmpty);
+    });
+
+    test('أنواع الأصول: المضمَّنة ومنها الأدوات المكتبية، والمضافة تُحفظ وتُحذف', () async {
+      expect(AssetType.label(AssetType.office), 'أدوات مكتبية');
+      await register.addType('أجهزة اتصال');
+      await register.addType('أجهزة اتصال');
+      await register.addType('أدوات مكتبية'); // تسميةُ نوعٍ مضمَّن لا تُكرَّر
+      expect(await register.customTypes(), ['أجهزة اتصال']);
+      expect(await register.allTypes(), containsAllInOrder([...AssetType.all, 'أجهزة اتصال']));
+      expect(AssetType.label('أجهزة اتصال'), 'أجهزة اتصال');
+      await register.removeType('أجهزة اتصال');
+      expect(await register.customTypes(), isEmpty);
+    });
+  });
+
+  test('اسم المستلم يُحفظ في سند الصرف ويُطبع', () async {
+    final rice = await item('rice', 'أرز');
+    await receive(rice, 5);
+    await moves.saveIssue(warehouse: wh, recipientDisplay: 'جهة', date: '2026-10-02', lines: [line(rice, 1)], targetType: 2, receiverName: ' رقيب علي ');
+    expect((await db.select(db.issues).getSingle()).receiverName, 'رقيب علي');
+    final bytes = await VoucherPrint.render(
+      db,
+      const VoucherData(title: 'أمر صرف', refNo: 'ص-1', date: '2026-10-02', warehouse: wh, kind: VoucherKind.issue, party: 'جهة', receiver: 'رقيب علي',
+          saved: true, lines: [VoucherLine(itemName: 'أرز', unitName: 'قطعة', qty: 1)]),
+    );
+    expect(String.fromCharCodes(bytes.take(5)), '%PDF-');
+  });
+}
+// ==================== END FILE: test/destruction_assets_test.dart ====================

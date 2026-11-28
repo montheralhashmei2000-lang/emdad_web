@@ -1,5 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -19,6 +26,7 @@ import { NativeDatabase, Value } from '../../../data/db/sqlite_driver';
 import { CatalogRepo, ItemUnit } from '../../../data/repos/catalog_repo';
 import { SettingsRepo } from '../../../data/repos/settings_repo';
 import { ImdRvRow } from '../doc_kit';
+import { OpeningScreen } from '../opening_screen';
 import { ReceiveScreen } from '../receive_screen';
 
 /// جداول إدخال الأصناف — النمط المدمج.
@@ -151,14 +159,50 @@ describe('compact_entry_test', () => {
   });
 
   describe('الأرصدة الافتتاحية', () => {
-    // MISSING: lib/features/inventory/opening_screen.dart
-    it.skip('عمود وحدة الصنف بين الحالة والرصيد', () => {
-      // تعتمد على OpeningScreen (المرحلة 11).
+    it('عمود وحدة الصنف بين الحالة والرصيد', async () => {
+      await seed();
+      const { container } = show(<OpeningScreen />);
+      await waitFor(() => {
+        expect(
+          container.querySelectorAll('thead th').length,
+        ).toBeGreaterThan(0);
+      });
+
+      const titles = Array.from(container.querySelectorAll('thead th')).map(
+        (th) => (th.textContent ?? '').trim(),
+      );
+      expect(titles).toContain('وحدة الصنف');
+      expect(titles.indexOf('وحدة الصنف')).toBeGreaterThan(
+        titles.indexOf('الحالة'),
+      );
+      expect(titles.indexOf('وحدة الصنف')).toBeLessThan(
+        titles.indexOf('الرصيد الافتتاحي'),
+      );
     });
 
-    // MISSING: lib/features/inventory/opening_screen.dart
-    it.skip('الوحدات المعرَّفة كلها معروضة للاختيار', () => {
-      // تعتمد على OpeningScreen (المرحلة 11).
+    it('الوحدات المعرَّفة كلها معروضة للاختيار', async () => {
+      await seed();
+      const { container } = show(<OpeningScreen />);
+      await waitFor(() => {
+        expect(
+          container.querySelectorAll('[role="button"][aria-haspopup="dialog"]')
+            .length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      const selects = container.querySelectorAll(
+        '[role="button"][aria-haspopup="dialog"]',
+      );
+      fireEvent.click(selects[selects.length - 1]);
+
+      const dialog = await screen.findByRole('dialog');
+      const names = within(dialog)
+        .getAllByRole('button')
+        .filter((btn) => btn.getAttribute('aria-label') !== 'إغلاق')
+        .map((btn) => (btn.textContent ?? '').trim());
+      expect(names, 'من يعدّ أكياسًا يكتب بالأكياس').toEqual(
+        expect.arrayContaining(['كجم', 'كيس']),
+      );
     });
   });
 

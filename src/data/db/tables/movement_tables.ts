@@ -432,6 +432,40 @@ export class DestructionsTable extends DriftTable<Destruction> {
   }
 }
 
+export interface DestructionsCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  refNo?: CompanionInput<string>;
+  date?: CompanionInput<string>;
+  warehouse?: CompanionInput<string>;
+  reason?: CompanionInput<string>;
+  method?: CompanionInput<string>;
+  place?: CompanionInput<string>;
+  committee?: CompanionInput<string>;
+  orderRef?: CompanionInput<string>;
+  status?: CompanionInput<string>;
+  notes?: CompanionInput<string>;
+  approvedBy?: CompanionInput<string>;
+  cancelReason?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+}
+
+export interface DestructionsCompanionInsert extends DestructionsCompanionFields {
+  id: CompanionInput<string>;
+}
+
+export function DestructionsCompanion(
+  data: DestructionsCompanionFields,
+): DestructionsCompanionFields {
+  return data;
+}
+
+DestructionsCompanion.insert = function insert(
+  data: DestructionsCompanionInsert,
+): DestructionsCompanionInsert {
+  return data;
+};
+
 /// تسويات الجرد
 export interface Adjustment extends MovementRowFields {
   readonly sessionId: string;

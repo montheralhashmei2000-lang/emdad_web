@@ -50,7 +50,6 @@ import {
   BalancesScreen,
   CablesScreen,
   DashboardScreen,
-  DestructionScreen,
   ElectronicArchiveScreen,
   FuelAllocationsScreen,
   FuelConsumptionScreen,
@@ -73,19 +72,15 @@ import {
   LinkFinancesScreen,
   MealDispatchScreen,
   MealPlanScreen,
-  OpeningScreen,
-  PendingScreen,
   PersonnelStrengthScreen,
   RationOrderScreen,
   RatiosScreen,
   ReportsCenterScreen,
-  ReturnsScreen,
   SettingsScreen,
   showSearchModal,
   StockAlertsScreen,
   StocktakeScreen,
   StrengthScreen,
-  TransferScreen,
 } from './pending_screens_stubs';
 import { AssetsScreen } from '../catalog/assets_screen';
 import { ItemsScreen } from '../catalog/items_screen';
@@ -93,8 +88,13 @@ import { KitchensScreen } from '../catalog/kitchens_screen';
 import { SuppliersScreen } from '../catalog/suppliers_screen';
 import { UnitsScreen } from '../catalog/units_screen';
 import { WarehousesScreen } from '../catalog/warehouses_screen';
+import { DestructionScreen } from '../inventory/destruction_screen';
 import { IssueScreen } from '../inventory/issue_screen';
+import { OpeningScreen } from '../inventory/opening_screen';
+import { PendingScreen } from '../inventory/pending_screen';
 import { ReceiveScreen } from '../inventory/receive_screen';
+import { ReturnsScreen } from '../inventory/returns_screen';
+import { TransferScreen } from '../inventory/transfer_screen';
 import { HomeShellBottomNav } from './shell/home_shell_bottom_nav';
 import {
   homeShellMenu,

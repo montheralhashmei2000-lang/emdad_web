@@ -1,11 +1,22 @@
 // MISSING: lib/data/repos/ration_repo.dart (المرحلة 13)
 // بديل صوري أدنى لمستودع الطلبيات وجهات الاعتمادات دون اختراع منطق.
 
-import type { AppDatabase, RationOrder, SupplyAuthority } from '../db/app_database';
+import type {
+  AppDatabase,
+  RationOrder,
+  RationOrderLine,
+  SupplyAuthority,
+} from '../db/app_database';
 
 export interface RationOpResult {
   readonly ok: boolean;
   readonly error: string;
+}
+
+// MISSING: lib/data/repos/ration_repo.dart
+export interface RationOrderFull {
+  readonly order: RationOrder;
+  readonly lines: readonly RationOrderLine[];
 }
 
 export class RationRepo {
@@ -23,6 +34,23 @@ export class RationRepo {
   // MISSING: lib/data/repos/ration_repo.dart
   async orders(): Promise<RationOrder[]> {
     return [];
+  }
+
+  // MISSING: lib/data/repos/ration_repo.dart
+  async readyForTransfer(_warehouse: string): Promise<RationOrderFull[]> {
+    return [];
+  }
+
+  // MISSING: lib/data/repos/ration_repo.dart
+  async linkTransfer(
+    _orderId: string,
+    _options: {
+      readonly transferRef: string;
+      readonly date: string;
+      readonly actor: string;
+    },
+  ): Promise<RationOpResult> {
+    return { ok: false, error: '// MISSING: lib/data/repos/ration_repo.dart' };
   }
 
   // MISSING: lib/data/repos/ration_repo.dart

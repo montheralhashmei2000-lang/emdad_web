@@ -1,0 +1,3908 @@
+// المرحلة 11 — التحويل والمرتجعات والأرصدة الافتتاحية والإتلاف والأوامر المعلقة — الشيفرة المصدرية (Dart)
+// عدد الملفات: 7
+// فهرس الملفات:
+//   - lib/features/inventory/transfer_screen.dart (1292 سطر)
+//   - lib/features/inventory/returns_screen.dart (946 سطر)
+//   - lib/features/inventory/opening_screen.dart (489 سطر)
+//   - lib/features/inventory/destruction_screen.dart (617 سطر)
+//   - lib/features/inventory/pending_screen.dart (182 سطر)
+//   - lib/domain/destruction.dart (149 سطر)
+//   - lib/data/repos/destructions_repo.dart (208 سطر)
+
+
+// ==================== FILE: lib/features/inventory/transfer_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/print/voucher_print.dart';
+import '../../core/print/voucher_print_dialog.dart';
+import '../../domain/voucher_context.dart';
+import '../../domain/voucher_copies.dart';
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_icon.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/repos/documents_repo.dart';
+import '../documents/doc_log_view.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/audit_repo.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/daily_repo.dart';
+import '../../data/repos/ration_repo.dart';
+import '../../data/repos/movements_repo.dart';
+import '../../domain/line_consolidation.dart';
+import '../../domain/entitlement_groups.dart';
+import '../../domain/entitlements.dart' as ent;
+import '../../domain/strength.dart';
+import '../../domain/entitlement_source.dart';
+import '../../domain/cylinders.dart';
+import 'doc_kit.dart';
+import '../../domain/cylinders.dart' show CylAction;
+
+/// التحويل المخزني — نقل مطابق لـ `renderTransfer()`: إرسال تحويل جديد (مع الاحتساب التلقائي
+/// بالاستحقاقات لمعسكر مستفيد)، بانتظار الاستلام (تأكيد أو رفض بسبب)، وسجل التحويلات.
+class TransferScreen extends StatefulWidget {
+  const TransferScreen({super.key});
+
+  @override
+  State<TransferScreen> createState() => _TransferScreenState();
+}
+
+class _Row {
+  _Row({this.itemId = '', this.unit = '', double? qty, this.noAuto = false, this.cy = CylAction.transferFull})
+      : qty = TextEditingController(text: qty == null ? '' : _num(qty));
+  String itemId;
+  String unit;
+  final TextEditingController qty;
+
+  /// حالة الأسطوانات المحوَّلة (للأصناف القابلة للتعبئة).
+  String cy;
+  bool noAuto;
+  final key = UniqueKey();
+}
+
+String _num(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+class _TransferScreenState extends State<TransferScreen> {
+
+  /// التجميع التلقائي وإعادة التوزيع على الوحدات (انظر [consolidateLines]).
+  /// يُستدعى عند مغادرة حقل الكمية وعند إضافة سطر جديد.
+  void _autoConsolidate() {
+    final complete = <_Row>[];
+    final pending = <_Row>[];
+    for (final r in _rows) {
+      final it = _item(r.itemId);
+      final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+      if (it == null || r.unit.isEmpty || qty <= 0) {
+        pending.add(r);
+      } else {
+        complete.add(r);
+      }
+    }
+    if (complete.length < 2) return;
+
+    final consolidated = consolidateLines([
+      for (final r in complete)
+        LineQty(
+          // الممتلئة والفارغة لا تُدمجان في سطر واحد.
+          groupKey: '${r.itemId}|${_item(r.itemId)!.isRefillable ? r.cy : ''}',
+          unitName: r.unit,
+          factor: _catalog.factorOf(_item(r.itemId)!, r.unit),
+          qty: double.parse(r.qty.text.trim()),
+        ),
+    ]);
+
+    final before = [
+      for (final r in complete) '${r.itemId}|${_item(r.itemId)!.isRefillable ? r.cy : ''}|${r.unit}|${r.qty.text.trim()}'
+    ];
+    final after = [for (final l in consolidated) '${l.groupKey}|${l.unitName}|${_num(l.qty)}'];
+    if (before.join('§') == after.join('§')) return;
+
+    setState(() {
+      for (final r in complete) {
+        r.qty.dispose();
+      }
+      _rows
+        ..clear()
+        ..addAll([
+          for (final l in consolidated)
+            _Row(
+              itemId: l.groupKey.split('|')[0],
+              unit: l.unitName,
+              qty: l.qty,
+              noAuto: true,
+              cy: l.groupKey.split('|')[1].isEmpty ? CylAction.transferFull : l.groupKey.split('|')[1],
+            ),
+          ...pending,
+        ]);
+      if (_rows.isEmpty) _rows.add(_Row());
+    });
+  }
+
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+  late final MovementsRepo _moves = MovementsRepo(_db);
+
+  String _tab = 'form';
+
+  // TRF
+  List<Item> _items = const [];
+  List<Warehouse> _whs = const [];
+  List<BeneficiaryUnit> _units = const [];
+  Map<String, Entitlement> _ents = const {};
+
+  /// مجموعات الاستحقاق: صنف التفريدة الواحد وأصنافه في المخزن.
+  EntitlementGroups _groups = EntitlementGroups.none;
+
+  /// قوة ومدة آخر «احتساب تلقائي بالاستحقاقات» — تُحفظ مع التحويل وتُطبع في صدره.
+  /// صفر ⇒ تحويلٌ عادي. تُصفَّر بتفريغ النموذج.
+  double _entStrength = 0;
+  int _entDays = 1;
+
+  /// قوة التحويل بحسب الاستحقاق ومدته كما تُحفظ وتُطبع: ما في حقلَي «إجمالي
+  /// عدد الأفراد» و«مدة الإعاشة» متى اختير معسكرٌ مستفيد — لا آخر احتسابٍ
+  /// تلقائي وحده. كان الإذن لا يحمل بيانات الاستحقاق إلا بعد ضغط «احتساب»،
+  /// ويفقدها باستعادة المسودة (القوة لم تكن فيها). صفر ⇒ تحويلٌ عادي.
+  double get _docStrength {
+    if (_camp.isEmpty || _assetTransfer) return 0;
+    final typed = double.tryParse(_acHead.text.trim()) ?? 0;
+    return typed > 0 ? typed : _entStrength;
+  }
+
+  int get _docDays {
+    final typed = int.tryParse(_acDays.text.trim()) ?? 0;
+    return typed > 0 ? typed : (_entDays <= 0 ? 1 : _entDays);
+  }
+  StrengthCalculator? _calc;
+  Map<String, double> _fromBal = const {};
+  bool _ready = false;
+  bool _busy = false;
+
+  // النموذج
+  String _camp = '';
+  String _from = '';
+  String _to = '';
+  String _date = imdToday();
+  String _ref = '';
+  final _notes = TextEditingController();
+  final List<_Row> _rows = [];
+
+  // الاحتساب التلقائي
+  /// الطلبيات المعتمدة الجاهزة للتحويل من [_from] — ما يُسحب منه.
+  List<RationOrderFull> _readyOrders = const [];
+
+  /// الطلبية التي بُني منها هذا التحويل — تُربط بمرجعه عند الإرسال.
+  String _orderId = '';
+  String _orderRef = '';
+
+  /// مقارنة أصناف الطلبية بالمقرر — عرضٌ لا منع.
+  bool _matchEnt = false;
+
+  String _acDate = imdToday();
+  final _acHead = TextEditingController();
+  final _acDays = TextEditingController(text: '1');
+
+  // المعلقة والسجل
+  List<Transfer>? _pending;
+
+  // سندات معلّقة داخل الجلسة (تبويب «سند جديد»)
+  final List<ImdDocTab<Map<String, dynamic>>> _suspended = [];
+  int _tabSeq = 1;
+  int _activeTabId = 0;
+
+  ImdScreenActions? _screenActions;
+
+  @override
+  void initState() {
+    super.initState();
+    _form();
+    _screenActions = ImdScreenActions.maybeOf(context)
+      ?..register(
+        onSave: () {
+          if (!_busy) _send();
+        },
+        onPrint: () {
+          if (!_busy) _print();
+        },
+        onNewDoc: _openNewTab,
+        onRefresh: _refreshBal,
+      );
+  }
+
+  @override
+  void dispose() {
+    _screenActions?.clear();
+    for (final c in [_notes, _acHead, _acDays]) {
+      c.dispose();
+    }
+    for (final r in _rows) {
+      r.qty.dispose();
+    }
+    super.dispose();
+  }
+
+  void _switch(String t) {
+    setState(() => _tab = t);
+    if (t == 'form') _form();
+    if (t == 'pending') _loadPending();
+  }
+
+  /// لقطة بيانات سند التحويل الحالي — لتعليق السند في تبويبٍ جانبي.
+  Map<String, dynamic> _captureDocSnapshot() => {
+        'camp': _camp,
+        'from': _from,
+        'to': _to,
+        'date': _date,
+        'ref': _ref,
+        'notes': _notes.text,
+        'orderId': _orderId,
+        'orderRef': _orderRef,
+        'matchEnt': _matchEnt,
+        'acDate': _acDate,
+        'acHead': _acHead.text,
+        'acDays': _acDays.text,
+        'rows': [
+          for (final r in _rows) {'itemId': r.itemId, 'unit': r.unit, 'qty': r.qty.text, 'noAuto': r.noAuto, 'cy': r.cy},
+        ],
+      };
+
+  /// يكتب لقطةً محفوظةً من تبويبٍ معلّق رجوعًا إلى حقول النموذج.
+  void _applySnapshot(Map<String, dynamic> data) {
+    for (final r in _rows) {
+      r.qty.dispose();
+    }
+    setState(() {
+      _camp = '${data['camp'] ?? ''}';
+      _from = '${data['from'] ?? _from}';
+      _to = '${data['to'] ?? _to}';
+      _date = '${data['date'] ?? _date}';
+      _ref = '${data['ref'] ?? _ref}';
+      imdSetText(_notes, '${data['notes'] ?? ''}');
+      _orderId = '${data['orderId'] ?? ''}';
+      _orderRef = '${data['orderRef'] ?? ''}';
+      _matchEnt = data['matchEnt'] == true;
+      _acDate = '${data['acDate'] ?? _acDate}';
+      imdSetText(_acHead, '${data['acHead'] ?? ''}');
+      imdSetText(_acDays, '${data['acDays'] ?? '1'}');
+      final savedRows = data['rows'];
+      _rows
+        ..clear()
+        ..addAll(savedRows is List
+            ? [
+                for (final v in savedRows.whereType<Map>())
+                  _Row(
+                    itemId: '${v['itemId'] ?? ''}',
+                    unit: '${v['unit'] ?? ''}',
+                    qty: double.tryParse('${v['qty'] ?? ''}'),
+                    noAuto: v['noAuto'] == true,
+                    cy: '${v['cy'] ?? CylAction.transferFull}',
+                  ),
+              ]
+            : <_Row>[]);
+      if (_rows.isEmpty) _rows.add(_Row());
+    });
+    _refreshBal();
+    _loadReady();
+  }
+
+  // ─────────────────────── تبويبات السندات المعلّقة ───────────────────────
+  String _activeTabLabel() => _ref.isNotEmpty ? _ref : 'سند بلا رقم';
+
+  /// زر «سند جديد»: يعلّق السند الحالي في تبويبٍ جانبي ويفتح سندًا فارغًا.
+  void _openNewTab() {
+    final snap = _captureDocSnapshot();
+    setState(() {
+      _suspended.add(ImdDocTab<Map<String, dynamic>>(id: _activeTabId, label: _activeTabLabel(), snapshot: snap));
+      _activeTabId = _tabSeq++;
+      _tab = 'form';
+    });
+    _form();
+  }
+
+  void _switchDocTab(int id) {
+    if (id == _activeTabId) return;
+    final idx = _suspended.indexWhere((t) => t.id == id);
+    if (idx == -1) return;
+    final target = _suspended.removeAt(idx);
+    final current = ImdDocTab<Map<String, dynamic>>(id: _activeTabId, label: _activeTabLabel(), snapshot: _captureDocSnapshot());
+    setState(() {
+      _suspended
+        ..removeWhere((t) => t.id == target.id)
+        ..add(current);
+      _activeTabId = target.id;
+      _tab = 'form';
+    });
+    _applySnapshot(target.snapshot);
+  }
+
+  void _closeDocTab(int id) => setState(() => _suspended.removeWhere((t) => t.id == id));
+
+  /// `trfFetchAll()` + `trfForm()`
+  Future<void> _form() async {
+    final perm = Perm.of(context);
+    final items = await _catalog.items();
+    final whs = (await _catalog.warehouses())
+        .where((w) => perm.canWh(w.name))
+        .toList();
+    final units = await _catalog.units();
+    final ents = {for (final e in await DailyRepo(_db).entitlements()) e.itemId: e};
+    final groups = await DailyRepo(_db).entitlementGroups();
+    final calc = await DailyRepo(_db).calculator();
+    final ref = await _moves.nextRef('transfers', 'ح-');
+    if (!mounted) return;
+    setState(() {
+      _items = items;
+      _whs = whs;
+      _units = units;
+      _ents = ents;
+      _groups = groups;
+      _calc = calc;
+      _camp = '';
+      _from = whs.isNotEmpty ? whs.first.name : '';
+      _to = whs.length > 1 ? whs[1].name : (whs.isNotEmpty ? whs.first.name : '');
+      _date = imdToday();
+      _acDate = imdToday();
+      _acHead.clear();
+      imdSetText(_acDays, '1');
+      _ref = ref;
+      _entStrength = 0;
+      _entDays = 1;
+      _notes.clear();
+      for (final r in _rows) {
+        r.qty.dispose();
+      }
+      _rows
+        ..clear()
+        ..add(_Row());
+      _ready = true;
+    });
+    await _refreshBal();
+    await _loadReady();
+  }
+
+  Future<void> _refreshBal() async {
+    // بلا مستودع محدد: إجمالي مستودعات نطاق المستخدم من دفتر الحركات نفسه —
+    // لا عمود `items.qty` القديم الذي لا يعرف المستودعات ولا الحركات.
+    final b = await _moves.balances(warehouse: _from, scope: Perm.of(context).scope);
+    if (mounted) setState(() => _fromBal = b);
+  }
+
+  List<BeneficiaryUnit> get _camps => _units.where((u) => u.type == 'camp' || u.parentId.isEmpty).toList();
+
+  bool _feeds(Warehouse w, String campId) => w.feedsAllCamps || _catalog.campsOf(w).contains(campId);
+
+  /// `trfWhOptionsFor(campId)`
+  List<Warehouse> _whsForCamp(String campId) {
+    if (campId.isEmpty) return _whs;
+    final f = _whs.where((w) => _feeds(w, campId)).toList();
+    return f.isNotEmpty ? f : _whs;
+  }
+
+  Item? _item(String id) => _items.where((x) => x.id == id).firstOrNull;
+
+  /// أسماء المخازن الرئيسية — بها يُعرف نوع التحويل المطبوع.
+  Set<String> get _mainStores => {for (final w in _whs) if (w.isMain) w.name};
+
+  /// إذن تحويل **أصول ثابتة**: كل أصنافه أصول (بطاقة الصنف) — فلا احتساب
+  /// بالاستحقاقات ولا مطابقة بخطة الاستحقاق: تلك للإعاشة. يُعرف من الأصناف وحدها.
+  bool get _assetTransfer => VoucherData.isAssetVoucher(
+        [for (final r in _rows) r.itemId],
+        {for (final i in _items) if (i.isAsset) i.id},
+      );
+
+  void _onItem(_Row r, String id) {
+    final it = _item(id);
+    setState(() {
+      r.itemId = id;
+      final units = it == null ? const <ItemUnit>[] : _catalog.unitsOf(it);
+      r.unit = units.where((u) => u.isBase).firstOrNull?.name ?? (units.isNotEmpty ? units.first.name : '');
+      if (it != null && !r.noAuto && identical(_rows.last, r)) _rows.add(_Row());
+    });
+  }
+
+  /// `trfCollect()`
+  ({List<DocLineInput> rows, String err}) _collect() {
+    final rows = <DocLineInput>[];
+    for (final r in _rows) {
+      if (r.itemId.isEmpty) continue;
+      final it = _item(r.itemId);
+      if (it == null) continue;
+      final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+      if (qty <= 0) return (rows: rows, err: '✖ أدخل كمية صالحة للصنف ${it.name}');
+      rows.add(DocLineInput(
+        itemId: it.id,
+        itemCode: it.code,
+        itemName: it.name,
+        unitName: r.unit,
+        factor: _catalog.factorOf(it, r.unit),
+        qty: qty,
+        cylinderAction: it.isRefillable ? r.cy : '',
+      ));
+    }
+    return (rows: rows, err: '');
+  }
+
+  String _balError(List<DocLineInput> rows) {
+    final sum = <String, double>{};
+    for (final r in rows) {
+      sum[r.itemId] = (sum[r.itemId] ?? 0) + r.baseQty;
+    }
+    for (final e in sum.entries) {
+      final have = _fromBal[e.key] ?? 0;
+      if (e.value > have + 1e-9) return MovementsRepo.stockError(_item(e.key), _from, have, e.value);
+    }
+    return '';
+  }
+
+  /// `trfValidateLive()`
+  List<ImdCheck> _validate() {
+    final items = <ImdCheck>[];
+    if (_from.isEmpty || _to.isEmpty) items.add(const ImdCheck('warn', 'المستودعات غير مكتملة', 'حدّد المصدر والهدف قبل إرسال التحويل.'));
+    if (_from.isNotEmpty && _from == _to) items.add(const ImdCheck('err', 'تحويل غير منطقي', 'لا يمكن التحويل من وإلى نفس المستودع.'));
+    if (imdIsFuture(_date)) items.add(const ImdCheck('err', 'تاريخ غير صالح', 'تاريخ التحويل لا يمكن أن يكون في المستقبل.'));
+    final c = _collect();
+    if (c.err.isNotEmpty) items.add(ImdCheck('err', 'مشكلة في السطور', c.err.replaceFirst(RegExp(r'^✖\s*'), '')));
+    if (c.rows.isEmpty) items.add(const ImdCheck('warn', 'لا توجد أصناف بعد', 'أضف صنفًا واحدًا على الأقل قبل إرسال التحويل.'));
+    if (imdDuplicateCount(c.rows, (r) => '${r.itemId}|${r.unitName}') > 0) {
+      items.add(const ImdCheck('warn', 'أصناف مكررة', 'ادمج السطور المتشابهة أو راجعها بدقة.'));
+    }
+    final bal = _balError(c.rows);
+    if (bal.isNotEmpty) items.add(ImdCheck('err', 'الرصيد لا يكفي للتحويل', bal.replaceFirst(RegExp(r'^✖\s*'), '')));
+    if (c.rows.isNotEmpty) {
+      items.add(ImdCheck('ok', 'ملخص سريع',
+          'عدد السطور: ${nf(c.rows.length)} — إجمالي الكمية الأساسية: ${nf(c.rows.fold<double>(0, (a, b) => a + b.baseQty))}'));
+    }
+    return items;
+  }
+
+  /// `trfAutoCalcFromEntitlements()`
+  Future<void> _autoCalc() async {
+    if (_camp.isEmpty) return showImdToast(context, '✖ اختر المعسكر المستفيد أولًا');
+    final days = int.tryParse(_acDays.text.trim()) ?? 1;
+    final date = _acDate.isNotEmpty ? _acDate : _date;
+    var head = double.tryParse(_acHead.text.trim()) ?? 0;
+    if (head == 0) {
+      final camp = _calc?.campStrengthOn(_camp, date);
+      head = camp?.total ?? 0;
+      imdSetText(_acHead, _num(head));
+      if (head == 0) {
+        return showImdToast(context,
+            '✖ لا توجد تفريدة يومية لوحدات هذا المعسكر بهذا التاريخ — أدخل عدد الأفراد الإجمالي يدويًا في الحقل ثم أعد الاحتساب');
+      }
+      final found = camp?.source == StrengthSource.campRecord ? 1 : (camp?.unitsCounted ?? 0);
+      final of = camp?.source == StrengthSource.campRecord ? 1 : _units.where((u) => u.parentId == _camp).length;
+      showImdToast(context, 'ℹ تم جلب ${nf(head)} فردًا تلقائيًا من التفريدة اليومية ($found/$of وحدة لها تفريدة بهذا التاريخ)');
+    }
+    final entries = _ents.values.where((e) => e.qtyPerPerson > 0).toList();
+    if (entries.isEmpty && _groups.groups.every((g) => g.monthlyPerPerson <= 0)) {
+      return showImdToast(context, '✖ لا توجد استحقاقات مقررة بعد — اضبطها من شاشة «الاستحقاقات والمقررات»');
+    }
+    // `entMeasureQty(e,it)/30` — المقرر الشهري بوحدة القياس المختارة، ومستحق كل
+    // مجموعة استحقاق موزَّعًا على أصنافها برصيد المستودع المصدر.
+    final fill = EntitlementFill.compute(
+      entitlements: [
+        for (final e in entries)
+          ent.Entitlement(
+            itemId: e.itemId,
+            qtyPerPerson: e.qtyPerPerson,
+            measureUnitName: e.measureUnitName,
+            measureFactor: e.measureFactor,
+          ),
+      ],
+      groups: _groups,
+      strength: head,
+      days: days,
+      stock: _fromBal,
+      exists: (id) {
+        final it = _item(id);
+        return it != null && !it.isAsset;
+      },
+    );
+    var added = 0;
+    setState(() {
+      for (final r in _rows) {
+        r.qty.dispose();
+      }
+      _rows.clear();
+      for (final l in fill.lines) {
+        final it = _item(l.itemId);
+        if (it == null) continue;
+        final uName = l.unitName.isNotEmpty ? l.unitName : it.baseUnit;
+        _rows.add(_Row(itemId: it.id, unit: uName, qty: l.qty, noAuto: true));
+        added++;
+      }
+      if (_rows.isEmpty) _rows.add(_Row());
+      _entStrength = head;
+      _entDays = days <= 0 ? 1 : days;
+    });
+    if (mounted) {
+      final short = fill.shortages;
+      showImdToast(
+        context,
+        short.isEmpty
+            ? '✔ تم احتساب ${nf(added)} صنفًا تلقائيًا بناءً على الاستحقاقات — راجع الكميات قبل الإرسال'
+            : '⚠ احتُسب ${nf(added)} صنفًا — رصيد «$_from» لا يغطي: ${short.join('؛ ')}',
+        error: short.isNotEmpty,
+      );
+    }
+  }
+
+  /// `trfSend()`
+  /// يقرأ الطلبيات المعتمدة التي ينتظر أصحابها تحويلها من هذا المستودع.
+  Future<void> _loadReady() async {
+    final wh = _from;
+    if (wh.isEmpty) {
+      if (mounted) setState(() => _readyOrders = const []);
+      return;
+    }
+    final rows = await RationRepo(_db).readyForTransfer(wh);
+    if (!mounted || _from != wh) return;
+    setState(() => _readyOrders = rows);
+  }
+
+  /// يسحب أصناف الطلبية وكمياتها المعتمدة إلى سطور التحويل.
+  ///
+  /// الكميات المسحوبة هي **المعتمدة** لا المطلوبة: ما أذن به ركن الإمداد هو
+  /// ما يُحوَّل. وتبقى قابلة للتعديل هنا، لأن الرصيد وقت التنفيذ قد يقلّ عمّا
+  /// كان وقت الاعتماد — ومن يوقّع على الحركة هو من يملك البضاعة.
+  void _pullFrom(RationOrderFull full) {
+    final approved = full.lines.where((l) => l.approvedQty > 0).toList();
+    if (approved.isEmpty) {
+      showImdToast(context, '✖ لا سطر معتمَد بكمية في هذه الطلبية');
+      return;
+    }
+    setState(() {
+      for (final r in _rows) {
+        r.qty.dispose();
+      }
+      _rows.clear();
+      for (final l in approved) {
+        final it = _item(l.itemId);
+        if (it == null) continue;
+        _rows.add(_Row(
+          itemId: l.itemId,
+          unit: l.unitName.isEmpty ? it.baseUnit : l.unitName,
+          qty: l.approvedQty,
+          noAuto: true,
+        ));
+      }
+      if (_rows.isEmpty) _rows.add(_Row());
+      _to = full.order.requestingWarehouse;
+      _orderId = full.order.id;
+      _orderRef = full.order.refNo;
+    });
+    showImdToast(
+      context,
+      '✔ سُحب ${nf(approved.length)} صنفًا من الطلبية ${full.order.refNo} — '
+      'راجع الكميات قبل الإرسال',
+    );
+  }
+
+  /// المستحق الشهري للفرد من الصنف، أو `null` إن كان خارج المقرر.
+  /// مقرر الصنف للفرد/شهر للعرض — والعضو في مجموعة يُعرض بمقرر مجموعته.
+  String? _scaleOf(String itemId) {
+    final g = _groups.groupOf(itemId);
+    if (g != null) return g.monthlyPerPerson <= 0 ? null : '${nf(g.monthlyPerPerson)} ${g.unitName} (${g.name})';
+    final e = _ents[itemId];
+    if (e == null || e.qtyPerPerson <= 0) return null;
+    return nf(e.qtyPerPerson);
+  }
+
+  /// بطاقة السحب من طلبية — لا تظهر إلا إن كان هناك ما يُسحب.
+  Widget _pullCard(bool mobile) {
+    final outOfPlan = <String>[];
+    if (_matchEnt && _orderId.isNotEmpty) {
+      for (final r in _rows) {
+        if (r.itemId.isEmpty) continue;
+        if (_scaleOf(r.itemId) == null) {
+          outOfPlan.add(_item(r.itemId)?.name ?? r.itemId);
+        }
+      }
+    }
+    return ImdICard(
+      title: 'سحب من طلبية معتمدة',
+      icon: 'clipboard',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const ImdPrintTip(
+            'الطلبية طلبٌ لا حركة — والتحويل هو ما يحرّك الرصيد. اختر طلبية '
+            'أذن بها ركن الإمداد فتُملأ أصنافها وكمياتها المعتمدة هنا، ثم '
+            'راجعها وأرسلها. وعند الإرسال تُربط الطلبية بمرجع هذا التحويل.'),
+        const SizedBox(height: 10),
+        if (_readyOrders.isEmpty)
+          const ImdEmptyBox('لا طلبيات معتمدة بانتظار التحويل من هذا المستودع')
+        else
+          ImdRbar(bottom: 0, children: [
+            for (final f in _readyOrders)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: ImdButton.outline(
+                  label: '${f.order.refNo} → ${f.order.requestingWarehouse} '
+                      '(${nf(f.lines.where((l) => l.approvedQty > 0).length)} صنف)',
+                  icon: 'download',
+                  small: true,
+                  onPressed: () => _pullFrom(f),
+                ),
+              ),
+          ]),
+        if (_orderId.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          ImdChipsRow(children: [
+            ImdChip('مبنيّ على الطلبية $_orderRef', tone: ImdTone.info),
+            if (outOfPlan.isNotEmpty && !_assetTransfer)
+              ImdChip('خارج المقرر: ${outOfPlan.length}', tone: ImdTone.pend),
+          ]),
+          const SizedBox(height: 8),
+          if (!_assetTransfer)
+            ImdCheckbox(
+              value: _matchEnt,
+              label: 'مطابقة الأصناف بخطة الاستحقاق (عرضٌ لا منع)',
+              onChanged: (v) => setState(() => _matchEnt = v),
+            ),
+          if (_matchEnt && !_assetTransfer) ...[
+            const SizedBox(height: 8),
+            ImdTable(
+              empty: 'لا سطور',
+              columns: const [
+                ImdCol('الصنف'),
+                ImdCol('كمية التحويل', numeric: true),
+                ImdCol('المقرر للفرد/شهر', numeric: true),
+                ImdCol('المطابقة'),
+              ],
+              pageSize: 50,
+              rows: [
+                for (final r in _rows)
+                  if (r.itemId.isNotEmpty)
+                    [
+                      Text(_item(r.itemId)?.name ?? r.itemId),
+                      Text(nf(double.tryParse(r.qty.text.trim()) ?? 0)),
+                      Text(_scaleOf(r.itemId) ?? '—'),
+                      _scaleOf(r.itemId) == null
+                          ? const ImdChip('خارج المقرر', tone: ImdTone.pend)
+                          : const ImdChip('ضمن المقرر', tone: ImdTone.ok),
+                    ],
+              ],
+            ),
+            const SizedBox(height: 6),
+            const ImdPrintTip(
+                'الأصناف خارج المقرر ليست خطأً بالضرورة — قد تكون طلبًا '
+                'استثنائيًّا. لكنها تُعلَّم لتُراجَع قبل الإرسال.'),
+          ],
+        ],
+      ]),
+    );
+  }
+
+  Future<void> _send() async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'transfer', 'create')) return;
+    for (final wh in [_from, _to]) {
+      if (wh.isNotEmpty && !perm.canWh(wh)) return showImdToast(context, Perm.scopeBlock(wh));
+      final frozen = await _moves.frozenMessage(wh);
+      if (!mounted) return;
+      if (frozen != null) return showImdToast(context, frozen);
+    }
+    if (_from.isEmpty || _to.isEmpty) return showImdToast(context, '✖ اختر المستودعين');
+    if (_date.isEmpty) return showImdToast(context, '✖ اختر تاريخ التحويل');
+    if (imdIsFuture(_date)) return showImdToast(context, '✖ تاريخ التحويل لا يمكن أن يكون في المستقبل');
+    if (_ref.isEmpty) return showImdToast(context, '✖ المرجع غير جاهز — أعد فتح الشاشة');
+    if (_from == _to) return showImdToast(context, '✖ لا يمكن التحويل لنفس المستودع');
+    final c = _collect();
+    if (c.err.isNotEmpty) return showImdToast(context, c.err);
+    if (c.rows.isEmpty) return showImdToast(context, '✖ أضف صنفًا واحدًا على الأقل');
+    final bal = _balError(c.rows);
+    if (bal.isNotEmpty) return showImdToast(context, bal);
+    // لقطة الإذن قبل تفريغ النموذج: بعد الإرسال تُعرض طباعته محفوظًا بنسخه.
+    final snapshot = _snapshot();
+    var sent = false;
+    setState(() => _busy = true);
+    try {
+      if (await _moves.hasRefConflict('transfers', _ref, 'REJECTED')) {
+        if (mounted) showImdToast(context, '✖ يوجد تحويل سابق بنفس المرجع — استخدم مرجعًا مختلفًا');
+        return;
+      }
+      if (!mounted) return;
+      final ok = await imdConfirm(
+        context,
+        'إرسال أمر التحويل من «$_from» إلى «$_to»؟\nسيبقى معلقًا حتى يؤكد استلامه أمين المستودع الهدف.',
+      );
+      if (!ok || !mounted) return;
+      final camp = _camps.where((x) => x.id == _camp).firstOrNull;
+      final actor = context.read<AuthService>().currentUser;
+      final res = await _moves.saveTransfer(
+        fromWarehouse: _from,
+        toWarehouse: _to,
+        date: _date,
+        lines: c.rows,
+        campId: _camp,
+        campName: camp?.name ?? '',
+        strength: _docStrength,
+        durationDays: _docStrength > 0 ? _docDays : 1,
+        refNo: _ref,
+        notes: _notes.text.trim(),
+        createdBy: actor?.email ?? '',
+        actor: actor,
+        // الطلبية تُربط بمرجع التحويل في معاملة الحفظ نفسها (M-10): التنفيذ يقع
+        // مع الحركة لا قبلها ولا بعدها، فلا طلبيةٌ منفَّذة بلا سند ولا العكس.
+        linked: _orderId.isEmpty
+            ? null
+            : (ref) async {
+                final link = await RationRepo(_db).linkTransfer(
+                  _orderId,
+                  transferRef: ref,
+                  date: _date,
+                  actor: actor?.email ?? '',
+                );
+                return link.ok ? null : link.error;
+              },
+      );
+      if (!mounted) return;
+      if (!res.ok) return showImdToast(context, res.error);
+      _orderId = '';
+      _orderRef = '';
+      if (!mounted) return;
+      showImdToast(context, '📤 أُرسل أمر التحويل — بانتظار تأكيد الاستلام من «$_to»');
+      sent = true;
+      await _form();
+      await _loadReady();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    // بعد الإرسال: الإذن المحفوظ بنسخ المستودع المصدر والهدف والسائق (أو بعضها).
+    // ومن لا يملك الطباعة لا يُسأل.
+    if (sent && snapshot != null && mounted && Perm.of(context).has('transfer', 'print')) {
+      final options = await askVoucherPrint(context, _db, VoucherKind.transfer, afterSave: true);
+      if (options != null && mounted) {
+        await _printSnapshot(snapshot, options, saved: true, status: 'PENDING');
+      }
+    }
+  }
+
+  /// بيانات الإذن الحالي للطباعة، أو `null` إن لم يكن فيه صنف.
+  VoucherData? _snapshot() {
+    final c = _collect();
+    if (c.rows.isEmpty) return null;
+    return VoucherData(
+      title: 'إذن تحويل مخزني',
+      kind: VoucherKind.transfer,
+      statusLabel: 'معلّق بانتظار الاستلام',
+      refNo: _ref,
+      date: _date,
+      warehouse: _from,
+      party: _to,
+      notes: _notes.text.trim(),
+      // نوع التحويل على الورقة: إمدادٌ من الرئيسي، أو إرجاعٌ إليه، أو بين فرعين.
+      fromStore: StoreKind.of(_from, _mainStores),
+      toStore: StoreKind.of(_to, _mainStores),
+      // تحويلٌ بحسب الاستحقاق: جهته وقوته ومدته في صدر السند.
+      strength: _docStrength > 0 ? nf(_docStrength) : '',
+      days: _docStrength > 0 ? nf(_docDays) : '',
+      campName: _docStrength > 0 ? (_camps.where((x) => x.id == _camp).firstOrNull?.name ?? '') : '',
+      lines: [
+        for (final l in c.rows)
+          VoucherLine(
+            itemName: l.itemName,
+            unitName: l.unitName,
+            qty: l.qty,
+            itemCode: l.itemCode,
+            notes: l.notes,
+            operation: CylAction.label(l.cylinderAction),
+          ),
+      ],
+    );
+  }
+
+  /// طباعة النموذج الحالي (مسودة غير محفوظة) بالورق والنسخ المختارة.
+  Future<void> _print() async {
+    if (!Perm.of(context).guard(context, 'transfer', 'print')) return;
+    final snapshot = _snapshot();
+    if (snapshot == null) {
+      final err = _collect().err;
+      return showImdToast(context, '✖ لا توجد أصناف للطباعة${err.isNotEmpty ? ' — $err' : ''}');
+    }
+    final options = await askVoucherPrint(context, _db, VoucherKind.transfer);
+    if (options == null || !mounted) return;
+    await _printSnapshot(snapshot, options);
+  }
+
+  Future<void> _printSnapshot(
+    VoucherData d,
+    VoucherPrintOptions options, {
+    bool saved = false,
+    String status = '',
+  }) async {
+    try {
+      await VoucherPrint.print(
+        db: _db,
+        title: d.title,
+        kind: d.kind,
+        statusLabel: d.statusLabel,
+        refNo: d.refNo,
+        date: d.date,
+        warehouse: d.warehouse,
+        party: d.party,
+        notes: d.notes,
+        fromStore: d.fromStore,
+        toStore: d.toStore,
+        strength: d.strength,
+        days: d.days,
+        campName: d.campName,
+        lines: d.lines,
+        saved: saved,
+        status: status,
+        options: options,
+      );
+    } catch (e) {
+      if (mounted) showImdToast(context, '✖ تعذّرت الطباعة: $e', error: true);
+    }
+  }
+
+  // ───────────────────────── العرض ─────────────────────────
+  @override
+  Widget build(BuildContext context) {
+    final head = <Widget>[
+      ImdPageTitle(
+        title: 'التحويل المخزني',
+        icon: 'refresh',
+        subtitle: 'إرسال واستلام تحويلات بين المستودعات بدورة اعتماد ثنائية (إرسال ← استلام وتأكيد)',
+        actions: [
+          ImdButton.outline(label: 'سند جديد', icon: 'plus-square', small: true, onPressed: _openNewTab),
+          ImdItabs(
+            value: _tab,
+            onChanged: _switch,
+            tabs: const [
+              ImdTab('form', 'إرسال تحويل جديد', icon: 'file'),
+              ImdTab('pending', 'بانتظار الاستلام', icon: 'hourglass'),
+              ImdTab('hist', 'سجل التحويلات', icon: 'file'),
+            ],
+          ),
+        ],
+      ),
+      if (_suspended.isNotEmpty)
+        ImdDocTabsBar<Map<String, dynamic>>(
+          activeLabel: _activeTabLabel(),
+          suspended: _suspended,
+          onSelect: _switchDocTab,
+          onClose: _closeDocTab,
+        ),
+    ];
+    if (_tab != 'form') {
+      return ImdPage(children: [...head, if (_tab == 'pending') _pendingView(context) else const DocLogView(kinds: {DocKind.transfer}, embedded: true)]);
+    }
+    if (!_ready) return ImdPage(children: [...head, const ImdLd('جارٍ التهيئة…')]);
+    if (!Perm.of(context).writable('transfer')) {
+      return ImdPage(children: [
+        ...head,
+        const ImdICard(
+          title: 'عرض فقط',
+          icon: 'eye',
+          child: Padding(padding: EdgeInsets.symmetric(vertical: 6), child: ImdLdText('إرسال التحويلات متاح لمدير النظام')),
+        ),
+      ]);
+    }
+    if (_whs.length < 2) {
+      return ImdPage(children: [
+        ...head,
+        const ImdICard(child: ImdLdText('يلزم وجود مستودعين على الأقل لإجراء تحويل — أضف مستودعًا من شاشة «استلام بضاعة»')),
+      ]);
+    }
+    return ImdStickyPage(
+      sticky: ImdStickyActions(
+        caption: 'يتم الإغلاق النهائي من شاشة التحويلات المعلقة بعد الاستلام',
+        children: [
+          ImdButton.outline(
+            label: '+ سطر جديد',
+            small: true,
+            onPressed: _busy
+                ? null
+                : () {
+                    _autoConsolidate();
+                    setState(() => _rows.add(_Row()));
+                  },
+          ),
+          ImdButton.outline(label: 'طباعة إذن التحويل…', icon: 'printer', small: true, onPressed: _busy ? null : _print),
+          ImdButton(label: 'إرسال أمر التحويل (بانتظار الاستلام)', icon: 'upload', busy: _busy, onPressed: _send),
+        ],
+      ),
+      children: [...head, ..._formBody(context)],
+    );
+  }
+
+  List<Widget> _formBody(BuildContext context) {
+    final c = context.imd;
+    final collected = _collect();
+    final checks = _validate();
+    final hasRows = _rows.any((row) => row.itemId.isNotEmpty);
+    final activeStep = _from.isEmpty || _to.isEmpty || _from == _to
+        ? 0
+        : !hasRows
+            ? 1
+            : collected.err.isNotEmpty || checks.any((x) => x.level == 'err')
+                ? 2
+                : 3;
+    const nextSteps = [
+      'اختر مستودع المصدر والهدف، وتأكد أنهما مختلفان.',
+      'أضف صنفًا وحدد الكمية المراد تحويلها.',
+      'راجع كفاية الرصيد والتكرارات قبل الإرسال.',
+      'التحويل جاهز للإرسال، وسيبقى معلقًا حتى يؤكد المستودع المستلم استلامه.',
+    ];
+    final toOpts = _whsForCamp(_camp);
+    final campFiltered = _camp.isEmpty ? <Warehouse>[] : _whs.where((w) => _feeds(w, _camp)).toList();
+    final note = _camp.isEmpty
+        ? ''
+        : (campFiltered.isNotEmpty
+            ? '🏕️ تمت التصفية تلقائيًا: ${nf(campFiltered.length)} مستودع يغذي هذا المعسكر'
+            : '⚠ لا يوجد مستودع مرتبط بهذا المعسكر بعد — تُعرض كل المستودعات');
+    Widget lab(String l, Widget f) => ImdLabeled(l, f, size: 11);
+    final mobile = ImdBp.of(context).mobile;
+
+    return [
+      ImdGuidePanel(
+        child: ImdSoftCard(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            ImdWorkflowSteps(
+              const ['اختر المصدر والهدف', 'أضف الأصناف', 'راجع الرصيد', 'أرسل للتحويل المعلّق'],
+              activeIndex: activeStep,
+              hints: nextSteps,
+            ),
+            ImdQuickGrid([('المستودعات', nf(_whs.length)), ('الأصناف', nf(_items.length))]),
+            const ImdPrintTip('التحويل لا يكتمل هنا نهائيًا؛ هو يدخل حالة «بانتظار الاستلام» لحد ما الجهة الهدف تأكد الاستلام أو ترفضه.'),
+          ]),
+        ),
+      ),
+      const SizedBox(height: 8),
+      ImdICard(
+        title: 'بيانات التحويل',
+        icon: 'clipboard',
+        child: ImdCompact(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          lab(
+            '🏕️ المعسكر المستفيد (اختياري — للصرف الرئيسي عبر تحويل مخزني)',
+            ImdSelect<String>(
+              value: _camp,
+              items: [
+                ('', '— بدون (تحويل عادي بين مستودعات) —'),
+                for (final cp in _camps) (cp.id, '${cp.code} — ${cp.name}'),
+              ],
+              onChanged: (v) => setState(() {
+                _camp = v ?? '';
+                final opts = _whsForCamp(_camp);
+                if (!opts.any((w) => w.name == _to)) _to = opts.isNotEmpty ? opts.first.name : '';
+              }),
+            ),
+          ),
+          const SizedBox(height: ImdSizes.compactRowGap),
+          ImdFormGrid(children: [
+            lab('من مستودع (المصدر) *', _whSelect(_from, _whs, (v) {
+              setState(() => _from = v);
+              _refreshBal();
+              _loadReady();
+            })),
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+              lab('إلى مستودع (الهدف) *', _whSelect(_to, toOpts, (v) => setState(() => _to = v))),
+              if (note.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: ImdEmojiText(note, iconSize: 11, style: TextStyle(fontSize: 11, color: c.muted)),
+                ),
+            ]),
+            lab('التاريخ', ImdDateField(value: _date, onChanged: (v) => setState(() => _date = v))),
+            lab('المرجع', ImdReadonlyField(text: _ref)),
+          ]),
+          const SizedBox(height: ImdSizes.compactRowGap),
+          ImdCollapsibleSection(title: 'ملاحظات', child: ImdFld(controller: _notes)),
+        ])),
+      ),
+      if (_from.isNotEmpty && (_readyOrders.isNotEmpty || _orderId.isNotEmpty))
+        _pullCard(mobile),
+      if (_camp.isNotEmpty && !_assetTransfer)
+        ImdICard(
+          title: 'احتساب تلقائي بالاستحقاقات (بدل إدخال كل صنف يدويًا)',
+          icon: 'calculator',
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const ImdPrintTip(
+                'تُحسب الكمية = الاستحقاق اليومي للفرد × إجمالي عدد الأفراد × مدة الإعاشة. عدد الأفراد يُجلب تلقائيًا من التفريدة اليومية لوحدات المعسكر (إجمالي المعسكر كاملاً وليس وحدة وحدة)، أو أدخله يدويًا إن لم تتوفر تفريدة.'),
+            const SizedBox(height: 6),
+            ImdNote('مصدر الاستحقاق: ${ActiveEntitlements.of([
+                  for (final e in _ents.values) (e.itemId, e.itemName, e.qtyPerPerson),
+                ], _groups).summary}'),
+            const SizedBox(height: 10),
+            ImdRbar(bottom: 0, children: [
+              SizedBox(
+                width: mobile ? double.infinity : 200,
+                child: lab('تاريخ التفريدة المعتمدة', ImdDateField(value: _acDate, onChanged: (v) => setState(() => _acDate = v))),
+              ),
+              SizedBox(
+                width: mobile ? double.infinity : 260,
+                child: lab('إجمالي عدد الأفراد (اتركه فارغًا للجلب التلقائي)',
+                    ImdFld(controller: _acHead, number: true, hint: 'تلقائي من التفريدة')),
+              ),
+              SizedBox(
+                width: mobile ? double.infinity : 160,
+                child: lab('مدة الإعاشة (أيام)', ImdFld(controller: _acDays, number: true)),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: 19),
+                child: ImdButton(label: 'احتساب الأصناف تلقائيًا', icon: 'calculator', onPressed: _autoCalc),
+              ),
+            ]),
+          ]),
+        ),
+      if (ImdBp.of(context).mobile)
+        for (final (i, r) in _rows.indexed) KeyedSubtree(key: r.key, child: _rowView(context, i + 1, r))
+      else
+        _desktopTable(context),
+      ImdValidationBox(title: 'فحص سريع قبل إرسال أمر التحويل', items: _validate()),
+    ];
+  }
+
+  Widget _whSelect(String value, List<Warehouse> opts, ValueChanged<String> on) => ImdSelect<String>(
+        value: value,
+        items: opts.isEmpty
+            ? [('', Perm.of(context).scope == null ? '— لا مستودعات —' : '— لا توجد مستودعات ضمن نطاقك —')]
+            : [for (final w in opts) (w.name, '${w.code.isNotEmpty ? '${w.code} — ' : ''}${w.name}')],
+        onChanged: (v) => on(v ?? ''),
+      );
+
+
+  /// مكافئ الكمية بالوحدة الأساسية — يجعل التجميع التلقائي وإعادة التوزيع
+  /// مرئيَّين للمستخدم بدل أن يتغيّر الرقم أمامه بلا تفسير.
+  Widget? _baseHint(_Row r) {
+    final it = _item(r.itemId);
+    if (it == null || r.unit.isEmpty) return null;
+    final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+    final f = _catalog.factorOf(it, r.unit);
+    if (qty <= 0 || f == 1) return null;
+    return ImdRowMeta('= ${nf((qty * f * 1000).round() / 1000)} ${it.baseUnit}');
+  }
+
+  /// الحقول التفاعلية لسطر صنفٍ واحد — بلا عنوانٍ فوقها ولا تخطيط: المصدر
+  /// الوحيد لمنطق الإدخال، يستهلكه عرض الجوال وجدول سطح المكتب معًا.
+  ({
+    bool refill,
+    String meta,
+    Widget balance,
+    Widget picker,
+    Widget unit,
+    Widget qty,
+    Widget cy,
+    Widget delete,
+  }) _rowFields(_Row r) {
+    final it = _item(r.itemId);
+    final units = it == null ? const <ItemUnit>[] : _catalog.unitsOf(it);
+    final shown = it == null ? null : displayBalance(it, _fromBal[it.id] ?? 0);
+    final meta = shown == null
+        ? ''
+        : (_from.isNotEmpty
+            ? 'رصيد «$_from»: ${nf(shown.qty)} ${shown.unit}'
+            : 'الرصيد الكلي: ${nf(shown.qty)} ${shown.unit}');
+    final picker = ImdItemPicker(
+      items: _items,
+      value: r.itemId,
+      onChanged: (v) => _onItem(r, v),
+      detailOf: (i) {
+        final b = displayBalance(i, _fromBal[i.id] ?? 0);
+        return 'رصيد ${nf(b.qty)} ${b.unit}';
+      },
+    );
+    // رصيد المستودع المصدر — منه يُخصم التحويل، فهو الرقم الذي يُقارَن به.
+    final balance =
+        ImdEntryBalanceCell(shown == null ? '' : '${nf(shown.qty)} ${shown.unit}');
+    final unit = ImdUnitPicker(
+      units: [for (final u in units) u.name],
+      value: r.unit,
+      onChanged: (v) => setState(() {
+        // تغيير الوحدة يعيد احتساب الكمية بثبات الكمية بالوحدة الأساسية:
+        // ١١٠٠ كجم ⇒ ٢٧٫٥ كيسًا، لا ١١٠٠ كيسًا.
+        final next = v;
+        final item = _item(r.itemId);
+        final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+        if (item != null && qty > 0 && r.unit.isNotEmpty && next.isNotEmpty && next != r.unit) {
+          imdSetText(
+            r.qty,
+            _num(convertQty(
+              qty,
+              _catalog.factorOf(item, r.unit),
+              _catalog.factorOf(item, next),
+            )),
+          );
+        }
+        r.unit = next;
+      }),
+    );
+    // مغادرة الحقل تجمع الأصناف المكررة تلقائيًا وتعيد توزيع الوحدات.
+    final qty = Focus(
+      onFocusChange: (has) {
+        if (!has) _autoConsolidate();
+      },
+      child: ImdFld(controller: r.qty, number: true, onChanged: (_) => setState(() {})),
+    );
+    // **حالة الأسطوانة في صفّها لا تحته**: صندوقٌ مستقل يستقطع سطرًا لكل
+    // أسطوانة، ويقطع تسلسل `Tab` من الكمية إلى السطر التالي.
+    final refill = it != null && it.isRefillable;
+    final cy = ImdSelect<String>(
+      value: r.cy,
+      items: CylAction.transferOptions,
+      onChanged: (v) => setState(() => r.cy = v ?? r.cy),
+    );
+    final delete = ImdIconButton(
+      icon: 'x',
+      tooltip: 'حذف السطر',
+      kind: ImdBtnKind.danger,
+      onPressed: () => setState(() {
+        _rows.remove(r);
+        r.qty.dispose();
+        if (_rows.isEmpty) _rows.add(_Row());
+      }),
+    );
+    return (
+      refill: refill,
+      meta: meta,
+      balance: balance,
+      picker: picker,
+      unit: unit,
+      qty: qty,
+      cy: cy,
+      delete: delete,
+    );
+  }
+
+  /// عرض سطح المكتب: الجدول الكثيف المشترك — الأسلوب نفسه في كل السندات.
+  Widget _desktopTable(BuildContext context) {
+    final fields = [for (final r in _rows) _rowFields(r)];
+    final anyRefill = fields.any((f) => f.refill);
+    const cell = ImdEntryTable.cell;
+
+    return ImdEntryTable(
+      columns: [
+        const ImdCol('الصنف', flex: 3),
+        const ImdCol('الرصيد', width: 96),
+        const ImdCol('الوحدة', width: 112),
+        const ImdCol('الكمية', width: 88),
+        if (anyRefill) const ImdCol('حالة الأسطوانة', width: 165),
+        const ImdCol('', width: 56),
+      ],
+      rowKeys: [for (final r in _rows) r.key],
+      rows: [
+        for (final f in fields)
+          [
+            cell(f.picker),
+            cell(f.balance),
+            cell(f.unit),
+            cell(f.qty),
+            if (anyRefill) cell(f.refill ? f.cy : const SizedBox.shrink()),
+            cell(f.delete),
+          ],
+      ],
+    );
+  }
+
+  /// عرض الجوال: بطاقةٌ معنونة لكل صنف — الشاشة الضيّقة لا تتّسع لرأس جدول.
+  Widget _rowView(BuildContext context, int index, _Row r) {
+    final f = _rowFields(r);
+    return ImdRvRow(
+      index: index,
+      trailing: _baseHint(r),
+      child: ImdEntryRowGrid(
+        item: f.picker,
+        meta: f.meta,
+        unit: f.unit,
+        qty: f.qty,
+        extras: [if (f.refill) ('حالة الأسطوانة', f.cy)],
+        actions: [f.delete],
+      ),
+    );
+  }
+
+  // ───────────────────────── بانتظار الاستلام ─────────────────────────
+  Future<void> _loadPending() async {
+    setState(() => _pending = null);
+    final rows = await _moves.pendingTransfers();
+    if (mounted) setState(() => _pending = rows);
+  }
+
+  Map<String, List<Transfer>> _group(List<Transfer> docs) {
+    final g = <String, List<Transfer>>{};
+    for (final d in docs) {
+      g.putIfAbsent(d.refNo.isNotEmpty ? d.refNo : '_${d.id}', () => []).add(d);
+    }
+    return g;
+  }
+
+  Widget _pendingView(BuildContext context) {
+    final docs = _pending;
+    if (docs == null) return const ImdLd('جارٍ تحميل التحويلات المعلقة…');
+    final groups = _group(docs);
+    if (groups.isEmpty) return const ImdICard(child: ImdLdText('لا توجد تحويلات معلقة حاليًا 👌'));
+    final w = Perm.of(context).writable('transfer');
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdChipsRow(children: [ImdChip('معلّقة: ${nf(groups.length)}', tone: ImdTone.pend)]),
+      for (final e in groups.entries)
+        ImdDocCard(
+          head: [
+            ImdChip(e.key, tone: ImdTone.code),
+            ImdChip('${e.value.first.warehouse} ← ${e.value.first.destWarehouse}', tone: ImdTone.off),
+            ImdChip(e.value.first.date.isEmpty ? '—' : e.value.first.date, tone: ImdTone.pend),
+            ImdChip('${nf(e.value.length)} صنف', tone: ImdTone.ok),
+          ],
+          body: ImdDocLines([for (final x in e.value) (x.itemName, x.qty, x.unitName)]),
+          actions: w
+              ? [
+                  ImdButton(label: 'استلام وتأكيد التحويل', icon: 'check', small: true, onPressed: () => _receive(e.key, e.value)),
+                  ImdButton(label: 'رفض التحويل', icon: 'x', small: true, kind: ImdBtnKind.danger, onPressed: () => _reject(e.key, e.value)),
+                ]
+              : null,
+        ),
+    ]);
+  }
+
+  Future<void> _receive(String k, List<Transfer> g) async {
+    // النطاق: الاستلام يتطلب أن يكون مستودع الوصول ضمن نطاق المستخدم.
+    final perm = Perm.of(context);
+    if (!perm.canWh(g.first.destWarehouse)) return showImdToast(context, Perm.scopeBlock(g.first.destWarehouse));
+    // الاستلام يزيد رصيد المستودع الهدف، فيُمنع إن كان مجمّدًا بأمر جرد كبقية الحركات.
+    final frozen = await _moves.frozenMessage(g.first.destWarehouse);
+    if (!mounted) return;
+    if (frozen != null) return showImdToast(context, frozen);
+    if (!await imdConfirm(context, 'تأكيد استلام التحويل «$k» في المستودع الهدف؟')) return;
+    if (!mounted) return;
+    final actor = context.read<AuthService>().currentUser;
+    try {
+      await _moves.markTransfersReceived(g);
+      await AuditRepo(_db).write('TRANSFER_RECEIVED', 'transfer', 'تأكيد استلام تحويل مخزني',
+          details: {
+            'refNo': k,
+            'warehouse': g.first.warehouse,
+            'target': g.first.destWarehouse,
+            'status': 'RECEIVED',
+            'itemCount': g.length,
+            'totalBaseQty': g.fold<double>(0, (a, b) => a + b.baseQty),
+            'risk': 'sensitive',
+          },
+          actor: actor);
+      if (mounted) showImdToast(context, '✔ تم تأكيد الاستلام — أُغلق التحويل');
+      await _loadPending();
+    } on TransferBlocked catch (e) {
+      if (mounted) showImdToast(context, e.message, error: true);
+      await _loadPending();
+    } catch (e) {
+      if (mounted) showImdToast(context, '✖ $e');
+    }
+  }
+
+  Future<void> _reject(String k, List<Transfer> g) async {
+    final perm = Perm.of(context);
+    if (!perm.canWh(g.first.destWarehouse)) return showImdToast(context, Perm.scopeBlock(g.first.destWarehouse));
+    final reason = await imdPrompt(context, 'سبب رفض التحويل:');
+    if (reason == null || reason.trim().isEmpty || !mounted) return;
+    final actor = context.read<AuthService>().currentUser;
+    try {
+      await _moves.markTransfersRejected(g, reason);
+      await AuditRepo(_db).write('TRANSFER_REJECTED', 'transfer', 'رفض تحويل مخزني',
+          details: {
+            'refNo': k,
+            'warehouse': g.first.warehouse,
+            'target': g.first.destWarehouse,
+            'status': 'REJECTED',
+            'itemCount': g.length,
+            'reason': reason.trim(),
+            'risk': 'sensitive',
+          },
+          actor: actor);
+      if (mounted) showImdToast(context, '✖ رُفض التحويل');
+      await _loadPending();
+    } catch (e) {
+      if (mounted) showImdToast(context, '✖ $e');
+    }
+  }
+
+  // ───────────────────────── السجل ─────────────────────────
+
+}
+// ==================== END FILE: lib/features/inventory/transfer_screen.dart ====================
+
+// ==================== FILE: lib/features/inventory/returns_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/print/voucher_print.dart';
+import '../../core/print/voucher_print_dialog.dart';
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/repos/documents_repo.dart';
+import '../documents/doc_log_view.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/movements_repo.dart';
+import '../../domain/line_consolidation.dart';
+import '../../domain/cylinders.dart';
+import 'doc_kit.dart';
+import '../../domain/cylinders.dart' show CylAction;
+
+/// المرتجعات — نقل مطابق لـ `renderReturns()`: مرتجع من وحدة (صالح يُعاد للرصيد أو تالف توثيقي)،
+/// مرتجع إلى مورّد (يخصم الرصيد)، وسجل المرتجعات.
+class ReturnsScreen extends StatefulWidget {
+  const ReturnsScreen({super.key});
+
+  @override
+  State<ReturnsScreen> createState() => _ReturnsScreenState();
+}
+
+class _Row {
+  _Row() : unit = '', itemId = '', qty = TextEditingController();
+  String itemId;
+  String unit;
+  final TextEditingController qty;
+
+  /// حالة الأسطوانات المرتجعة (للأصناف القابلة للتعبئة) — العهدة تعود فارغة غالبًا.
+  String cy = CylAction.returnEmpty;
+  final key = UniqueKey();
+}
+
+String _num(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+class _ReturnsScreenState extends State<ReturnsScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+  late final MovementsRepo _moves = MovementsRepo(_db);
+
+  String _tab = 'unit';
+  String _cond = 'GOOD';
+  List<Item> _items = const [];
+  List<Warehouse> _whs = const [];
+  List<BeneficiaryUnit> _units = const [];
+  List<Supplier> _sups = const [];
+  Map<String, double> _whBal = const {};
+  bool _ready = false;
+  bool _busy = false;
+
+  // مرتجع الوحدة
+  String _uWh = '';
+  String _uUnit = '';
+  String _uDate = imdToday();
+  String _uRef = '';
+  final _uNotes = TextEditingController();
+  final List<_Row> _uRows = [];
+
+  // مرتجع المورد
+  String _sWh = '';
+  String _sSup = '';
+  String _sDate = imdToday();
+  String _sRef = '';
+  final _sOrig = TextEditingController();
+  final _sNotes = TextEditingController();
+  final List<_Row> _sRows = [];
+
+  // السجل
+
+  // سندات معلّقة داخل الجلسة (تبويب «سند جديد»)
+  final List<ImdDocTab<Map<String, dynamic>>> _suspended = [];
+  int _tabSeq = 1;
+  int _activeTabId = 0;
+
+  ImdScreenActions? _screenActions;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetch();
+    _screenActions = ImdScreenActions.maybeOf(context)
+      ?..register(
+        onSave: () {
+          if (_busy) return;
+          if (_tab == 'unit') {
+            _saveUnit();
+          } else if (_tab == 'supplier') {
+            _saveSupplier();
+          }
+        },
+        onPrint: () {
+          if (!_busy && _tab != 'hist') _print(_tab == 'unit');
+        },
+        onNewDoc: _openNewTab,
+        onRefresh: _refreshBal,
+      );
+  }
+
+  @override
+  void dispose() {
+    _screenActions?.clear();
+    for (final c in [_uNotes, _sOrig, _sNotes]) {
+      c.dispose();
+    }
+    for (final r in [..._uRows, ..._sRows]) {
+      r.qty.dispose();
+    }
+    super.dispose();
+  }
+
+  void _switch(String t) {
+    setState(() => _tab = t);
+    if (t == 'hist') {
+    } else {
+      _fetch();
+    }
+  }
+
+  /// لقطة بيانات نموذجَي المرتجع (من وحدة وإلى مورّد معًا) — لتعليق السند
+  /// الحالي في تبويبٍ جانبي.
+  Map<String, dynamic> _captureDocSnapshot() => {
+        'uWh': _uWh,
+        'uUnit': _uUnit,
+        'uDate': _uDate,
+        'uRef': _uRef,
+        'uNotes': _uNotes.text,
+        'uRows': [
+          for (final r in _uRows) {'itemId': r.itemId, 'unit': r.unit, 'qty': r.qty.text, 'cy': r.cy},
+        ],
+        'sWh': _sWh,
+        'sSup': _sSup,
+        'sDate': _sDate,
+        'sRef': _sRef,
+        'sOrig': _sOrig.text,
+        'sNotes': _sNotes.text,
+        'sRows': [
+          for (final r in _sRows) {'itemId': r.itemId, 'unit': r.unit, 'qty': r.qty.text, 'cy': r.cy},
+        ],
+      };
+
+  List<_Row> _rowsFrom(Object? saved) => saved is List
+      ? [
+          for (final v in saved.whereType<Map>())
+            _Row()
+              ..itemId = '${v['itemId'] ?? ''}'
+              ..unit = '${v['unit'] ?? ''}'
+              ..qty.text = '${v['qty'] ?? ''}'
+              ..cy = '${v['cy'] ?? CylAction.returnEmpty}',
+        ]
+      : <_Row>[];
+
+  /// يكتب لقطةً محفوظةً من تبويبٍ معلّق رجوعًا إلى حقول النموذجَين.
+  void _applySnapshot(Map<String, dynamic> data) {
+    for (final r in [..._uRows, ..._sRows]) {
+      r.qty.dispose();
+    }
+    setState(() {
+      _uWh = '${data['uWh'] ?? _uWh}';
+      _uUnit = '${data['uUnit'] ?? ''}';
+      _uDate = '${data['uDate'] ?? _uDate}';
+      _uRef = '${data['uRef'] ?? _uRef}';
+      imdSetText(_uNotes, '${data['uNotes'] ?? ''}');
+      _uRows
+        ..clear()
+        ..addAll(_rowsFrom(data['uRows']));
+      if (_uRows.isEmpty) _uRows.add(_Row());
+
+      _sWh = '${data['sWh'] ?? _sWh}';
+      _sSup = '${data['sSup'] ?? ''}';
+      _sDate = '${data['sDate'] ?? _sDate}';
+      _sRef = '${data['sRef'] ?? _sRef}';
+      imdSetText(_sOrig, '${data['sOrig'] ?? ''}');
+      imdSetText(_sNotes, '${data['sNotes'] ?? ''}');
+      _sRows
+        ..clear()
+        ..addAll(_rowsFrom(data['sRows']));
+      if (_sRows.isEmpty) _sRows.add(_Row());
+    });
+    _refreshBal();
+  }
+
+  // ─────────────────────── تبويبات السندات المعلّقة ───────────────────────
+  String _activeTabLabel() {
+    final ref = _tab == 'unit' ? _uRef : _sRef;
+    return ref.isNotEmpty ? ref : 'سند بلا رقم';
+  }
+
+  /// زر «سند جديد»: يعلّق السند الحالي في تبويبٍ جانبي ويفتح سندًا فارغًا.
+  void _openNewTab() {
+    final snap = _captureDocSnapshot();
+    setState(() {
+      _suspended.add(ImdDocTab<Map<String, dynamic>>(id: _activeTabId, label: _activeTabLabel(), snapshot: snap));
+      _activeTabId = _tabSeq++;
+      if (_tab == 'hist') _tab = 'unit';
+    });
+    _fetch();
+  }
+
+  void _switchDocTab(int id) {
+    if (id == _activeTabId) return;
+    final idx = _suspended.indexWhere((t) => t.id == id);
+    if (idx == -1) return;
+    final target = _suspended.removeAt(idx);
+    final current = ImdDocTab<Map<String, dynamic>>(id: _activeTabId, label: _activeTabLabel(), snapshot: _captureDocSnapshot());
+    setState(() {
+      _suspended
+        ..removeWhere((t) => t.id == target.id)
+        ..add(current);
+      _activeTabId = target.id;
+      if (_tab == 'hist') _tab = 'unit';
+    });
+    _applySnapshot(target.snapshot);
+  }
+
+  void _closeDocTab(int id) => setState(() => _suspended.removeWhere((t) => t.id == id));
+
+  /// `retFetchAll()`
+  Future<void> _fetch() async {
+    final perm = Perm.of(context);
+    final items = await _catalog.items();
+    final whs = (await _catalog.warehouses())
+        .where((w) => perm.canWh(w.name))
+        .toList();
+    final units = await _catalog.units();
+    final sups = await _catalog.suppliers()..sort((a, b) => a.name.compareTo(b.name));
+    final ref = await _moves.nextRef('returns', 'رد-');
+    if (!mounted) return;
+    setState(() {
+      _items = items;
+      _whs = whs;
+      _units = units;
+      _sups = sups;
+      if (_tab == 'unit') {
+        _uWh = whs.isNotEmpty ? whs.first.name : '';
+        _uUnit = '';
+        _uDate = imdToday();
+        _uRef = ref;
+        _uNotes.clear();
+        for (final r in _uRows) {
+          r.qty.dispose();
+        }
+        _uRows
+          ..clear()
+          ..add(_Row());
+      } else {
+        _sWh = whs.isNotEmpty ? whs.first.name : '';
+        _sSup = '';
+        _sDate = imdToday();
+        _sRef = ref;
+        _sOrig.clear();
+        _sNotes.clear();
+        for (final r in _sRows) {
+          r.qty.dispose();
+        }
+        _sRows
+          ..clear()
+          ..add(_Row());
+      }
+      _ready = true;
+    });
+    await _refreshBal();
+  }
+
+  /// معرّف الوحدة من اسمها المعروض في القائمة.
+  ///
+  /// القائمة تعرض الاسم لأنه ما يقرؤه المستخدم، والمعرّف هو ما يُحفظ: الاسم
+  /// يتبدّل بإعادة تسمية، والمعرّف لا.
+  String _unitIdOf(String name) {
+    final n = name.trim();
+    if (n.isEmpty) return '';
+    for (final u in _units) {
+      if (u.name.trim() == n) return u.id;
+    }
+    return '';
+  }
+
+  Future<void> _refreshBal() async {
+    final wh = _tab == 'unit' ? _uWh : _sWh;
+    // بلا مستودع محدد: إجمالي مستودعات نطاق المستخدم من دفتر الحركات نفسه —
+    // لا عمود `items.qty` القديم الذي لا يعرف المستودعات ولا الحركات.
+    final b = await _moves.balances(warehouse: wh, scope: Perm.of(context).scope);
+    if (mounted) setState(() => _whBal = b);
+  }
+
+  Item? _item(String id) => _items.where((x) => x.id == id).firstOrNull;
+
+  /// التجميع التلقائي وإعادة التوزيع على الوحدات (انظر [consolidateLines]).
+  /// تعمل على قائمة الأسطر المعروضة (مرتجع من وحدة أو إلى مورّد).
+  void _autoConsolidate(List<_Row> rows) {
+    final complete = <_Row>[];
+    final pending = <_Row>[];
+    for (final r in rows) {
+      final it = _item(r.itemId);
+      final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+      if (it == null || r.unit.isEmpty || qty <= 0) {
+        pending.add(r);
+      } else {
+        complete.add(r);
+      }
+    }
+    if (complete.length < 2) return;
+
+    final consolidated = consolidateLines([
+      for (final r in complete)
+        LineQty(
+          groupKey: r.itemId,
+          unitName: r.unit,
+          factor: _catalog.factorOf(_item(r.itemId)!, r.unit),
+          qty: double.parse(r.qty.text.trim()),
+        ),
+    ]);
+
+    final before = [for (final r in complete) '${r.itemId}|${r.unit}|${r.qty.text.trim()}'];
+    final after = [
+      for (final l in consolidated)
+        '${l.groupKey}|${l.unitName}|${l.qty == l.qty.roundToDouble() ? l.qty.toInt() : l.qty}'
+    ];
+    if (before.join('§') == after.join('§')) return;
+
+    setState(() {
+      for (final r in complete) {
+        r.qty.dispose();
+      }
+      final rebuilt = <_Row>[
+        for (final l in consolidated)
+          _Row()
+            ..itemId = l.groupKey
+            ..unit = l.unitName
+            ..qty.text = l.qty == l.qty.roundToDouble() ? l.qty.toInt().toString() : '${l.qty}',
+        ...pending,
+      ];
+      rows
+        ..clear()
+        ..addAll(rebuilt);
+      if (rows.isEmpty) rows.add(_Row());
+    });
+  }
+
+
+  void _onItem(List<_Row> rows, _Row r, String id) {
+    final it = _item(id);
+    setState(() {
+      r.itemId = id;
+      final units = it == null ? const <ItemUnit>[] : _catalog.unitsOf(it);
+      r.unit = units.where((u) => u.isBase).firstOrNull?.name ?? (units.isNotEmpty ? units.first.name : '');
+      if (it != null && identical(rows.last, r)) rows.add(_Row());
+    });
+  }
+
+  /// `retCollect(boxId, checkBalance)`
+  ({List<DocLineInput> rows, String err}) _collect(List<_Row> rows, bool checkBalance) {
+    final out = <DocLineInput>[];
+    for (final r in rows) {
+      if (r.itemId.isEmpty) continue;
+      final it = _item(r.itemId);
+      if (it == null) continue;
+      final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+      if (qty <= 0) return (rows: out, err: '✖ أدخل كمية صالحة للصنف ${it.name}');
+      final f = _catalog.factorOf(it, r.unit);
+      final have = _whBal[it.id] ?? 0;
+      if (checkBalance && qty * f > have + 1e-9) {
+        return (rows: out, err: '✖ الرصيد المتاح من «${it.name}» لا يكفي لإرجاعه للمورّد (${nf(have)} ${it.baseUnit})');
+      }
+      out.add(DocLineInput(
+        itemId: it.id,
+        itemCode: it.code,
+        itemName: it.name,
+        unitName: r.unit,
+        factor: f,
+        qty: qty,
+        cylinderAction: it.isRefillable ? r.cy : '',
+      ));
+    }
+    return (rows: out, err: '');
+  }
+
+  String _balError(List<DocLineInput> rows, String wh) {
+    final sum = <String, double>{};
+    for (final r in rows) {
+      sum[r.itemId] = (sum[r.itemId] ?? 0) + r.baseQty;
+    }
+    for (final e in sum.entries) {
+      final have = _whBal[e.key] ?? 0;
+      if (e.value > have + 1e-9) return MovementsRepo.stockError(_item(e.key), wh, have, e.value);
+    }
+    return '';
+  }
+
+  // ───────────────────────── العرض ─────────────────────────
+  @override
+  Widget build(BuildContext context) {
+    final head = <Widget>[
+      ImdPageTitle(
+        title: 'المرتجعات',
+        icon: 'undo',
+        subtitle: 'مرتجعات من الوحدات المستفيدة (فائض/تالف) ومرتجعات إلى الموردين (مواد غير مطابقة)',
+        actions: [
+          ImdButton.outline(label: 'سند جديد', icon: 'plus-square', small: true, onPressed: _openNewTab),
+          ImdItabs(
+            value: _tab,
+            onChanged: _switch,
+            tabs: const [
+              ImdTab('unit', 'مرتجع من وحدة', icon: 'users'),
+              ImdTab('supplier', 'مرتجع إلى مورّد', icon: 'truck'),
+              ImdTab('hist', 'سجل المرتجعات', icon: 'file'),
+            ],
+          ),
+        ],
+      ),
+      if (_suspended.isNotEmpty)
+        ImdDocTabsBar<Map<String, dynamic>>(
+          activeLabel: _activeTabLabel(),
+          suspended: _suspended,
+          onSelect: _switchDocTab,
+          onClose: _closeDocTab,
+        ),
+    ];
+    if (_tab == 'hist') return ImdPage(children: [...head, const DocLogView(kinds: {DocKind.returnDoc}, embedded: true)]);
+    if (!_ready) return ImdPage(children: [...head, const ImdLd('جارٍ التهيئة…')]);
+    if (!Perm.of(context).writable('returns')) {
+      return ImdPage(children: [
+        ...head,
+        const ImdICard(
+          title: 'عرض فقط',
+          icon: 'eye',
+          child: Padding(padding: EdgeInsets.symmetric(vertical: 6), child: ImdLdText('تسجيل المرتجعات متاح لمدير النظام')),
+        ),
+      ]);
+    }
+    final unit = _tab == 'unit';
+    return ImdStickyPage(
+      sticky: ImdStickyActions(
+        caption: unit ? 'لو الحالة «صالحة» الكمية هترجع للمخزون' : 'تنبيه: التنفيذ النهائي يخصم الكميات من المخزون فورًا',
+        children: [
+          ImdButton.outline(
+            label: '+ سطر جديد',
+            small: true,
+            onPressed: _busy
+                ? null
+                : () {
+                    final rows = unit ? _uRows : _sRows;
+                    _autoConsolidate(rows);
+                    setState(() => rows.add(_Row()));
+                  },
+          ),
+          ImdButton.outline(label: 'طباعة سند المرتجع', icon: 'printer', small: true, onPressed: _busy ? null : () => _print(unit)),
+          ImdButton(
+            label: unit ? 'اعتماد وتسجيل المرتجع' : 'اعتماد وتسجيل المرتجع (خصم من الرصيد)',
+            icon: 'check',
+            busy: _busy,
+            onPressed: unit ? _saveUnit : _saveSupplier,
+          ),
+        ],
+      ),
+      children: [...head, ...(unit ? _unitForm(context) : _supplierForm(context))],
+    );
+  }
+
+  Widget _lab(String l, Widget f) => ImdLabeled(l, f, size: 11);
+
+  Widget _whSelect(String value, ValueChanged<String> on) => ImdSelect<String>(
+        value: value,
+        items: _whs.isEmpty
+            ? [('', Perm.of(context).scope == null ? '— لا مستودعات —' : '— لا توجد مستودعات ضمن نطاقك —')]
+            : [for (final w in _whs) (w.name, w.name)],
+        onChanged: (v) => on(v ?? ''),
+      );
+
+  List<Widget> _unitForm(BuildContext context) {
+    final fields = [
+      _lab('المستودع المستلم *', _whSelect(_uWh, (v) {
+        setState(() => _uWh = v);
+        _refreshBal();
+      })),
+      _lab(
+        'الوحدة المرتجعة *',
+        ImdSelect<String>(
+          value: _uUnit,
+          items: [('', '— اختر الوحدة —'), for (final u in _units) (u.name, '${u.code} — ${u.name}')],
+          onChanged: (v) => setState(() => _uUnit = v ?? ''),
+        ),
+      ),
+      _lab('التاريخ', ImdDateField(value: _uDate, onChanged: (v) => setState(() => _uDate = v))),
+      _lab('المرجع', ImdReadonlyField(text: _uRef)),
+    ];
+    final uc = _collect(_uRows, false);
+    // «حدد الحالة» لا تُعطِّل: `_cond` مضبوطةٌ دائمًا (صالح افتراضًا)، فتُعدّ
+    // منجزةً بمجرد اكتمال الترويسة، والعائق التالي هو الأصناف.
+    final uStep = (_uWh.isEmpty || _uUnit.isEmpty || imdIsFuture(_uDate))
+        ? 0
+        : (uc.err.isNotEmpty || uc.rows.isEmpty)
+            ? 2
+            : 3;
+
+    return [
+      ImdGuidePanel(
+        child: ImdSoftCard(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            ImdWorkflowSteps(
+              const ['اختر الوحدة والمستودع', 'حدد الحالة', 'أضف الأصناف', 'اطبع أو اعتمد'],
+              activeIndex: uStep,
+              hints: const [
+                'اختر الوحدة التي أعادت الأصناف والمستودع المستلم، وتأكد أن التاريخ ليس في المستقبل.',
+                'حدد حالة المرتجع: صالح يعود للمخزون، وتالف يُسجَّل توثيقيًا بلا رصيد.',
+                'أضف صنفًا واحدًا على الأقل وحدد وحدته وكميته.',
+                'اكتمل التحقق. اطبع المرتجع أو اعتمده.',
+              ],
+            ),
+            ImdQuickGrid([('المستودعات', nf(_whs.length)), ('الوحدات', nf(_units.length)), ('الأصناف', nf(_items.length))]),
+            const ImdPrintTip('الأصناف الصالحة تُعاد للرصيد. الأصناف التالفة تُسجل توثيقيًا فقط بدون إضافة مخزون.'),
+          ]),
+        ),
+      ),
+      const SizedBox(height: 8),
+      ImdICard(
+        title: 'بيانات مرتجع الوحدة',
+        icon: 'clipboard',
+        child: ImdCompact(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdFormGrid(children: fields),
+          const SizedBox(height: ImdSizes.compactRowGap),
+          const ImdRowLabel('حالة الأصناف المرتجعة'),
+          ImdTargetPills<String>(
+            value: _cond,
+            onChanged: (v) => setState(() => _cond = v),
+            tabs: const [
+              ImdTab('GOOD', '✅ صالحة — تُضاف للرصيد'),
+              ImdTab('DAMAGED', '💥 تالفة — تُسجَّل إتلافًا (بدون إضافة للرصيد)'),
+            ],
+          ),
+          const SizedBox(height: ImdSizes.compactRowGap),
+          ImdCollapsibleSection(title: 'ملاحظات', child: ImdFld(controller: _uNotes)),
+        ])),
+      ),
+      if (ImdBp.of(context).mobile)
+        for (final (i, r) in _uRows.indexed)
+          KeyedSubtree(key: r.key, child: _rowView(context, i + 1, _uRows, r, 'الرصيد الحالي'))
+      else
+        _desktopTable(context, _uRows, 'الرصيد الحالي'),
+      ImdValidationBox(title: 'فحص سريع قبل اعتماد مرتجع الوحدة', items: _validateUnit()),
+    ];
+  }
+
+  List<Widget> _supplierForm(BuildContext context) {
+    final fields = [
+      _lab('المستودع المرسل منه *', _whSelect(_sWh, (v) {
+        setState(() => _sWh = v);
+        _refreshBal();
+      })),
+      _lab(
+        'الجهة الموردة *',
+        ImdSelect<String>(
+          value: _sSup,
+          items: [('', '— اختر المورد —'), for (final s in _sups) (s.name, s.name)],
+          onChanged: (v) => setState(() => _sSup = v ?? ''),
+        ),
+      ),
+      _lab('التاريخ', ImdDateField(value: _sDate, onChanged: (v) => setState(() => _sDate = v))),
+      _lab('المرجع', ImdReadonlyField(text: _sRef)),
+    ];
+    final sc = _collect(_sRows, true);
+    // ربط السند الأصلي موصًى به لا إلزامي («إن وجد»)، فلا يُعدّ عائقًا —
+    // تنبيهه يبقى في صندوق الفحص.
+    final sStep = (_sWh.isEmpty || _sSup.isEmpty || imdIsFuture(_sDate))
+        ? 0
+        : (sc.err.isNotEmpty || sc.rows.isEmpty || _balError(sc.rows, _sWh).isNotEmpty)
+            ? 2
+            : 3;
+
+    return [
+      ImdGuidePanel(
+        child: ImdSoftCard(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            ImdWorkflowSteps(
+              const ['اختر المورد والمستودع', 'اربط السند الأصلي إن وجد', 'أضف الأصناف', 'اطبع واعتمد الخصم'],
+              activeIndex: sStep,
+              hints: const [
+                'اختر الجهة الموردة والمستودع الذي سيخرج منه المرتجع، وتأكد أن التاريخ ليس في المستقبل.',
+                'اكتب مرجع سند التوريد الأصلي وسبب الإرجاع — غير إلزاميين لكنهما يسهّلان التتبع.',
+                'أضف الأصناف وتأكد أن رصيد المستودع يكفي للخصم.',
+                'اكتمل التحقق. الاعتماد يخصم الكميات من الرصيد الحالي.',
+              ],
+            ),
+            ImdQuickGrid([('الموردون', nf(_sups.length)), ('المستودعات', nf(_whs.length)), ('الأصناف', nf(_items.length))]),
+            const ImdPrintTip('اعتماد مرتجع المورد يخصم الكميات من الرصيد الحالي، فراجِع المرجع الأصلي والسبب قبل التنفيذ.'),
+          ]),
+        ),
+      ),
+      const SizedBox(height: 8),
+      ImdICard(
+        title: 'بيانات مرتجع المورّد',
+        icon: 'clipboard',
+        child: ImdCompact(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdFormGrid(children: fields),
+          const SizedBox(height: ImdSizes.compactRowGap),
+          _lab('مرجع سند التوريد الأصلي', ImdFld(controller: _sOrig, hint: 'مثال: و-000012', onChanged: (_) => setState(() {}))),
+          const SizedBox(height: ImdSizes.compactRowGap),
+          ImdCollapsibleSection(
+            title: 'سبب الإرجاع / ملاحظات',
+            child: ImdFld(controller: _sNotes, hint: 'مواصفات غير مطابقة، تلف بالنقل...أو غيره', onChanged: (_) => setState(() {})),
+          ),
+        ])),
+      ),
+      if (ImdBp.of(context).mobile)
+        for (final (i, r) in _sRows.indexed)
+          KeyedSubtree(key: r.key, child: _rowView(context, i + 1, _sRows, r, 'الرصيد الحالي'))
+      else
+        _desktopTable(context, _sRows, 'الرصيد الحالي'),
+      ImdValidationBox(title: 'فحص سريع قبل اعتماد مرتجع المورد', items: _validateSupplier()),
+    ];
+  }
+
+
+  /// مكافئ الكمية بالوحدة الأساسية — يجعل التجميع التلقائي وإعادة التوزيع
+  /// مرئيَّين للمستخدم بدل أن يتغيّر الرقم أمامه بلا تفسير.
+  Widget? _baseHint(_Row r) {
+    final it = _item(r.itemId);
+    if (it == null || r.unit.isEmpty) return null;
+    final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+    final f = _catalog.factorOf(it, r.unit);
+    if (qty <= 0 || f == 1) return null;
+    return ImdRowMeta('= ${nf((qty * f * 1000).round() / 1000)} ${it.baseUnit}');
+  }
+
+  /// الحقول التفاعلية لسطر صنفٍ واحد — بلا عنوانٍ فوقها ولا تخطيط: المصدر
+  /// الوحيد لمنطق الإدخال، يستهلكه عرض الجوال وجدول سطح المكتب معًا.
+  ({
+    bool refill,
+    String meta,
+    Widget balance,
+    Widget picker,
+    Widget unit,
+    Widget qty,
+    Widget cy,
+    Widget delete,
+  }) _rowFields(List<_Row> rows, _Row r, String metaLabel) {
+    final it = _item(r.itemId);
+    final units = it == null ? const <ItemUnit>[] : _catalog.unitsOf(it);
+    final wh = _tab == 'unit' ? _uWh : _sWh;
+    final shown = it == null ? null : displayBalance(it, _whBal[it.id] ?? 0);
+    final meta = shown == null
+        ? ''
+        : (wh.isNotEmpty
+            ? 'رصيد «$wh»: ${nf(shown.qty)} ${shown.unit}'
+            : '$metaLabel: ${nf(shown.qty)} ${shown.unit}');
+    final picker = ImdItemPicker(
+      items: _items,
+      value: r.itemId,
+      onChanged: (v) => _onItem(rows, r, v),
+      detailOf: (i) => i.baseUnit.isEmpty ? '' : 'وحدة ${i.baseUnit}',
+    );
+    // رصيد المستودع المعنيّ — إليه يعود مرتجع الوحدة، ومنه يخرج مرتجع المورد.
+    final balance =
+        ImdEntryBalanceCell(shown == null ? '' : '${nf(shown.qty)} ${shown.unit}');
+    final unit = ImdUnitPicker(
+      units: [for (final u in units) u.name],
+      value: r.unit,
+      onChanged: (v) => setState(() {
+        // تغيير الوحدة يعيد احتساب الكمية بثبات الكمية بالوحدة الأساسية:
+        // ١١٠٠ كجم ⇒ ٢٧٫٥ كيسًا، لا ١١٠٠ كيسًا.
+        final next = v;
+        final item = _item(r.itemId);
+        final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+        if (item != null && qty > 0 && r.unit.isNotEmpty && next.isNotEmpty && next != r.unit) {
+          imdSetText(
+            r.qty,
+            _num(convertQty(
+              qty,
+              _catalog.factorOf(item, r.unit),
+              _catalog.factorOf(item, next),
+            )),
+          );
+        }
+        r.unit = next;
+      }),
+    );
+    // مغادرة الحقل تجمع الأصناف المكررة تلقائيًا وتعيد توزيع الوحدات.
+    final qty = Focus(
+      onFocusChange: (has) {
+        if (!has) _autoConsolidate(rows);
+      },
+      child: ImdFld(controller: r.qty, number: true, onChanged: (_) => setState(() {})),
+    );
+    // **حالة الأسطوانة في صفّها لا تحته.**
+    final refill = it != null && it.isRefillable;
+    final cy = ImdSelect<String>(
+      value: r.cy,
+      items: CylAction.returnOptions,
+      onChanged: (v) => setState(() => r.cy = v ?? r.cy),
+    );
+    final delete = ImdIconButton(
+      icon: 'x',
+      tooltip: 'حذف السطر',
+      kind: ImdBtnKind.danger,
+      onPressed: () => setState(() {
+        rows.remove(r);
+        r.qty.dispose();
+        if (rows.isEmpty) rows.add(_Row());
+      }),
+    );
+    return (
+      refill: refill,
+      meta: meta,
+      balance: balance,
+      picker: picker,
+      unit: unit,
+      qty: qty,
+      cy: cy,
+      delete: delete,
+    );
+  }
+
+  /// عرض سطح المكتب: الجدول الكثيف المشترك — يخدم تبويبَي المرتجعات كليهما.
+  Widget _desktopTable(BuildContext context, List<_Row> rows, String metaLabel) {
+    final fields = [for (final r in rows) _rowFields(rows, r, metaLabel)];
+    final anyRefill = fields.any((f) => f.refill);
+    const cell = ImdEntryTable.cell;
+
+    return ImdEntryTable(
+      columns: [
+        const ImdCol('الصنف', flex: 3),
+        const ImdCol('الرصيد', width: 96),
+        const ImdCol('الوحدة', width: 112),
+        const ImdCol('الكمية', width: 88),
+        if (anyRefill) const ImdCol('حالة الأسطوانة', width: 165),
+        const ImdCol('', width: 56),
+      ],
+      rowKeys: [for (final r in rows) r.key],
+      rows: [
+        for (final f in fields)
+          [
+            cell(f.picker),
+            cell(f.balance),
+            cell(f.unit),
+            cell(f.qty),
+            if (anyRefill) cell(f.refill ? f.cy : const SizedBox.shrink()),
+            cell(f.delete),
+          ],
+      ],
+    );
+  }
+
+  /// عرض الجوال: بطاقةٌ معنونة لكل صنف — الشاشة الضيّقة لا تتّسع لرأس جدول.
+  Widget _rowView(BuildContext context, int index, List<_Row> rows, _Row r, String metaLabel) {
+    final f = _rowFields(rows, r, metaLabel);
+    return ImdRvRow(
+      index: index,
+      trailing: _baseHint(r),
+      child: ImdEntryRowGrid(
+        item: f.picker,
+        meta: f.meta,
+        unit: f.unit,
+        qty: f.qty,
+        extras: [if (f.refill) ('حالة الأسطوانة', f.cy)],
+        actions: [f.delete],
+      ),
+    );
+  }
+
+  /// `retValidateUnitLive()`
+  List<ImdCheck> _validateUnit() {
+    final items = <ImdCheck>[];
+    if (_uWh.isEmpty) items.add(const ImdCheck('warn', 'المستودع غير محدد', 'اختَر المستودع المستلم للمرتجع.'));
+    if (_uUnit.isEmpty) items.add(const ImdCheck('warn', 'الوحدة غير محددة', 'اختَر الوحدة التي أعادت الأصناف.'));
+    if (imdIsFuture(_uDate)) items.add(const ImdCheck('err', 'تاريخ غير صالح', 'تاريخ المرتجع لا يمكن أن يكون في المستقبل.'));
+    final c = _collect(_uRows, false);
+    if (c.err.isNotEmpty) items.add(ImdCheck('err', 'مشكلة في السطور', c.err.replaceFirst(RegExp(r'^✖\s*'), '')));
+    if (c.rows.isEmpty) items.add(const ImdCheck('warn', 'لا توجد أصناف بعد', 'أضف صنفًا واحدًا على الأقل قبل الاعتماد.'));
+    items.add(ImdCheck('ok', 'نوع المرتجع الحالي',
+        _cond == 'GOOD' ? 'مرتجع صالح — سيُعاد للمخزون عند الاعتماد.' : 'مرتجع تالف — سيسجل توثيقيًا بدون إضافة رصيد.'));
+    return items;
+  }
+
+  /// `retValidateSupplierLive()`
+  List<ImdCheck> _validateSupplier() {
+    final items = <ImdCheck>[];
+    if (_sWh.isEmpty) items.add(const ImdCheck('warn', 'المستودع غير محدد', 'اختَر المستودع الذي سيخرج منه مرتجع المورد.'));
+    if (_sSup.isEmpty) items.add(const ImdCheck('warn', 'المورد غير محدد', 'اختَر الجهة الموردة قبل الاعتماد.'));
+    if (imdIsFuture(_sDate)) items.add(const ImdCheck('err', 'تاريخ غير صالح', 'تاريخ المرتجع لا يمكن أن يكون في المستقبل.'));
+    if (_sOrig.text.trim().isEmpty) {
+      items.add(const ImdCheck('warn', 'مرجع السند الأصلي غير مدخل', 'مش إجباري تقنيًا، لكن مهم جدًا للتتبع والمراجعة.'));
+    }
+    if (_sNotes.text.trim().isEmpty) {
+      items.add(const ImdCheck('warn', 'سبب الإرجاع غير مكتوب', 'اكتب سبب الإرجاع لتقليل اللخبطة والمراجعات اليدوية.'));
+    }
+    final c = _collect(_sRows, true);
+    if (c.err.isNotEmpty) items.add(ImdCheck('err', 'مشكلة في السطور', c.err.replaceFirst(RegExp(r'^✖\s*'), '')));
+    if (c.rows.isEmpty) items.add(const ImdCheck('warn', 'لا توجد أصناف بعد', 'أضف صنفًا واحدًا على الأقل قبل الاعتماد.'));
+    final bal = _balError(c.rows, _sWh);
+    if (bal.isNotEmpty) items.add(ImdCheck('err', 'الرصيد لا يكفي', bal.replaceFirst(RegExp(r'^✖\s*'), '')));
+    return items;
+  }
+
+  /// `retSaveUnit()`
+  Future<void> _saveUnit() async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'returns', 'create')) return;
+    if (_uWh.isNotEmpty && !perm.canWh(_uWh)) return showImdToast(context, Perm.scopeBlock(_uWh));
+    final frozen = await _moves.frozenMessage(_uWh);
+    if (!mounted) return;
+    if (frozen != null) return showImdToast(context, frozen);
+    if (_uWh.isEmpty) return showImdToast(context, '✖ اختر المستودع');
+    if (_uUnit.isEmpty) return showImdToast(context, '✖ اختر الوحدة المرتجعة');
+    if (_uDate.isEmpty) return showImdToast(context, '✖ اختر تاريخ المرتجع');
+    if (imdIsFuture(_uDate)) return showImdToast(context, '✖ تاريخ المرتجع لا يمكن أن يكون في المستقبل');
+    if (_uRef.isEmpty) return showImdToast(context, '✖ المرجع غير جاهز — أعد فتح الشاشة');
+    final c = _collect(_uRows, false);
+    if (c.err.isNotEmpty) return showImdToast(context, c.err);
+    if (c.rows.isEmpty) return showImdToast(context, '✖ أضف صنفًا واحدًا على الأقل');
+    final isGood = _cond == 'GOOD';
+    setState(() => _busy = true);
+    try {
+      if (await _moves.hasRefConflict('returns', _uRef, '')) {
+        if (mounted) showImdToast(context, '✖ يوجد مرتجع سابق بنفس المرجع — استخدم مرجعًا مختلفًا');
+        return;
+      }
+      if (!mounted) return;
+      final ok = await imdConfirm(
+        context,
+        isGood ? 'اعتماد المرتجع وإضافة الكميات إلى الرصيد؟' : 'اعتماد المرتجع كإتلاف (لن تُضاف الكميات إلى الرصيد)؟',
+      );
+      if (!ok || !mounted) return;
+      final actor = context.read<AuthService>().currentUser;
+      final res = await _moves.saveReturn(
+        warehouse: _uWh,
+        party: _uUnit,
+        beneficiaryUnitId: _unitIdOf(_uUnit),
+        beneficiaryUnitName: _uUnit,
+        date: _uDate,
+        lines: c.rows,
+        type: 'FROM_UNIT',
+        condition: isGood ? 'صالحة' : 'تالفة',
+        refNo: _uRef,
+        notes: _uNotes.text.trim(),
+        createdBy: actor?.email ?? '',
+        actor: actor,
+      );
+      if (!mounted) return;
+      if (!res.ok) return showImdToast(context, res.error);
+      if (!mounted) return;
+      showImdToast(context, isGood ? '🎉 تم تسجيل المرتجع وإضافته للرصيد' : '✔ تم تسجيل المرتجع كإتلاف');
+      await _fetch();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// `retSaveSupplier()`
+  Future<void> _saveSupplier() async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'returns', 'create')) return;
+    if (_sWh.isNotEmpty && !perm.canWh(_sWh)) return showImdToast(context, Perm.scopeBlock(_sWh));
+    final frozen = await _moves.frozenMessage(_sWh);
+    if (!mounted) return;
+    if (frozen != null) return showImdToast(context, frozen);
+    if (_sWh.isEmpty) return showImdToast(context, '✖ اختر المستودع');
+    if (_sSup.isEmpty) return showImdToast(context, '✖ اختر الجهة الموردة');
+    if (_sDate.isEmpty) return showImdToast(context, '✖ اختر تاريخ المرتجع');
+    if (imdIsFuture(_sDate)) return showImdToast(context, '✖ تاريخ المرتجع لا يمكن أن يكون في المستقبل');
+    if (_sRef.isEmpty) return showImdToast(context, '✖ المرجع غير جاهز — أعد فتح الشاشة');
+    final c = _collect(_sRows, true);
+    if (c.err.isNotEmpty) return showImdToast(context, c.err);
+    if (c.rows.isEmpty) return showImdToast(context, '✖ أضف صنفًا واحدًا على الأقل');
+    final bal = _balError(c.rows, _sWh);
+    if (bal.isNotEmpty) return showImdToast(context, bal);
+    setState(() => _busy = true);
+    try {
+      if (await _moves.hasRefConflict('returns', _sRef, '')) {
+        if (mounted) showImdToast(context, '✖ يوجد مرتجع سابق بنفس المرجع — استخدم مرجعًا مختلفًا');
+        return;
+      }
+      if (!mounted) return;
+      if (!await imdConfirm(context, 'اعتماد مرتجع المورّد؟ سيتم خصم الكميات من الرصيد الحالي.')) return;
+      if (!mounted) return;
+      final actor = context.read<AuthService>().currentUser;
+      final res = await _moves.saveReturn(
+        warehouse: _sWh,
+        party: _sSup,
+        date: _sDate,
+        lines: c.rows,
+        type: 'TO_SUPPLIER',
+        origRef: _sOrig.text.trim(),
+        refNo: _sRef,
+        notes: _sNotes.text.trim(),
+        createdBy: actor?.email ?? '',
+        actor: actor,
+      );
+      if (!mounted) return;
+      if (!res.ok) return showImdToast(context, res.error);
+      if (!mounted) return;
+      showImdToast(context, '✔ تم تسجيل مرتجع المورّد وخصم الرصيد');
+      await _fetch();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// `retPrint(isUnit)`
+  Future<void> _print(bool isUnit) async {
+    if (!Perm.of(context).guard(context, 'returns', 'print')) return;
+    final c = _collect(isUnit ? _uRows : _sRows, false);
+    if (c.rows.isEmpty) {
+      return showImdToast(context, '✖ لا توجد أصناف للطباعة${c.err.isNotEmpty ? ' — ${c.err}' : ''}');
+    }
+    // الورق (A4 أو حراري): المرتجع بلا نسخٍ مُعنونة.
+    final kind = isUnit ? VoucherKind.returnFromUnit : VoucherKind.returnToSupplier;
+    final options = await askVoucherPrint(context, _db, kind);
+    if (options == null || !mounted) return;
+    await VoucherPrint.print(
+      options: options,
+      db: _db,
+      title: isUnit ? 'سند مرتجع من وحدة مستفيدة' : 'سند مرتجع إلى مورّد',
+      kind: isUnit ? VoucherKind.returnFromUnit : VoucherKind.returnToSupplier,
+      condition: isUnit ? (_cond == 'GOOD' ? 'صالحة' : 'تالفة') : '',
+      origRef: isUnit ? '' : _sOrig.text.trim(),
+      refNo: isUnit ? _uRef : _sRef,
+      date: isUnit ? _uDate : _sDate,
+      warehouse: isUnit ? _uWh : _sWh,
+      party: isUnit ? _uUnit : _sSup,
+      notes: isUnit ? _uNotes.text.trim() : _sNotes.text.trim(),
+      lines: [
+        for (final l in c.rows)
+          VoucherLine(
+            itemName: l.itemName,
+            unitName: l.unitName,
+            qty: l.qty,
+            itemCode: l.itemCode,
+            notes: l.notes,
+            operation: CylAction.label(l.cylinderAction),
+          ),
+      ],
+    );
+  }
+
+  // ───────────────────────── السجل ─────────────────────────
+
+}
+// ==================== END FILE: lib/features/inventory/returns_screen.dart ====================
+
+// ==================== FILE: lib/features/inventory/opening_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/print/document_pdf.dart';
+import '../../core/print/print_format.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/ui/imd_icon.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import 'doc_kit.dart' show ImdEntryTable;
+import '../../data/db/app_database.dart';
+import '../../data/repos/audit_repo.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/movements_repo.dart';
+import '../../data/repos/settings_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/line_consolidation.dart';
+import '../../domain/opening_breakdown.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../domain/print_forms.dart';
+import '../../data/migration/excel_templates/excel_templates.dart' show TemplateKind;
+import '../excel_templates/excel_templates_dialog.dart';
+
+/// الأرصدة الافتتاحية:
+/// بحث + طباعة كشف + جدول (الكود، الصنف، الحالة، الرصيد الافتتاحي، إجراء).
+/// الرصيد يُثبَّت **لمستودع محدد** لأن أرصدة النظام
+/// مفصولة بالمستودعات (دفتر `stock-ledger`)، فأُضيف اختيار المستودع إلى شريط البحث.
+class OpeningScreen extends StatefulWidget {
+  const OpeningScreen({super.key});
+
+  @override
+  State<OpeningScreen> createState() => _OpeningScreenState();
+}
+
+class _OpeningScreenState extends State<OpeningScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+  late final MovementsRepo _moves = MovementsRepo(_db);
+  late final Perm _perm = Perm.of(context);
+
+  final _q = TextEditingController();
+  final Map<String, TextEditingController> _inputs = {};
+
+  /// الأسطوانات (الأصناف القابلة للتعبئة): الممتلئة والفارغة — مجموعهما الرصيد.
+  final Map<String, TextEditingController> _fullIn = {};
+  final Map<String, TextEditingController> _emptyIn = {};
+
+  /// الرصيد الافتتاحي المثبَّت لكل صنف في المستودع المختار (بتفصيله كما أُدخل).
+  Map<String, OpeningBalance> _opens = const {};
+
+  List<Item> _items = const [];
+  List<Warehouse> _warehouses = const [];
+  Map<String, double> _balances = const {};
+
+  /// تاريخ آخر رصيد افتتاحي مُثبَّت لكل صنف في المستودع المختار (`openingSet/openingDate`).
+  Map<String, String> _openingDate = const {};
+  String _warehouse = '';
+  bool _loading = true;
+
+  ImdScreenActions? _screenActions;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _screenActions = ImdScreenActions.maybeOf(context)
+      ?..register(onSave: _saveAll, onPrint: _print, onRefresh: _load);
+  }
+
+  @override
+  void dispose() {
+    _screenActions?.clear();
+    _q.dispose();
+    for (final c in [..._inputs.values, ..._fullIn.values, ..._emptyIn.values]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  /// `opbLoad()`
+  Future<void> _load() async {
+    final items = await _catalog.items();
+    final whs = await _catalog.warehouses(scope: _perm.scope);
+    if (!mounted) return;
+    setState(() {
+      _items = items;
+      _warehouses = whs;
+      if (_warehouse.isEmpty && whs.isNotEmpty) _warehouse = whs.first.name;
+      _loading = false;
+    });
+    await _refresh();
+  }
+
+  Future<void> _refresh() async {
+    if (_warehouse.isEmpty) return;
+    final bal = await _moves.balances(warehouse: _warehouse);
+    final dates = await _catalog.openingDates(_warehouse);
+    final opens = await _catalog.openings(_warehouse);
+    if (mounted) {
+      setState(() {
+        _balances = bal;
+        _openingDate = dates;
+        _opens = opens;
+        // حقول الأسطوانات تُبنى من تفصيل المستودع المختار.
+        for (final c in [..._fullIn.values, ..._emptyIn.values]) {
+          c.dispose();
+        }
+        _fullIn.clear();
+        _emptyIn.clear();
+      });
+    }
+  }
+
+  bool get _writable => _perm.admin || _perm.manage('opening');
+
+  List<Item> _rows() {
+    final q = _q.text.trim().toLowerCase();
+    return _items
+        .where((i) => q.isEmpty || i.name.toLowerCase().contains(q) || i.code.toLowerCase().contains(q))
+        .toList();
+  }
+
+  /// زر «💾 حفظ» في الجدول.
+  /// الوحدة التي يُدخَل بها رصيد كل صنف — أساسيّته ما لم تُبدَّل.
+  ///
+  /// **الرصيد يُخزَّن بالوحدة الأساسية دائمًا**، والاختيار هنا لغةُ الإدخال
+  /// لا لغةُ التخزين: من يعدّ أكياسًا يكتب «٢٧» ويحفظ النظام «١١٠٠ كجم».
+  final Map<String, String> _unitOf = {};
+
+  String _unit(Item item) =>
+      _unitOf[item.id] ?? (item.baseUnit.isEmpty ? 'وحدة' : item.baseUnit);
+
+  /// تبديل الوحدة يعيد كتابة الكمية بثبات مقدارها الفعلي.
+  void _switchUnit(Item item, String next) {
+    final now = _unit(item);
+    if (next.isEmpty || next == now) return;
+    final ctrl = _inputs[item.id];
+    final qty = double.tryParse(ctrl?.text.trim() ?? '') ?? 0;
+    setState(() {
+      _unitOf[item.id] = next;
+      if (ctrl != null && qty > 0) {
+        imdSetText(
+          ctrl,
+          _plainQty(convertQty(
+            qty,
+            _catalog.factorOf(item, now),
+            _catalog.factorOf(item, next),
+          )),
+        );
+      }
+    });
+  }
+
+  /// هل كُتب في حقل هذا الصنف نصٌّ لا يُحلَّل رقمًا صحيحًا موجبًا؟
+  /// حقلٌ فارغ ليس خطأً — هو ببساطة صنفٌ لم يُعدَّل.
+  bool _hasInvalidText(Item item) {
+    bool bad(TextEditingController? c) {
+      final txt = c?.text.trim() ?? '';
+      if (txt.isEmpty) return false;
+      final typed = double.tryParse(txt);
+      return typed == null || typed < 0;
+    }
+
+    return bad(_inputs[item.id]) || bad(_fullIn[item.id]) || bad(_emptyIn[item.id]);
+  }
+
+  OpeningBreakdown _breakdownOf(String itemId) => OpeningBreakdown.decode(_opens[itemId]?.breakdown);
+
+  TextEditingController _cylCtrl(Map<String, TextEditingController> m, Item item, double? v) =>
+      m.putIfAbsent(item.id, () => TextEditingController(text: v == null ? '' : _plainQty(v)));
+
+  /// الممتلئة والفارغة المكتوبتان لأسطوانة، أو `null` إن تُركتا فارغتين.
+  ({double full, double empty})? _typedCyl(Item item) {
+    if (!item.isRefillable) return null;
+    final f = _fullIn[item.id]?.text.trim() ?? '', e = _emptyIn[item.id]?.text.trim() ?? '';
+    if (f.isEmpty && e.isEmpty) return null;
+    final full = f.isEmpty ? 0.0 : double.tryParse(f), empty = e.isEmpty ? 0.0 : double.tryParse(e);
+    if (full == null || empty == null || full < 0 || empty < 0) return null;
+    return (full: full, empty: empty);
+  }
+
+  /// التعديل المعلَّق لصنفٍ واحد، أو `null` إن كان حقله فارغًا أو غير صالح
+  /// أو مطابقًا للرصيد الحالي فعلًا (لا شيء تغيّر ليُحفظ).
+  ///
+  /// الأسطوانة بممتلئتها وفارغتها: الرصيد مجموعهما بوحدة الأساس.
+  ({double typed, double base, String unit, OpeningBreakdown breakdown})? _pendingEdit(Item item) {
+    final cyl = _typedCyl(item);
+    if (cyl != null) {
+      final base = ((cyl.full + cyl.empty) * 1000).round() / 1000;
+      // يُقارَن بالافتتاحي المثبَّت نفسه لا بالرصيد الحالي: حقلان لم يُمسّا بعد حركاتٍ
+      // على الأسطوانات ليسا تعديلًا.
+      final old = _breakdownOf(item.id);
+      final same = _opens.containsKey(item.id) && old.full == cyl.full && old.empty == cyl.empty;
+      if (same) return null;
+      return (
+        typed: base,
+        base: base,
+        unit: item.baseUnit,
+        breakdown: OpeningBreakdown(full: cyl.full, empty: cyl.empty),
+      );
+    }
+    final txt = _inputs[item.id]?.text.trim() ?? '';
+    if (txt.isEmpty) return null;
+    final typed = double.tryParse(txt);
+    if (typed == null || typed < 0) return null;
+    final unit = _unit(item);
+    // ما يُخزَّن أساسيٌّ دائمًا؛ وما كُتب بوحدةٍ أخرى يُحوَّل قبل أن يُقارَن ويُحفظ.
+    final base = convertQty(typed, _catalog.factorOf(item, unit), 1);
+    final current = _balances[item.id] ?? 0;
+    if ((base - current).abs() < 0.0005) return null;
+    // التفصيل كما كُتب (الوحدة والكمية بها) — يُعرض ويُطبع ويُصدَّر به.
+    return (typed: typed, base: base, unit: unit, breakdown: OpeningBreakdown(parts: [(unit, typed)]));
+  }
+
+  /// «حفظ كل التعديلات» — تثبيتٌ جماعيٌّ يشمل الصفوف المعدَّلة فقط، بدل زرٍّ
+  /// لكل صف. من كتب في عشرين حقلًا يعتمدها كلها بتأكيدٍ واحد لا عشرين.
+  Future<void> _saveAll() async {
+    if (!_perm.guard(context, 'opening', PermAction.create)) return;
+    if (_warehouse.isEmpty) {
+      showImdToast(context, '✖ اختر المستودع أولًا', error: true);
+      return;
+    }
+    if (!_perm.canWh(_warehouse)) {
+      showImdToast(context, Perm.scopeBlock(_warehouse), error: true);
+      return;
+    }
+
+    final invalid = _items.where(_hasInvalidText).toList();
+    if (invalid.isNotEmpty) {
+      final names = invalid.take(3).map((i) => i.name).join('، ');
+      showImdToast(
+        context,
+        '✖ رقم غير صالح في: $names'
+        '${invalid.length > 3 ? ' و${nf(invalid.length - 3)} آخر' : ''}',
+        error: true,
+      );
+      return;
+    }
+
+    final edits = <({Item item, double typed, double base, String unit, OpeningBreakdown breakdown})>[];
+    for (final item in _items) {
+      final e = _pendingEdit(item);
+      if (e != null) {
+        edits.add((item: item, typed: e.typed, base: e.base, unit: e.unit, breakdown: e.breakdown));
+      }
+    }
+    if (edits.isEmpty) {
+      showImdToast(context, 'لا توجد تعديلات لحفظها');
+      return;
+    }
+
+    final ok = await imdConfirm(
+      context,
+      'تثبيت الرصيد الافتتاحي لعدد ${nf(edits.length)} صنف في مستودع «$_warehouse»؟\n'
+      'سيُستبدل الرصيد الافتتاحي السابق لكل صنفٍ معدَّل بقيمته الجديدة.',
+      ok: 'تثبيت',
+    );
+    if (!ok) return;
+
+    final date = isoDay(DateTime.now());
+    // تثبيت لا إضافة: يُستبدل الرصيد الافتتاحي السابق لنفس الصنف في نفس المستودع.
+    try {
+      await _catalog.setOpeningBalances(
+        _warehouse,
+        _perm.email,
+        [for (final e in edits) (item: e.item, qty: e.base)],
+        date: date,
+        breakdowns: {for (final e in edits) e.item.id: e.breakdown.encode()},
+      );
+    } on OpeningBlocked catch (e) {
+      if (mounted) showImdToast(context, e.message, error: true);
+      return;
+    }
+    for (final e in edits) {
+      await AuditRepo(_db).write(
+        'OPENING_BALANCE_SET',
+        'openingBalance',
+        'تثبيت رصيد افتتاحي لصنف',
+        details: {
+          'refNo': e.item.code,
+          'qty': e.base,
+          'typed': e.typed,
+          'unit': e.unit,
+          if (!e.breakdown.isEmpty) 'breakdown': e.breakdown.text(_plainQty),
+          'target': e.item.name,
+          'warehouse': _warehouse,
+          'status': 'OPENING_SET',
+          'risk': 'critical',
+        },
+      );
+      _inputs[e.item.id]?.clear();
+    }
+    if (!mounted) return;
+    showImdToast(context, '✔ تم تثبيت ${nf(edits.length)} رصيد افتتاحي');
+    await _refresh();
+  }
+
+  /// `opbPrintReport()`
+  Future<void> _print() async {
+    if (!Perm.of(context).guard(context, 'opening', 'print')) return;
+    final rows = _rows();
+    if (rows.isEmpty) {
+      showImdToast(context, '✖ لا توجد بيانات للطباعة', error: true);
+      return;
+    }
+    final layout = await SettingsRepo(_db).printLayoutFor(PrintForms.opening);
+    var i = 0;
+    await DocumentPdf.printDoc(
+      doc: PrintDoc(
+        title: 'كشف الأرصدة الافتتاحية',
+        headers: const ['م', 'الكود', 'الصنف', 'الرصيد الافتتاحي (كما أُدخل)', 'بوحدة الأساس', 'تاريخ الضبط'],
+        columnFlex: const [1, 2, 5, 5, 3, 3],
+        rows: [
+          for (final x in rows)
+            [
+              (++i).toString(),
+              x.code,
+              x.name,
+              _enteredText(x, print: true),
+              '${printNum(_opens[x.id]?.qty ?? _balances[x.id] ?? 0)} ${x.baseUnit}',
+              _openingDate[x.id] ?? '—',
+            ],
+        ],
+        leftValues: {'date': isoDay(DateTime.now())},
+        fieldValues: {'warehouse': _warehouse, 'notes': 'عدد الأصناف: ${rows.length}'},
+      ),
+      layout: layout,
+    );
+  }
+
+  /// الرصيد الافتتاحي كما أُدخل: «٥٠ كيس + ٣٠ كجم»، والأسطوانة «ممتلئة ١٠ + فارغة ٥»؛
+  /// بلا تفصيل ⇒ الكمية بوحدة الأساس، وبلا رصيدٍ افتتاحي ⇒ «—».
+  String _enteredText(Item x, {bool print = false}) {
+    final o = _opens[x.id];
+    if (o == null) return '—';
+    String fmt(double v) => print ? printNum(v) : nf(v);
+    final b = OpeningBreakdown.decode(o.breakdown);
+    return b.isEmpty ? '${fmt(o.qty)} ${x.baseUnit}' : b.text(fmt);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const ImdPage(children: [ImdLd('جارٍ التحميل…')]);
+    final c = context.imd;
+    final w = _writable;
+    final rows = _rows();
+    final hasCyl = rows.any((x) => x.isRefillable);
+
+    return ImdPage(children: [
+      ImdPageTitle(
+        title: 'الأرصدة الافتتاحية',
+        icon: 'clipboard',
+        subtitle: 'تسجيل واعتماد الأرصدة الأولية للمخازن أو الأصناف الجديدة كنقطة انطلاق دفترية',
+        actions: [
+          ExcelTemplatesButton(kind: TemplateKind.openingBalances, warehouse: _warehouse, onImported: _refresh),
+        ],
+      ),
+      ImdICard(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdSearchBar(
+            controller: _q,
+            hint: 'بحث بالكود أو الاسم…',
+            onChanged: (_) => setState(() {}),
+            actions: [
+              ImdFit(
+                width: 220,
+                child: ImdSelect<String>(
+                  dense: true,
+                  hint: 'المستودع',
+                  items: [for (final x in _warehouses) (x.name, x.name)],
+                  value: _warehouse,
+                  onChanged: (v) async {
+                    setState(() => _warehouse = v ?? '');
+                    await _refresh();
+                  },
+                ),
+              ),
+              ImdButton.outline(
+                label: 'طباعة كشف الأرصدة الافتتاحية',
+                icon: 'printer',
+                small: true,
+                onPressed: _print,
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: ImdEmojiText(
+              '⚠️ تُستخدم هذه الشاشة لتثبيت رصيد بداية التشغيل لكل صنف في المستودع المختار. '
+              'تعديل الرصيد هنا يُصحح الرصيد الحالي مباشرة ويُسجَّل بتاريخه في سجل تدقيق منفصل.',
+              style: TextStyle(fontSize: 12, color: c.muted, height: 1.7),
+            ),
+          ),
+        ]),
+      ),
+      const SizedBox(height: 16),
+      // جدول إدخالٍ كبقية السندات: صفوفٌ ملتصقة وحقولٌ بارتفاع الصفّ نفسه.
+      ImdEntryTable(
+        columns: [
+          const ImdCol('الكود', width: 120),
+          const ImdCol('الصنف', flex: 2),
+          const ImdCol('الحالة', width: 170),
+          const ImdCol('وحدة الصنف', width: 132),
+          const ImdCol('الرصيد الافتتاحي', width: 132),
+          if (hasCyl) const ImdCol('أسطوانات: ممتلئة / فارغة', width: 220),
+          const ImdCol('المثبَّت (كما أُدخل)', flex: 1),
+        ],
+        rowKeys: [for (final x in rows) ValueKey(x.id)],
+        pageSize: 50,
+        empty: 'لا أصناف مطابقة',
+        rows: [
+          for (final x in rows)
+            [
+              ImdEntryTable.textCell(Text(x.code, style: const TextStyle(fontWeight: FontWeight.w700))),
+              ImdEntryTable.textCell(Text(x.name)),
+              ImdEntryTable.textCell(_openingDate.containsKey(x.id)
+                  ? ImdChip('مضبوط (${_openingDate[x.id]})', tone: ImdTone.ok)
+                  : const ImdChip('لم يُضبط بعد', tone: ImdTone.pend)),
+              ImdEntryTable.cell(ImdSelect<String>(
+                value: _unit(x),
+                dense: true,
+                items: [
+                  for (final u in _catalog.unitsDescending(x)) (u.name, u.name),
+                ],
+                onChanged: w ? (v) => _switchUnit(x, v ?? '') : null,
+              )),
+              ImdEntryTable.cell(ImdFld(
+                controller: _inputs.putIfAbsent(
+                  x.id,
+                  () => TextEditingController(text: _plainQty(_balances[x.id] ?? 0)),
+                ),
+                number: true,
+                dense: true,
+                // الأسطوانة بممتلئتها وفارغتها: الكمية مجموعهما.
+                enabled: w && _typedCyl(x) == null,
+              )),
+              if (hasCyl)
+                x.isRefillable
+                    ? ImdEntryTable.cell(Row(children: [
+                        Expanded(
+                          child: ImdFld(
+                            controller: _cylCtrl(_fullIn, x, _breakdownOf(x.id).full),
+                            number: true,
+                            dense: true,
+                            hint: 'ممتلئة',
+                            enabled: w,
+                            onChanged: (_) => setState(() {}),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: ImdFld(
+                            controller: _cylCtrl(_emptyIn, x, _breakdownOf(x.id).empty),
+                            number: true,
+                            dense: true,
+                            hint: 'فارغة',
+                            enabled: w,
+                            onChanged: (_) => setState(() {}),
+                          ),
+                        ),
+                      ]))
+                    : ImdEntryTable.textCell(Text('—', style: TextStyle(color: c.faint))),
+              ImdEntryTable.textCell(Text(_enteredText(x), maxLines: 1, overflow: TextOverflow.ellipsis)),
+            ],
+        ],
+      ),
+      if (w) ...[
+        const SizedBox(height: 12),
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: ImdButton(
+            label: 'حفظ كل التعديلات',
+            icon: 'save',
+            onPressed: _saveAll,
+          ),
+        ),
+      ],
+    ]);
+  }
+
+  static String _plainQty(double v) {
+    final r = (v * 1000).round() / 1000;
+    return r % 1 == 0 ? r.toInt().toString() : r.toString();
+  }
+}
+// ==================== END FILE: lib/features/inventory/opening_screen.dart ====================
+
+// ==================== FILE: lib/features/inventory/destruction_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/print/destruction_print.dart';
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/destructions_repo.dart';
+import '../../data/repos/movements_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/destruction.dart';
+import '../../domain/line_consolidation.dart';
+import 'doc_kit.dart';
+
+/// سطر صنفٍ في المحضر.
+class _Row {
+  _Row({this.itemId = '', this.unit = '', String qty = '', String notes = ''})
+      : qty = TextEditingController(text: qty),
+        notes = TextEditingController(text: notes);
+  String itemId;
+  String unit;
+  final TextEditingController qty;
+  final TextEditingController notes;
+  final key = UniqueKey();
+
+  void dispose() {
+    qty.dispose();
+    notes.dispose();
+  }
+}
+
+/// عضو لجنة قيد التحرير.
+class _Member {
+  _Member([CommitteeMember m = const CommitteeMember()])
+      : name = TextEditingController(text: m.name),
+        rank = TextEditingController(text: m.rank),
+        role = TextEditingController(text: m.role);
+  final TextEditingController name, rank, role;
+  final key = UniqueKey();
+  CommitteeMember get value => CommitteeMember(name: name.text, rank: rank.text, role: role.text);
+  void dispose() {
+    name.dispose();
+    rank.dispose();
+    role.dispose();
+  }
+}
+
+String _num(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+/// «الإتلاف»: محضرٌ رسمي يُخرج من رصيد المستودع ما تلف من الأصناف المخزنية
+/// والأصول الثابتة، بلجنةٍ وسببٍ وطريقة. المسودة لا تمسّ الرصيد، والاعتماد يتحقق
+/// من كفايته ثم يُخرج الكميات، والإلغاء يعيدها. الصلاحية: صفحة `destruction`.
+class DestructionScreen extends StatefulWidget {
+  const DestructionScreen({super.key});
+
+  @override
+  State<DestructionScreen> createState() => _DestructionScreenState();
+}
+
+class _DestructionScreenState extends State<DestructionScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+  late final DestructionsRepo _repo = DestructionsRepo(_db);
+  late final MovementsRepo _moves = MovementsRepo(_db);
+
+  String _tab = 'form';
+  bool _ready = false, _busy = false;
+
+  List<Item> _items = const [];
+  List<Warehouse> _warehouses = const [];
+  Map<String, double> _bal = const {};
+
+  String? _editId;
+  String _ref = '', _wh = '', _date = isoDay(DateTime.now());
+  final _reason = TextEditingController();
+  final _method = TextEditingController();
+  final _place = TextEditingController();
+  final _order = TextEditingController();
+  final _notes = TextEditingController();
+  final List<_Row> _rows = [];
+  final List<_Member> _committee = [];
+
+  List<Destruction>? _log;
+  ImdScreenActions? _screenActions;
+
+  @override
+  void initState() {
+    super.initState();
+    _form();
+    _screenActions = ImdScreenActions.maybeOf(context)
+      ?..register(onSave: () => _save(approve: false), onPrint: _printCurrent, onRefresh: _refresh);
+  }
+
+  @override
+  void dispose() {
+    _screenActions?.clear();
+    for (final c in [_reason, _method, _place, _order, _notes]) {
+      c.dispose();
+    }
+    for (final r in _rows) {
+      r.dispose();
+    }
+    for (final m in _committee) {
+      m.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _refresh() => _tab == 'form' ? _form(keep: true) : _loadLog();
+
+  /// يهيّئ نموذجًا جديدًا ([keep] ⇒ يبقي ما كُتب ويحدّث القوائم وحدها).
+  Future<void> _form({bool keep = false}) async {
+    final perm = Perm.of(context);
+    final items = await _catalog.items();
+    final whs = [for (final w in await _catalog.warehouses(scope: perm.scope)) w];
+    final ref = keep && _ref.isNotEmpty ? _ref : await _repo.nextRef();
+    if (!mounted) return;
+    setState(() {
+      _items = items;
+      _warehouses = whs;
+      if (!keep) {
+        _editId = null;
+        _ref = ref;
+        _date = isoDay(DateTime.now());
+        if (_wh.isEmpty && whs.length == 1) _wh = whs.first.name;
+        for (final c in [_reason, _method, _place, _order, _notes]) {
+          c.clear();
+        }
+        for (final r in _rows) {
+          r.dispose();
+        }
+        _rows
+          ..clear()
+          ..add(_Row());
+        for (final m in _committee) {
+          m.dispose();
+        }
+        _committee
+          ..clear()
+          ..addAll([
+            _Member(const CommitteeMember(role: 'رئيس اللجنة')),
+            _Member(const CommitteeMember(role: 'عضو')),
+            _Member(const CommitteeMember(role: 'عضو')),
+          ]);
+      }
+      _ready = true;
+    });
+    await _loadBalances();
+  }
+
+  Future<void> _loadBalances() async {
+    if (_wh.isEmpty) {
+      if (mounted) setState(() => _bal = const {});
+      return;
+    }
+    final b = await _moves.balances(warehouse: _wh);
+    if (mounted) setState(() => _bal = b);
+  }
+
+  Future<void> _loadLog() async {
+    setState(() => _log = null);
+    final rows = await _repo.list(scope: Perm.of(context).scope);
+    if (mounted) setState(() => _log = rows);
+  }
+
+  Item? _item(String id) => _items.where((i) => i.id == id).firstOrNull;
+
+  /// أسطر المحضر للحفظ، أو رسالة خطأ.
+  ({List<DocLineInput> lines, String err}) _collect() {
+    final out = <DocLineInput>[];
+    for (final r in _rows) {
+      final it = _item(r.itemId);
+      if (it == null) continue;
+      final q = double.tryParse(r.qty.text.trim().replaceAll(',', '')) ?? 0;
+      if (q <= 0) return (lines: const [], err: '✖ أدخل كمية «${it.name}»');
+      final unit = r.unit.isNotEmpty ? r.unit : it.baseUnit;
+      out.add(DocLineInput(
+        itemId: it.id,
+        itemCode: it.code,
+        itemName: it.name,
+        unitName: unit,
+        factor: _catalog.factorOf(it, unit),
+        qty: q,
+        notes: r.notes.text.trim(),
+      ));
+    }
+    return (lines: out, err: '');
+  }
+
+  Future<void> _save({required bool approve}) async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'destruction', approve ? PermAction.approve : PermAction.create)) return;
+    if (_wh.isNotEmpty && !perm.canWh(_wh)) return showImdToast(context, Perm.scopeBlock(_wh));
+    final c = _collect();
+    if (c.err.isNotEmpty) return showImdToast(context, c.err, error: true);
+    if (approve &&
+        !await imdConfirm(context, 'اعتماد محضر الإتلاف $_ref؟\nستُخصم الكميات من رصيد «$_wh» ولا يُعدَّل المحضر بعد اعتماده.',
+            ok: 'اعتماد وإتلاف', danger: true)) {
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _busy = true);
+    try {
+      final actor = context.read<AuthService>().currentUser?.email ?? '';
+      final id = await _repo.save(
+        id: _editId,
+        refNo: _ref,
+        date: _date,
+        warehouse: _wh,
+        lines: c.lines,
+        reason: _reason.text,
+        method: _method.text,
+        place: _place.text,
+        orderRef: _order.text,
+        committee: [for (final m in _committee) m.value],
+        notes: _notes.text,
+        approve: approve,
+        actor: actor,
+        exempt: perm.admin,
+      );
+      if (!mounted) return;
+      showImdToast(context, approve ? '✔ اعتُمد المحضر وخُصمت الكميات' : '💾 حُفظت المسودة — لم تمسّ الرصيد');
+      if (approve) {
+        final doc = await _repo.byId(id);
+        if (doc != null && mounted && Perm.of(context).has('destruction', PermAction.print)) {
+          if (await imdConfirm(context, 'طباعة محضر الإتلاف المعتمد الآن؟', ok: 'طباعة')) await DestructionPrint.print(_db, doc);
+        }
+        await _form();
+      } else {
+        _editId = id;
+      }
+    } on DestructionBlocked catch (e) {
+      if (mounted) showImdToast(context, '✖ ${e.message}', error: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// يطبع النموذج الحالي مسودةً (لا يُحفظ).
+  Future<void> _printCurrent() async {
+    if (!Perm.of(context).guard(context, 'destruction', PermAction.print)) return;
+    final c = _collect();
+    if (c.lines.isEmpty) return showImdToast(context, '✖ لا أصناف للطباعة', error: true);
+    final head = Destruction(
+      id: '', refNo: _ref, date: _date, warehouse: _wh, reason: _reason.text, method: _method.text, place: _place.text,
+      committee: CommitteeMember.encode([for (final m in _committee) m.value]), orderRef: _order.text,
+      status: DestructionStatus.draft, notes: _notes.text, approvedBy: '', cancelReason: '', createdBy: '', createdAt: DateTime.now(),
+    );
+    final lines = [
+      for (final (i, l) in c.lines.indexed)
+        Adjustment(
+          id: '$i', refNo: _ref, date: _date, warehouse: _wh, itemId: l.itemId, itemCode: l.itemCode, itemName: l.itemName,
+          unitName: l.unitName, factor: l.factor, qty: -l.qty, baseQty: -l.baseQty, status: DestructionStatus.draft, notes: l.notes,
+          createdBy: '', createdAt: DateTime.now(), editCount: 0, editLog: '[]', editedBy: '', cancelReason: '', cancelledBy: '',
+          prevStatus: '', sessionId: '', reason: '', approvedBy: '',
+        ),
+    ];
+    await DestructionPrint.print(_db, DestructionDoc(head, lines));
+  }
+
+  /// يفتح محضرًا من السجل: المسودة للتعديل، وغيرها للطباعة.
+  Future<void> _open(Destruction d) async {
+    final doc = await _repo.byId(d.id);
+    if (doc == null || !mounted) return;
+    if (d.status != DestructionStatus.draft) {
+      if (Perm.of(context).guard(context, 'destruction', PermAction.print)) await DestructionPrint.print(_db, doc);
+      return;
+    }
+    for (final r in _rows) {
+      r.dispose();
+    }
+    for (final m in _committee) {
+      m.dispose();
+    }
+    setState(() {
+      _tab = 'form';
+      _editId = d.id;
+      _ref = d.refNo;
+      _wh = d.warehouse;
+      _date = d.date;
+      _reason.text = d.reason;
+      _method.text = d.method;
+      _place.text = d.place;
+      _order.text = d.orderRef;
+      _notes.text = d.notes;
+      _rows
+        ..clear()
+        ..addAll([for (final l in doc.lines) _Row(itemId: l.itemId, unit: l.unitName, qty: _num(-l.qty), notes: l.notes)]);
+      if (_rows.isEmpty) _rows.add(_Row());
+      _committee
+        ..clear()
+        ..addAll([for (final m in doc.committee) _Member(m)]);
+      if (_committee.isEmpty) _committee.add(_Member(const CommitteeMember(role: 'رئيس اللجنة')));
+    });
+    await _loadBalances();
+  }
+
+  Future<void> _cancel(Destruction d) async {
+    if (!Perm.of(context).guard(context, 'destruction', PermAction.delete)) return;
+    final reason = await imdPrompt(context, 'سبب إلغاء المحضر ${d.refNo}${d.status == DestructionStatus.completed ? ' (تعود كمياته إلى الرصيد)' : ''}:');
+    if (reason == null || reason.trim().isEmpty || !mounted) return;
+    try {
+      await _repo.cancel(d.id, reason: reason, actor: context.read<AuthService>().currentUser?.email ?? '');
+      if (mounted) showImdToast(context, '✔ أُلغي المحضر');
+      await _loadLog();
+    } on DestructionBlocked catch (e) {
+      if (mounted) showImdToast(context, '✖ ${e.message}', error: true);
+    }
+  }
+
+  // ───────────────────────── العرض ─────────────────────────
+
+  /// سطر الجوال: بطاقةٌ معنونة لكل صنف (الشاشة الضيّقة لا تتّسع لرأس جدول).
+  Widget _mobileRow(BuildContext context, int index, _Row r) {
+    final it = _item(r.itemId);
+    final units = it == null ? const <ItemUnit>[] : _catalog.unitsOf(it);
+    final shown = it == null ? null : displayBalance(it, _bal[it.id] ?? 0);
+    final picker = ImdItemPicker(
+      items: _items,
+      value: r.itemId,
+      onChanged: (v) => setState(() {
+        r.itemId = v;
+        final nit = _item(v);
+        r.unit = nit?.baseUnit ?? '';
+      }),
+      detailOf: (i) {
+        final b = displayBalance(i, _bal[i.id] ?? 0);
+        return '${i.isAsset ? 'أصل ثابت · ' : ''}رصيد ${nf(b.qty)} ${b.unit}';
+      },
+    );
+    final unit = ImdUnitPicker(
+      units: [for (final u in units) u.name],
+      value: r.unit,
+      onChanged: (v) => setState(() {
+        final q = double.tryParse(r.qty.text.trim()) ?? 0;
+        if (it != null && q > 0 && r.unit.isNotEmpty && v.isNotEmpty && v != r.unit) {
+          imdSetText(r.qty, _num(convertQty(q, _catalog.factorOf(it, r.unit), _catalog.factorOf(it, v))));
+        }
+        r.unit = v;
+      }),
+    );
+    final qty = ImdFld(controller: r.qty, number: true, onChanged: (_) => setState(() {}));
+    final notes = ImdFld(controller: r.notes, hint: 'حالة التلف');
+    final delete = ImdIconButton(
+      icon: 'x',
+      tooltip: 'حذف السطر',
+      kind: ImdBtnKind.danger,
+      onPressed: () => setState(() {
+        _rows.remove(r);
+        r.dispose();
+        if (_rows.isEmpty) _rows.add(_Row());
+      }),
+    );
+    return ImdRvRow(
+      index: index,
+      child: ImdEntryRowGrid(
+        item: picker,
+        meta: shown == null ? '' : 'رصيد «$_wh»: ${nf(shown.qty)} ${shown.unit}',
+        unit: unit,
+        qty: qty,
+        extras: [('ملاحظات', notes)],
+        actions: [delete],
+      ),
+    );
+  }
+
+  Widget _table(BuildContext context) {
+    const cell = ImdEntryTable.cell;
+    if (ImdBp.of(context).mobile) {
+      return Column(children: [
+        for (final (i, r) in _rows.indexed) KeyedSubtree(key: r.key, child: _mobileRow(context, i + 1, r)),
+      ]);
+    }
+    return ImdEntryTable(
+      columns: const [
+        ImdCol('الصنف', flex: 3),
+        ImdCol('النوع', width: 90),
+        ImdCol('الرصيد', width: 96),
+        ImdCol('الوحدة', width: 112),
+        ImdCol('الكمية المتلفة', width: 104),
+        ImdCol('الملاحظات', flex: 2),
+        ImdCol('', width: 56),
+      ],
+      rowKeys: [for (final r in _rows) r.key],
+      rows: [
+        for (final r in _rows)
+          () {
+            final it = _item(r.itemId);
+            final shown = it == null ? null : displayBalance(it, _bal[it.id] ?? 0);
+            final units = it == null ? const <ItemUnit>[] : _catalog.unitsOf(it);
+            return [
+              cell(ImdItemPicker(
+                items: _items,
+                value: r.itemId,
+                onChanged: (v) => setState(() {
+                  r.itemId = v;
+                  r.unit = _item(v)?.baseUnit ?? '';
+                }),
+                detailOf: (i) {
+                  final b = displayBalance(i, _bal[i.id] ?? 0);
+                  return '${i.isAsset ? 'أصل ثابت · ' : ''}رصيد ${nf(b.qty)} ${b.unit}';
+                },
+              )),
+              cell(Center(child: Text(it == null ? '' : (it.isAsset ? 'أصل ثابت' : 'مخزني'), style: const TextStyle(fontSize: 12)))),
+              cell(ImdEntryBalanceCell(shown == null ? '' : '${nf(shown.qty)} ${shown.unit}')),
+              cell(ImdUnitPicker(
+                units: [for (final u in units) u.name],
+                value: r.unit,
+                onChanged: (v) => setState(() {
+                  final q = double.tryParse(r.qty.text.trim()) ?? 0;
+                  if (it != null && q > 0 && r.unit.isNotEmpty && v.isNotEmpty && v != r.unit) {
+                    imdSetText(r.qty, _num(convertQty(q, _catalog.factorOf(it, r.unit), _catalog.factorOf(it, v))));
+                  }
+                  r.unit = v;
+                }),
+              )),
+              cell(ImdFld(controller: r.qty, number: true, onChanged: (_) => setState(() {}))),
+              cell(ImdFld(controller: r.notes, hint: 'حالة التلف')),
+              cell(ImdIconButton(
+                icon: 'x',
+                tooltip: 'حذف السطر',
+                kind: ImdBtnKind.danger,
+                onPressed: () => setState(() {
+                  _rows.remove(r);
+                  r.dispose();
+                  if (_rows.isEmpty) _rows.add(_Row());
+                }),
+              )),
+            ];
+          }(),
+      ],
+    );
+  }
+
+  Widget _committeeCard(BuildContext context) => ImdICard(
+        title: 'لجنة الإتلاف (بترتيب التوقيع)',
+        icon: 'users',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (final m in _committee)
+            Padding(
+              key: m.key,
+              padding: const EdgeInsets.only(bottom: 8),
+              child: ImdGrid(columns: 4, minItemWidth: 150, gap: 8, children: [
+                ImdLabeled('الصفة', ImdFld(controller: m.role, suggestions: DestructionChoices.roles)),
+                ImdLabeled('الرتبة', ImdFld(controller: m.rank)),
+                ImdLabeled('الاسم', ImdFld(controller: m.name)),
+                Align(
+                  alignment: AlignmentDirectional.bottomStart,
+                  child: ImdIconButton(
+                    icon: 'trash',
+                    tooltip: 'حذف العضو',
+                    kind: ImdBtnKind.danger,
+                    onPressed: () => setState(() {
+                      _committee.remove(m);
+                      m.dispose();
+                    }),
+                  ),
+                ),
+              ]),
+            ),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ImdButton.outline(
+                label: 'إضافة عضو', icon: 'plus', small: true, onPressed: () => setState(() => _committee.add(_Member(const CommitteeMember(role: 'عضو'))))),
+          ),
+        ]),
+      );
+
+  List<Widget> _formBody(BuildContext context) {
+    final c = _collect();
+    final problems = DestructionRules.problems(
+      warehouse: _wh,
+      date: _date,
+      reason: _reason.text,
+      lines: [for (final l in c.lines) DestructionLine(itemId: l.itemId, itemName: l.itemName, baseQty: l.baseQty)],
+      committee: [for (final m in _committee) m.value],
+      approve: true,
+      today: DateTime.now(),
+    );
+    final short = [
+      for (final l in c.lines)
+        if (l.baseQty > (_bal[l.itemId] ?? 0) + 1e-9) l.itemName,
+    ];
+    return [
+      ImdICard(
+        title: 'بيانات المحضر',
+        icon: 'file',
+        child: ImdGrid(columns: 4, minItemWidth: 190, gap: 10, children: [
+          ImdLabeled(
+            'المستودع *',
+            ImdSelect<String>(
+              value: _wh,
+              items: [('', '— اختر المستودع —'), for (final w in _warehouses) (w.name, w.name)],
+              onChanged: (v) {
+                setState(() => _wh = v ?? '');
+                _loadBalances();
+              },
+            ),
+          ),
+          ImdLabeled('تاريخ المحضر', ImdDateField(value: _date, onChanged: (v) => setState(() => _date = v))),
+          ImdLabeled('رقم المحضر', ImdReadonlyField(text: _ref)),
+          ImdLabeled('رقم الأمر / البرقية', ImdFld(controller: _order)),
+          ImdLabeled('سبب الإتلاف *', ImdFld(controller: _reason, suggestions: DestructionChoices.reasons, onChanged: (_) => setState(() {}))),
+          ImdLabeled('طريقة الإتلاف', ImdFld(controller: _method, suggestions: DestructionChoices.methods)),
+          ImdLabeled('مكان الإتلاف', ImdFld(controller: _place)),
+          ImdLabeled('ملاحظات', ImdFld(controller: _notes)),
+        ]),
+      ),
+      ImdICard(
+        title: 'الأصناف التالفة (مخزنية أو أصول ثابتة)',
+        icon: 'package',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _table(context),
+          const SizedBox(height: 8),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ImdButton.outline(label: '+ سطر جديد', small: true, onPressed: () => setState(() => _rows.add(_Row()))),
+          ),
+        ]),
+      ),
+      _committeeCard(context),
+      ImdValidationBox(title: 'فحص قبل الاعتماد', items: [
+        for (final p in problems) ImdCheck('err', 'لا يُعتمد بعد', p),
+        for (final n in short) ImdCheck('err', 'الرصيد لا يكفي', 'كمية «$n» أكبر من رصيده في $_wh'),
+        if (problems.isEmpty && short.isEmpty) ImdCheck('ok', 'جاهز للاعتماد', '${nf(c.lines.length)} صنفًا · لجنة من ${nf(_committee.where((m) => m.name.text.trim().isNotEmpty).length)} أعضاء'),
+      ]),
+    ];
+  }
+
+  Widget _logView(BuildContext context) {
+    final rows = _log;
+    if (rows == null) return const ImdLd('جارٍ تحميل المحاضر…');
+    final perm = Perm.of(context);
+    return ImdTable(
+      pageSize: 50,
+      columns: const [
+        ImdCol('رقم المحضر'),
+        ImdCol('التاريخ'),
+        ImdCol('المستودع'),
+        ImdCol('السبب', flex: 2),
+        ImdCol('الحالة'),
+        ImdCol(''),
+      ],
+      rows: [
+        for (final d in rows)
+          [
+            Text(d.refNo, style: const TextStyle(fontWeight: FontWeight.w700)),
+            Text(arDay(d.date)),
+            Text(d.warehouse),
+            Text(d.reason.isEmpty ? '—' : d.reason),
+            ImdChip(DestructionStatus.label(d.status),
+                tone: d.status == DestructionStatus.completed ? ImdTone.ok : d.status == DestructionStatus.cancelled ? ImdTone.off : ImdTone.pend),
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              ImdIconButton(
+                icon: d.status == DestructionStatus.draft ? 'edit' : 'printer',
+                tooltip: d.status == DestructionStatus.draft ? 'فتح المسودة' : 'طباعة المحضر',
+                onPressed: () => _open(d),
+              ),
+              if (d.status != DestructionStatus.cancelled && perm.canDelete('destruction'))
+                ImdIconButton(icon: 'x', tooltip: 'إلغاء المحضر', kind: ImdBtnKind.danger, onPressed: () => _cancel(d)),
+            ]),
+          ],
+      ],
+      empty: 'لا محاضر إتلاف بعد',
+      onRowTap: null,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final head = [
+      ImdPageTitle(
+        title: 'الإتلاف',
+        icon: 'trash',
+        subtitle: 'محاضر إتلاف رسمية للأصناف المخزنية والأصول الثابتة التالفة — تُخصم من الرصيد عند الاعتماد',
+        actions: [
+          ImdSegmented<String>(
+            value: _tab,
+            onChanged: (v) {
+              setState(() => _tab = v);
+              if (v == 'log') _loadLog();
+            },
+            tabs: const [
+              ImdTab('form', 'محضر جديد', icon: 'file'),
+              ImdTab('log', 'سجل المحاضر', icon: 'list'),
+            ],
+          ),
+        ],
+      ),
+    ];
+    if (_tab == 'log') return ImdPage(children: [...head, _logView(context)]);
+    if (!_ready) return ImdPage(children: [...head, const ImdLd('جارٍ التهيئة…')]);
+    final perm = Perm.of(context);
+    return ImdStickyPage(
+      sticky: ImdStickyActions(
+        caption: _editId == null ? 'محضر جديد' : 'تعديل مسودة $_ref',
+        children: [
+          ImdButton.outline(label: 'محضر جديد', icon: 'plus', small: true, onPressed: _busy ? null : () => _form()),
+          if (perm.has('destruction', PermAction.print))
+            ImdButton.outline(label: 'طباعة', icon: 'printer', small: true, onPressed: _busy ? null : _printCurrent),
+          if (perm.has('destruction', PermAction.create))
+            ImdButton.outline(label: 'حفظ مسودة', icon: 'save', small: true, busy: _busy, onPressed: () => _save(approve: false)),
+          if (perm.has('destruction', PermAction.approve))
+            ImdButton(label: 'اعتماد وإتلاف', icon: 'check', busy: _busy, onPressed: () => _save(approve: true)),
+        ],
+      ),
+      children: [...head, ..._formBody(context)],
+    );
+  }
+}
+// ==================== END FILE: lib/features/inventory/destruction_screen.dart ====================
+
+// ==================== FILE: lib/features/inventory/pending_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_icon.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/movements_repo.dart';
+
+/// أوامر التوريد المعلقة — نقل مطابق لـ `renderPendingOrders()`:
+/// أوامر الصرف (status=ORDER) مجمّعة برقم المرجع، مع اعتمادها وخصم الرصيد أو رفضها بسبب.
+class PendingScreen extends StatefulWidget {
+  const PendingScreen({super.key});
+
+  @override
+  State<PendingScreen> createState() => _PendingScreenState();
+}
+
+class _PendingScreenState extends State<PendingScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  final _q = TextEditingController();
+  List<Issue>? _docs;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _q.dispose();
+    super.dispose();
+  }
+
+  /// `poLoad()`
+  Future<void> _load() async {
+    final rows = await MovementsRepo(_db).orderIssues();
+    if (mounted) setState(() => _docs = rows);
+  }
+
+  Map<String, List<Issue>> _groups() {
+    final q = _q.text.trim().toLowerCase();
+    final groups = <String, List<Issue>>{};
+    for (final d in _docs ?? const <Issue>[]) {
+      if (q.isNotEmpty &&
+          ![d.refNo, d.itemName, d.recipientDisplay, d.warehouse].any((v) => v.toLowerCase().contains(q))) {
+        continue;
+      }
+      groups.putIfAbsent(d.refNo.isNotEmpty ? d.refNo : '_${d.id}', () => []).add(d);
+    }
+    return groups;
+  }
+
+  Future<void> _approve(String k, List<Issue> g) async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'pendingOrders', 'approve')) return;
+    if (!perm.canWh(g.first.warehouse)) return showImdToast(context, Perm.scopeBlock(g.first.warehouse));
+    if (!await imdConfirm(context, 'اعتماد أمر الصرف «$k» وخصم الكميات من الرصيد؟')) return;
+    if (!mounted) return;
+    final actor = context.read<AuthService>().currentUser;
+    try {
+      // رصيد مستودع الأمر نفسه (لا مجموع كل المستودعات)، مع منع المستودع المجمّد بأمر جرد.
+      final res = await MovementsRepo(_db).approveIssues(g,
+          actor: actor, action: 'ISSUE_DRAFT_APPROVED', summary: 'اعتماد أمر صرف معلّق وخصم الرصيد');
+      if (!mounted) return;
+      if (!res.ok) return showImdToast(context, res.error);
+      showImdToast(context, '✔ اعتُمد الأمر وتم خصم الرصيد');
+      await _load();
+    } catch (e) {
+      if (mounted) showImdToast(context, '✖ $e');
+    }
+  }
+
+  Future<void> _reject(List<Issue> g) async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'pendingOrders', 'approve')) return;
+    if (!perm.canWh(g.first.warehouse)) return showImdToast(context, Perm.scopeBlock(g.first.warehouse));
+    final reason = await imdPrompt(context, 'سبب رفض الأمر:');
+    if (reason == null || reason.trim().isEmpty || !mounted) return;
+    final by = Perm.of(context).email;
+    try {
+      await MovementsRepo(_db).rejectIssueRows(g, reason: reason, by: by);
+      if (!mounted) return;
+      showImdToast(context, '✖ رُفض الأمر');
+      await _load();
+    } catch (e) {
+      if (mounted) showImdToast(context, '✖ $e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.imd;
+    final w = Perm.of(context).writable('pendingOrders');
+    final groups = _groups();
+    return ImdPage(children: [
+      const ImdPageTitle(
+        title: 'أوامر التوريد المعلقة',
+        icon: 'bell',
+        subtitle: 'أوامر الصرف الموجّهة من الإدارة بانتظار اعتماد أمين المستودع أو رفضها مع كتابة المبررات',
+      ),
+      ImdICard(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: ImdSizes.touchMin),
+          child: TextField(
+            controller: _q,
+            onChanged: (_) => setState(() {}),
+            style: TextStyle(fontSize: 14, color: c.text),
+            decoration: imdFieldDecoration(context, hint: 'المرجع أو الصنف أو الجهة المستفيدة…'),
+          ),
+        ),
+      ),
+      if (_docs == null)
+        const ImdLd('جارٍ التحميل…')
+      else if (groups.isEmpty)
+        const ImdICard(child: ImdLdText('لا توجد أوامر توريد/صرف معلقة حاليًا 👌'))
+      else ...[
+        ImdChipsRow(children: [ImdChip('أوامر معلقة: ${nf(groups.length)}', tone: ImdTone.pend)]),
+        for (final e in groups.entries) _card(context, e.key, e.value, w),
+      ],
+    ]);
+  }
+
+  /// بطاقة مجموعةٍ من أوامر الصرف المعلّقة.
+  Widget _card(BuildContext context, String k, List<Issue> g, bool w) {
+    final c = context.imd;
+    final f = g.first;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border.all(color: c.line),
+        borderRadius: BorderRadius.circular(ImdSizes.radius),
+        boxShadow: imdShadow(c),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          ImdChip(k, tone: ImdTone.code),
+          Text(f.recipientDisplay.isEmpty ? '—' : f.recipientDisplay,
+              style: TextStyle(fontWeight: FontWeight.w700, color: c.text)),
+          ImdChip(f.date.isEmpty ? '—' : f.date, tone: ImdTone.off),
+          ImdChip('${nf(g.length)} صنف', tone: ImdTone.ok),
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            ImdIcon('warehouse', size: 13, color: c.muted),
+            const SizedBox(width: 4),
+            Text(f.warehouse, style: TextStyle(color: c.muted, fontSize: 12)),
+          ]),
+        ]),
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text.rich(
+            TextSpan(children: [
+              for (var i = 0; i < g.length; i++) ...[
+                if (i > 0) const TextSpan(text: ' · '),
+                TextSpan(text: '${g[i].itemName} '),
+                TextSpan(text: nf(g[i].qty), style: const TextStyle(fontWeight: FontWeight.w700)),
+                TextSpan(text: ' ${g[i].unitName}'),
+              ],
+            ]),
+            style: TextStyle(fontSize: 13, height: 1.9, color: c.text),
+          ),
+        ),
+        if (w)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: ImdRbar(bottom: 0, children: [
+              ImdButton(label: 'اعتماد الصرف وخصم الرصيد', icon: 'check', small: true, onPressed: () => _approve(k, g)),
+              ImdButton(label: 'رفض الأمر', icon: 'x', small: true, kind: ImdBtnKind.danger, onPressed: () => _reject(g)),
+            ]),
+          ),
+      ]),
+    );
+  }
+}
+// ==================== END FILE: lib/features/inventory/pending_screen.dart ====================
+
+// ==================== FILE: lib/domain/destruction.dart ====================
+/// قواعد «محضر الإتلاف»: إخراجُ صنفٍ تالف (مخزنيٍّ أو أصلٍ ثابت) من رصيد
+/// المستودع بمحضرٍ رسمي تشهد عليه لجنة.
+///
+/// المحضر رأسٌ وأسطر؛ الأسطر تسوياتٌ سالبة في دفتر الحركة. المسودة لا تمسّ
+/// الرصيد، والاعتماد يُخرج الكميات بعد التحقق من كفايتها، والإلغاء يعيدها.
+///
+/// نقيٌّ بلا قاعدة ولا واجهة.
+library;
+
+import 'dart:convert';
+
+import 'iso_date.dart';
+
+/// حالة المحضر — بمفاتيح حالات الحركة نفسها، فتتبعها أسطره في الأرصدة.
+class DestructionStatus {
+  static const String draft = 'DRAFT';
+  static const String completed = 'COMPLETED';
+  static const String cancelled = 'CANCELLED';
+
+  static const Map<String, String> labels = {draft: 'مسودة', completed: 'معتمد', cancelled: 'ملغى'};
+
+  static String label(String s) => labels[s] ?? s;
+}
+
+/// اقتراحات الحقول (تُكتب بغيرها أيضًا).
+class DestructionChoices {
+  static const List<String> reasons = [
+    'انتهاء الصلاحية',
+    'تلف أثناء التخزين',
+    'غير صالح للاستهلاك الآدمي',
+    'عطب غير قابل للإصلاح',
+    'انتهاء العمر الافتراضي',
+    'كسر أو تلف أثناء النقل',
+  ];
+
+  static const List<String> methods = [
+    'الحرق',
+    'الدفن',
+    'التكسير والتقطيع',
+    'الإتلاف الكيميائي',
+    'الإعادة إلى المورد',
+    'البيع خردة',
+  ];
+
+  /// صفات أعضاء اللجنة الشائعة.
+  static const List<String> roles = ['رئيس اللجنة', 'عضو', 'عضو', 'مندوب الرقابة والتفتيش', 'أمين المستودع'];
+}
+
+/// عضوٌ في لجنة الإتلاف — بترتيب التوقيع.
+class CommitteeMember {
+  const CommitteeMember({this.name = '', this.rank = '', this.role = ''});
+
+  final String name;
+  final String rank;
+  final String role;
+
+  bool get isEmpty => name.trim().isEmpty && rank.trim().isEmpty;
+
+  Map<String, String> toMap() => {'name': name.trim(), 'rank': rank.trim(), 'role': role.trim()};
+
+  static List<CommitteeMember> decode(String json) {
+    try {
+      final raw = jsonDecode(json);
+      if (raw is! List) return const [];
+      return [
+        for (final m in raw)
+          if (m is Map) CommitteeMember(name: '${m['name'] ?? ''}', rank: '${m['rank'] ?? ''}', role: '${m['role'] ?? ''}'),
+      ];
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  static String encode(Iterable<CommitteeMember> members) =>
+      jsonEncode([for (final m in members) if (!m.isEmpty) m.toMap()]);
+
+  /// سطر التوقيع في المطبوع: «الصفة\nالرتبة الاسم».
+  String get signatureLine {
+    final who = [rank.trim(), name.trim()].where((e) => e.isNotEmpty).join(' ');
+    return '${role.trim().isEmpty ? 'عضو اللجنة' : role.trim()}\n${who.isEmpty ? '....................' : who}';
+  }
+}
+
+/// سطرٌ في المحضر بكميته بوحدة الأساس.
+class DestructionLine {
+  const DestructionLine({required this.itemId, required this.itemName, required this.baseQty});
+  final String itemId;
+  final String itemName;
+  final double baseQty;
+}
+
+class DestructionRules {
+  const DestructionRules._();
+
+  /// أقلّ عددٍ من أعضاء اللجنة يُعتمد به المحضر.
+  static const int minCommittee = 2;
+
+  /// أسباب منع الحفظ ([approve] ⇒ شروط الاعتماد كاملةً)، فارغةٌ إن صحّ.
+  static List<String> problems({
+    required String warehouse,
+    required String date,
+    required String reason,
+    required List<DestructionLine> lines,
+    required List<CommitteeMember> committee,
+    required bool approve,
+    required DateTime today,
+  }) {
+    final out = <String>[];
+    if (warehouse.trim().isEmpty) out.add('اختر المستودع الذي تُتلف منه الأصناف');
+    final d = parseIsoDay(date);
+    if (d == null) {
+      out.add('تاريخ المحضر غير صحيح');
+    } else if (DateTime(d.year, d.month, d.day).isAfter(DateTime(today.year, today.month, today.day))) {
+      out.add('تاريخ المحضر لا يكون في المستقبل');
+    }
+    if (lines.isEmpty) out.add('أضف صنفًا واحدًا على الأقل');
+    for (final l in lines) {
+      if (!(l.baseQty > 0)) out.add('كمية «${l.itemName}» يجب أن تكون أكبر من صفر');
+    }
+    final seen = <String>{};
+    for (final l in lines) {
+      if (!seen.add(l.itemId)) out.add('الصنف «${l.itemName}» مكرر — اجمع كميته في سطرٍ واحد');
+    }
+    if (approve) {
+      if (reason.trim().isEmpty) out.add('اكتب سبب الإتلاف');
+      final named = committee.where((m) => m.name.trim().isNotEmpty).length;
+      if (named < minCommittee) out.add('لجنة الإتلاف $minCommittee أعضاء على الأقل بأسمائهم');
+    }
+    return out;
+  }
+
+  /// جملة المحضر الافتتاحية كما تُطبع.
+  static String preamble({
+    required String date,
+    required String warehouse,
+    required String orderRef,
+    required String reason,
+    required String method,
+    required String place,
+  }) {
+    final order = orderRef.trim().isEmpty ? '' : ' بموجب الأمر رقم (${orderRef.trim()})';
+    final how = method.trim().isEmpty ? '' : ' وتمّ الإتلاف بطريقة ${method.trim()}';
+    final where = place.trim().isEmpty ? '' : ' في ${place.trim()}';
+    final why = reason.trim().isEmpty ? '' : ' لـ${reason.trim()}';
+    return 'إنه في يوم $date اجتمعت اللجنة المشكَّلة$order للنظر في الأصناف التالفة بمستودع $warehouse المبيّنة '
+        'في الجدول أدناه، وبعد المعاينة تقرّر إتلافها$why$how$where، وعليه حُرِّر هذا المحضر وتُخصم الكميات من رصيد المستودع.';
+  }
+}
+// ==================== END FILE: lib/domain/destruction.dart ====================
+
+// ==================== FILE: lib/data/repos/destructions_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../../domain/destruction.dart';
+import '../../domain/maker_checker.dart';
+import '../db/app_database.dart';
+import 'audit_repo.dart';
+import 'doc_numbering.dart';
+import 'movements_repo.dart';
+
+/// منعٌ مقصود في محضر إتلاف (رصيدٌ لا يكفي، محضرٌ معتمد يُعدَّل…). رسالته للمستخدم.
+class DestructionBlocked implements Exception {
+  const DestructionBlocked(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// محضر إتلافٍ بأسطره.
+class DestructionDoc {
+  const DestructionDoc(this.head, this.lines);
+  final Destruction head;
+  final List<Adjustment> lines;
+  List<CommitteeMember> get committee => CommitteeMember.decode(head.committee);
+}
+
+/// محاضر الإتلاف: رأسٌ في `destructions`، وأسطرٌ تسوياتٌ سالبة في `adjustments`
+/// بحالة الرأس (انظر [Destructions]) — فالأرصدة ودفتر الحركة والمزامنة تأخذها
+/// بمساراتها القائمة دون استثناء.
+class DestructionsRepo {
+  DestructionsRepo(this.db);
+
+  final AppDatabase db;
+  late final MovementsRepo _moves = MovementsRepo(db);
+  late final DocNumbering _numbering = DocNumbering(db);
+
+  static const String table = 'destructions';
+  static const String prefix = 'إت-';
+
+  /// المرجع التالي (`إت-<رمز الجهاز>-000001`) دون حجزه.
+  Future<String> nextRef() => _numbering.peek(table, prefix);
+
+  /// المحاضر الأحدث أولًا، ضمن نطاق المستودعات [scope] (`null` ⇒ الكل).
+  Future<List<Destruction>> list({List<String>? scope}) async {
+    final q = db.select(db.destructions)..orderBy([(t) => OrderingTerm.desc(t.date), (t) => OrderingTerm.desc(t.createdAt)]);
+    if (scope != null) q.where((t) => t.warehouse.isIn(scope));
+    return q.get();
+  }
+
+  Future<DestructionDoc?> byId(String id) async {
+    final head = await (db.select(db.destructions)..where((t) => t.id.equals(id))).getSingleOrNull();
+    if (head == null) return null;
+    final lines = await (db.select(db.adjustments)..where((t) => t.sessionId.equals(id))).get();
+    lines.sort((a, b) => a.id.compareTo(b.id));
+    return DestructionDoc(head, lines);
+  }
+
+  /// معرّف سطر المحضر: ثابتٌ من المحضر وترتيب السطر، فإعادة الحفظ تكتب فوقه لا بجانبه.
+  static String lineId(String destructionId, int i) => Ids.natural('dst', [destructionId, i]);
+
+  /// يحفظ المحضر مسودةً أو معتمدًا ([approve]). المعتمد لا يُعدَّل (يُلغى ثم يُحرَّر غيره).
+  ///
+  /// الاعتماد يتحقق داخل المعاملة نفسها من تجميد المستودع بأمر جرد ومن كفاية
+  /// رصيد كل صنف — فلا يمرّ بين الفحص والكتابة سندٌ آخر.
+  Future<String> save({
+    String? id,
+    required String refNo,
+    required String date,
+    required String warehouse,
+    required List<DocLineInput> lines,
+    String reason = '',
+    String method = '',
+    String place = '',
+    String orderRef = '',
+    List<CommitteeMember> committee = const [],
+    String notes = '',
+    bool approve = false,
+    String actor = '',
+    bool exempt = false,
+  }) async {
+    final problems = DestructionRules.problems(
+      warehouse: warehouse,
+      date: date,
+      reason: reason,
+      lines: [for (final l in lines) DestructionLine(itemId: l.itemId, itemName: l.itemName, baseQty: l.baseQty)],
+      committee: committee,
+      approve: approve,
+      today: DateTime.now(),
+    );
+    if (problems.isNotEmpty) throw DestructionBlocked(problems.first);
+    final docId = id ?? Ids.next('dst');
+    final status = approve ? DestructionStatus.completed : DestructionStatus.draft;
+    final ref = refNo.trim().isNotEmpty ? refNo.trim() : await nextRef();
+
+    await db.transaction(() async {
+      final prev = id == null ? null : await (db.select(db.destructions)..where((t) => t.id.equals(id))).getSingleOrNull();
+      if (prev != null && prev.status != DestructionStatus.draft) {
+        throw DestructionBlocked('المحضر ${prev.refNo} ${DestructionStatus.label(prev.status)} — لا يُعدَّل');
+      }
+      // فصل المهام: محرّر المحضر لا يعتمده — ولا يُحرَّر ويُعتمد بضغطةٍ واحدة
+      // (المُنشئ حينها هو المعتمِد). [exempt] = مدير أو مالك.
+      if (approve) {
+        final self = MakerChecker.violation(
+            createdBy: prev?.createdBy ?? actor, actor: actor, exempt: exempt, doc: 'محضر الإتلاف $ref');
+        if (self != null) throw DestructionBlocked(self);
+      }
+      final clash = await (db.select(db.destructions)..where((t) => t.refNo.equals(ref) & t.id.equals(docId).not())).get();
+      if (clash.isNotEmpty) throw DestructionBlocked('رقم المحضر «$ref» مستخدم');
+      if (approve) {
+        final frozen = await _moves.frozenMessage(warehouse);
+        if (frozen != null) throw DestructionBlocked(frozen);
+        final need = <String, double>{};
+        for (final l in lines) {
+          need[l.itemId] = (need[l.itemId] ?? 0) + l.baseQty;
+        }
+        // المسودة السابقة للمحضر نفسه لا تُحسب (حالتها DRAFT فلا تمسّ الرصيد أصلًا).
+        final check = await _moves.checkStock(warehouse, need);
+        if (!check.ok) {
+          final item = lines.firstWhere((l) => l.itemId == check.itemId);
+          throw DestructionBlocked('رصيد «${item.itemName}» في $warehouse لا يكفي: المتاح ${_n(check.available)} والمطلوب إتلافه ${_n(check.requested)}');
+        }
+      }
+      await db.into(db.destructions).insertOnConflictUpdate(DestructionsCompanion.insert(
+            id: docId,
+            refNo: Value(ref),
+            date: Value(date),
+            warehouse: Value(warehouse),
+            reason: Value(reason.trim()),
+            method: Value(method.trim()),
+            place: Value(place.trim()),
+            committee: Value(CommitteeMember.encode(committee)),
+            orderRef: Value(orderRef.trim()),
+            status: Value(status),
+            notes: Value(notes.trim()),
+            approvedBy: Value(approve ? actor : ''),
+            createdBy: Value(prev?.createdBy ?? actor),
+            createdAt: Value(prev?.createdAt ?? DateTime.now()),
+          ));
+      await (db.delete(db.adjustments)..where((t) => t.sessionId.equals(docId))).go();
+      for (final (i, l) in lines.indexed) {
+        await db.into(db.adjustments).insert(AdjustmentsCompanion.insert(
+              id: lineId(docId, i),
+              refNo: Value(ref),
+              date: Value(date),
+              warehouse: Value(warehouse),
+              itemId: Value(l.itemId),
+              itemCode: Value(l.itemCode),
+              itemName: Value(l.itemName),
+              unitName: Value(l.unitName),
+              factor: Value(l.factor),
+              qty: Value(-l.qty),
+              baseQty: Value(-l.baseQty),
+              status: Value(status),
+              notes: Value(l.notes),
+              createdBy: Value(actor),
+              sessionId: Value(docId),
+              reason: Value('إتلاف${reason.trim().isEmpty ? '' : ' — ${reason.trim()}'}'),
+              approvedBy: Value(approve ? actor : ''),
+            ));
+      }
+      await _numbering.claim(table, prefix, ref);
+    });
+    await AuditRepo(db).log(
+      action: approve ? 'destruction.approve' : 'destruction.draft',
+      entityType: 'destruction',
+      summary: '${approve ? 'اعتماد' : 'حفظ مسودة'} محضر إتلاف $ref — $warehouse — ${lines.length} صنفًا',
+      details: {'ref': ref, 'warehouse': warehouse, 'reason': reason, 'lines': lines.length},
+      risk: approve ? AuditRepo.riskHigh : AuditRepo.riskNormal,
+      actorEmail: actor,
+    );
+    return docId;
+  }
+
+  /// إلغاء المحضر: المعتمد تعود كمياته إلى الرصيد، والمسودة تُغلق.
+  Future<void> cancel(String id, {required String reason, String actor = ''}) async {
+    if (reason.trim().isEmpty) throw const DestructionBlocked('اكتب سبب الإلغاء');
+    late Destruction head;
+    await db.transaction(() async {
+      final h = await (db.select(db.destructions)..where((t) => t.id.equals(id))).getSingleOrNull();
+      if (h == null) throw const DestructionBlocked('المحضر غير موجود');
+      if (h.status == DestructionStatus.cancelled) throw const DestructionBlocked('المحضر ملغى سلفًا');
+      head = h;
+      await (db.update(db.destructions)..where((t) => t.id.equals(id)))
+          .write(DestructionsCompanion(status: const Value(DestructionStatus.cancelled), cancelReason: Value(reason.trim())));
+      await (db.update(db.adjustments)..where((t) => t.sessionId.equals(id))).write(AdjustmentsCompanion(
+        status: const Value(DestructionStatus.cancelled),
+        prevStatus: Value(h.status),
+        cancelReason: Value(reason.trim()),
+        cancelledBy: Value(actor),
+      ));
+    });
+    await AuditRepo(db).log(
+      action: 'destruction.cancel',
+      entityType: 'destruction',
+      summary: 'إلغاء محضر الإتلاف ${head.refNo} (${DestructionStatus.label(head.status)}) — $reason',
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+  }
+
+  /// معرّفات المحاضر المعتمدة — يميّز بها سجل الأصول ما أُتلف من تسويات الجرد.
+  Future<Set<String>> completedIds() async => {
+        for (final d in await (db.select(db.destructions)..where((t) => t.status.equals(DestructionStatus.completed))).get()) d.id,
+      };
+
+  static String _n(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(3);
+}
+// ==================== END FILE: lib/data/repos/destructions_repo.dart ====================

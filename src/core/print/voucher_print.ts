@@ -11,6 +11,8 @@ export enum VoucherKind {
   issue = 'issue',
   transfer = 'transfer',
   returns = 'returns',
+  returnFromUnit = 'returnFromUnit',
+  returnToSupplier = 'returnToSupplier',
   opening = 'opening',
 }
 
@@ -55,6 +57,7 @@ export class VoucherLine {
 export class VoucherData {
   readonly title: string;
   readonly kind: VoucherKind;
+  readonly statusLabel: string;
   readonly refNo: string;
   readonly date: string;
   readonly endDate: string;
@@ -64,14 +67,21 @@ export class VoucherData {
   readonly receiver: string;
   readonly strength: string;
   readonly days: string;
+  readonly campName: string;
+  readonly condition: string;
+  readonly origRef: string;
   readonly assets: boolean;
+  readonly saved: boolean;
+  readonly status: string;
   readonly recipientKind?: IssueRecipientKind;
   readonly fromStore?: StoreKind;
+  readonly toStore?: StoreKind;
   readonly lines: readonly VoucherLine[];
 
   constructor({
     title,
     kind,
+    statusLabel = '',
     refNo,
     date,
     endDate = '',
@@ -81,13 +91,20 @@ export class VoucherData {
     receiver = '',
     strength = '',
     days = '',
+    campName = '',
+    condition = '',
+    origRef = '',
     assets = false,
+    saved = false,
+    status = '',
     recipientKind,
     fromStore,
+    toStore,
     lines,
   }: {
     readonly title: string;
     readonly kind: VoucherKind;
+    readonly statusLabel?: string;
     readonly refNo: string;
     readonly date: string;
     readonly endDate?: string;
@@ -97,13 +114,20 @@ export class VoucherData {
     readonly receiver?: string;
     readonly strength?: string;
     readonly days?: string;
+    readonly campName?: string;
+    readonly condition?: string;
+    readonly origRef?: string;
     readonly assets?: boolean;
+    readonly saved?: boolean;
+    readonly status?: string;
     readonly recipientKind?: IssueRecipientKind;
     readonly fromStore?: StoreKind;
+    readonly toStore?: StoreKind;
     readonly lines: readonly VoucherLine[];
   }) {
     this.title = title;
     this.kind = kind;
+    this.statusLabel = statusLabel;
     this.refNo = refNo;
     this.date = date;
     this.endDate = endDate;
@@ -113,9 +137,15 @@ export class VoucherData {
     this.receiver = receiver;
     this.strength = strength;
     this.days = days;
+    this.campName = campName;
+    this.condition = condition;
+    this.origRef = origRef;
     this.assets = assets;
+    this.saved = saved;
+    this.status = status;
     this.recipientKind = recipientKind;
     this.fromStore = fromStore;
+    this.toStore = toStore;
     this.lines = lines;
   }
 
@@ -132,6 +162,7 @@ export interface VoucherPrintRequest {
   readonly db: AppDatabase;
   readonly title: string;
   readonly kind: VoucherKind;
+  readonly statusLabel?: string;
   readonly refNo: string;
   readonly date: string;
   readonly endDate?: string;
@@ -144,9 +175,13 @@ export interface VoucherPrintRequest {
   readonly receiver?: string;
   readonly strength?: string;
   readonly days?: string;
+  readonly campName?: string;
+  readonly condition?: string;
+  readonly origRef?: string;
   readonly assets?: boolean;
   readonly recipientKind?: IssueRecipientKind;
   readonly fromStore?: StoreKind;
+  readonly toStore?: StoreKind;
   readonly lines: readonly VoucherLine[];
   readonly saved?: boolean;
   readonly status?: string;

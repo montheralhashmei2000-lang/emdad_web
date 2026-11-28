@@ -4,4 +4,5 @@
 export enum TemplateKind {
   items = 'items',
   units = 'units',
+  openingBalances = 'openingBalances',
 }
