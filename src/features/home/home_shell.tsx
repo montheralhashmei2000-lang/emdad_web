@@ -73,12 +73,10 @@ import {
   MealDispatchScreen,
   MealPlanScreen,
   PersonnelStrengthScreen,
-  RatiosScreen,
   ReportsCenterScreen,
   SettingsScreen,
   showSearchModal,
   StockAlertsScreen,
-  StrengthScreen,
 } from './pending_screens_stubs';
 import { AssetsScreen } from '../catalog/assets_screen';
 import { ItemsScreen } from '../catalog/items_screen';
@@ -86,6 +84,8 @@ import { KitchensScreen } from '../catalog/kitchens_screen';
 import { SuppliersScreen } from '../catalog/suppliers_screen';
 import { UnitsScreen } from '../catalog/units_screen';
 import { WarehousesScreen } from '../catalog/warehouses_screen';
+import { RatiosScreen } from '../daily/ratios_screen';
+import { StrengthScreen } from '../daily/strength_screen';
 import { DestructionScreen } from '../inventory/destruction_screen';
 import { IssueScreen } from '../inventory/issue_screen';
 import { OpeningScreen } from '../inventory/opening_screen';

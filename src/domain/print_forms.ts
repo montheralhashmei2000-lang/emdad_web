@@ -24,4 +24,13 @@ export class PrintForms {
 
   // MISSING: lib/domain/print_forms.dart
   static readonly rationOrder = 'rationOrder';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly officialRationSheet = 'officialRationSheet';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly ratios = 'ratios';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly strength = 'strength';
 }

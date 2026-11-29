@@ -41,27 +41,7 @@ export function showSearchModal(_options: {
   showImdToast('// MISSING: lib/features/search/search_modal.dart');
 }
 
-// ═════════ المراحل 14–16: التشغيل اليومي والوجبات ═════════
-
-// MISSING: lib/features/daily/strength_screen.dart
-export function StrengthScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/daily/strength_screen.dart"
-      screenName="StrengthScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/daily/ratios_screen.dart
-export function RatiosScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/daily/ratios_screen.dart"
-      screenName="RatiosScreen"
-    />
-  );
-}
+// ═════════ المراحل 15–16: التشغيل اليومي والوجبات ═════════
 
 // MISSING: lib/features/daily/meal_plan_screen.dart
 export function MealPlanScreen() {

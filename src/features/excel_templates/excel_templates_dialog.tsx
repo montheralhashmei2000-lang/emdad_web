@@ -7,6 +7,8 @@ export interface ExcelTemplatesButtonProps {
   readonly kind: TemplateKind;
   readonly warehouse?: string;
   readonly sessionId?: string;
+  readonly campId?: string;
+  readonly date?: string;
   readonly onImported?: () => void | Promise<void>;
 }
 

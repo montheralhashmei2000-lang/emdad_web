@@ -10,7 +10,6 @@ import {
   GroupMember,
   GroupUnitGuess,
 } from './entitlement_groups';
-// MISSING: lib/domain/official_rations.dart (المرحلة 14)
 import {
   OfficialMerge,
   RationCycle,
@@ -18,7 +17,6 @@ import {
   RationVariant,
   type OfficialRationItemSpec,
 } from './official_rations';
-// MISSING: lib/domain/standard_rations.dart (المرحلة 13/14)
 import { StandardRations } from './standard_rations';
 
 /// صنفٌ من الكتالوج كما يحتاجه التصنيف.

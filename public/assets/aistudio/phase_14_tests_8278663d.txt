@@ -1,0 +1,951 @@
+// المرحلة 14 — المقررات الرسمية وشاشات النسب والقوة — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 5
+// فهرس الملفات:
+//   - test/official_rations_test.dart (330 سطر)
+//   - test/official_rations_repo_test.dart (84 سطر)
+//   - test/standard_rations_test.dart (169 سطر)
+//   - test/standard_tune_test.dart (191 سطر)
+//   - test/supply_guide_test.dart (158 سطر)
+
+
+// ==================== FILE: test/official_rations_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/entitlements.dart';
+import 'package:imdad/domain/meal_plan.dart';
+import 'package:imdad/domain/official_rations.dart';
+import 'package:imdad/domain/unit_carry.dart';
+
+/// معيارا الاستحقاق الرسميان: أرقام الجداول بالمعادلة الرسمية، والدورات، والدمج
+/// على أصناف الجهة، والعبوات والتقريب، ومطابقة خطط الوجبات لسقف المعيار.
+void main() {
+  const d32 = RationStandard.detailed32;
+  const c27 = RationStandard.compact27;
+  OfficialRationItemSpec s32(String code) => d32.specOf(code)!;
+  OfficialRationItemSpec s27(String code) => c27.specOf(code)!;
+
+  group('المعادلة الرسمية — جدول الـ٣٢ صنفًا (٣١ يومًا)', () {
+    OfficialRationLineResult line(String code) =>
+        OfficialRationCalculator.computeLine(spec: s32(code), headcount: 7000, periodRatio: 1);
+
+    test('الفول: ٣٩٬٠٦٠ كجم = ٤٬٠٦٨٫٧٥ كرتون', () {
+      final r = line('legumes');
+      expect((r.totalUnitQty, r.totalPacksExact), (39060, 4068.75));
+      expect((r.wholePacksFloor, r.wholePacksCeil, r.carryFraction), (4068, 4069, 0.75));
+    });
+
+    test('الأرز: ٣٦٬٠٢٢ كجم = ٩٠٠٫٥٥ كيس', () {
+      final r = line('rice');
+      expect((r.totalUnitQty, r.totalPacksExact), (36022, 900.55));
+    });
+
+    test('الدقيق: ٧٢٬٢٦١ كجم = ١٬٦٠٥٫٨ كيس (٤٥ كجم)', () {
+      final r = line('flour');
+      expect((r.totalUnitQty, r.totalPacksExact), (72261, 1605.8));
+    });
+
+    test('الدجاج: ٤٢٬٦٢٣ كجم = ٥٬٣٢٧٫٨٧٥ كرتون', () {
+      final r = line('chicken');
+      expect((r.totalUnitQty, r.totalPacksExact), (42623, 5327.875));
+    });
+
+    test('الليمون بعدد صرف ٢: ١٣٬٩٤٤ كجم', () {
+      final r = line('lemon');
+      expect((r.issueMultiplier, r.perPersonQty, r.totalUnitQty), (2, 1.992, 13944));
+    });
+
+    test('سعة العبوة المختارة: دقيق ٥٠ كجم ودبة زيت ٢٠ لتر', () {
+      final f = OfficialRationCalculator.computeLine(
+          spec: s32('flour'), headcount: 7000, periodRatio: 1, pack: s32('flour').packs[1]);
+      expect(f.totalPacksExact, closeTo(72261 / 50, 1e-6));
+      expect(s32('oil').packs.map((p) => p.size), [17, 20]);
+    });
+  });
+
+  group('المعادلة الرسمية — جدول الـ٢٧ صنفًا (٣٠ يومًا)', () {
+    OfficialRationLineResult line(String code, {RationVariant v = RationVariant.primary}) =>
+        OfficialRationCalculator.computeFor(spec: s27(code), headcount: 8000, days: 30, variant: v);
+
+    test('البقوليات: ١٠ علب للفرد ⇒ ٣٬٣٣٣٫٣٣ كرتون', () {
+      expect(line('legumesCan').totalPacksExact, closeTo(3333.33, 0.01));
+    });
+
+    test('الأرز ٨٠٠ كيس، والدقيق ١٬٤٤٠ كيس، والدجاج ٣٢٬٠٠٠ كجم', () {
+      expect(line('rice').totalPacksExact, 800);
+      expect(line('flour').totalPacksExact, 1440);
+      expect(line('chicken').totalUnitQty, 32000);
+    });
+
+    test('المعدل البديل («أو» في الجدول)', () {
+      expect(line('rice', v: RationVariant.alternate).totalPacksExact, 900, reason: '٤٫٥ كجم للفرد');
+      expect(line('flour', v: RationVariant.alternate).totalPacksExact, 1440, reason: 'لا بديل له');
+    });
+  });
+
+  group('الدورات', () {
+    test('الجدول التفصيلي: ٣٠ و٣١ من عمودَيه، وما سواهما من معدل الواحد والثلاثين', () {
+      final c = s32('chicken');
+      expect(c.perPersonForDays(31), 6.089);
+      expect(c.perPersonForDays(30), 5.775, reason: 'رقم الجدول كما هو');
+      expect(c.perPersonForDays(7), closeTo(1.375, 0.001), reason: 'حصة الأسبوع: ٢٧٥ × ٥');
+      expect(c.perPersonForDays(15), closeTo(6.089 / 2, 1e-9), reason: 'نصف شهر الجدول');
+      expect(s32('rice').perPersonForDays(1), closeTo(0.166, 1e-6));
+    });
+
+    test('الجدول المدمج: ٣٠ يومًا أساسه', () {
+      expect(s27('rice').perPersonForDays(15), 2);
+      expect(s27('rice').perPersonForDays(31), closeTo(4 / 30 * 31, 1e-9));
+      expect(s27('rice').perPersonForDays(7, variant: RationVariant.alternate), closeTo(4.5 / 30 * 7, 1e-9));
+    });
+
+    test('عمود الواحد والثلاثين = حصة الأسبوع × ٣١ ÷ ٧ في كل سطر (والبامية مصحَّحة)', () {
+      for (final s in d32.specs) {
+        if (s.weeklyFrequency == 0) continue;
+        final weekly = s.singleServeGramsOrCount * s.weeklyFrequency / s.stdPerUnit;
+        expect(s.monthly31! * 7 / 31, closeTo(weekly, weekly * 0.005 + 1e-6), reason: s.itemName);
+      }
+      expect(s32('okra').monthly31, s32('eggplant').monthly31);
+    });
+
+    test('نصف شهري وأسبوعي ويومي للقوة', () {
+      final half = OfficialRationCalculator.computeFor(spec: s32('rice'), headcount: 100, days: 15);
+      expect(half.totalUnitQty, closeTo(5.146 / 2 * 100, 0.01));
+      final day = OfficialRationCalculator.computeFor(spec: s32('water'), headcount: 100, days: 1);
+      expect(day.totalUnitQty, 900, reason: '٩ عبوات للفرد');
+      expect(day.totalPacksExact, 22.5, reason: 'كرتون ٤٠ حبة');
+    });
+  });
+
+  group('التقريب والعبوات', () {
+    test('ثلاث سياسات', () {
+      expect(PackRounding.exactFraction.apply(4068.75), (packs: 4068.75, carry: 0.0));
+      expect(PackRounding.wholeWithCarry.apply(4068.75), (packs: 4068.0, carry: 0.75));
+      expect(PackRounding.ceilWholePack.apply(4068.75), (packs: 4069.0, carry: 0.0));
+      expect(PackRounding.ceilWholePack.apply(800), (packs: 800.0, carry: 0.0));
+    });
+
+    test('المرحَّل يكمل عبوةً فتُصرف', () {
+      expect(PackCarry.split(4068.75, carryIn: 0.5), (whole: 4069, carry: 0.25));
+      expect(PackRounding.wholeWithCarry.apply(0.4, carryIn: 0.7), (packs: 1.0, carry: 0.1));
+    });
+  });
+
+  group('الإعدادات', () {
+    test('تُحفظ وتُقرأ، واليدوي هو الافتراضي', () {
+      expect(const RationPlanConfig().isManual, isTrue);
+      const c = RationPlanConfig(
+        standard: RationStandard.compact27,
+        cycle: RationCycle.half15,
+        variant: RationVariant.alternate,
+        rounding: PackRounding.wholeWithCarry,
+        packChoice: {'detailed32.oil': 1, 'detailed32.flour': 1},
+      );
+      final r = RationPlanConfig.fromMap(c.toMap());
+      expect((r.standard, r.cycle, r.variant, r.rounding), (c.standard, c.cycle, c.variant, c.rounding));
+      expect(r.packOf(d32, s32('oil')).label, 'دبة ٢٠ لتر');
+      expect(r.packOf(d32, s32('flour')).size, 50);
+      expect(r.packOf(d32, s32('rice')).size, 40);
+    });
+
+    test('قيمٌ تالفة تعود إلى الافتراضي', () {
+      final r = RationPlanConfig.fromMap({
+        'standard': 'x',
+        'cycle': 'y',
+        'packs': {'detailed32.oil': 9, 'nope.rice': 0, 'detailed32.flour': 1},
+      });
+      expect((r.isManual, r.cycle), (true, RationCycle.month30));
+      expect(r.packChoice, {'detailed32.flour': 1});
+      expect(RationPlanConfig.fromMap('bad').isManual, isTrue);
+    });
+
+    test('المعدلات البديلة للجدول المدمج وحده', () {
+      const c = RationPlanConfig(variant: RationVariant.alternate);
+      expect(c.variantFor(d32), RationVariant.primary);
+      expect(c.variantFor(c27), RationVariant.alternate);
+    });
+  });
+
+  group('دمج المعيار على أصناف الجهة', () {
+    const map = StandardMap({
+      'fava': StdLink(itemId: 'i-fava', perBase: 1000),
+      'beans': StdLink(itemId: 'i-fava', perBase: 1000),
+      'peas': StdLink(itemId: 'i-peas', perBase: 1000),
+      'lemon': StdLink(itemId: 'i-lemon', perBase: 1000),
+      'water': StdLink(itemId: 'i-water', perBase: 0.33),
+      'chicken': StdLink(itemId: 'i-chicken', perBase: 1000),
+      'pasta': StdLink(itemId: 'i-pasta', perBase: 1000),
+    });
+
+    test('لدورة ٣١ يومًا: صرف ٣١ يومًا من المقرر المحفوظ يعطي رقم الجدول', () {
+      final m = OfficialMerge.suggestions(standard: d32, cycle: RationCycle.month31, map: map);
+      final fava = m.byItem['i-fava']!;
+      expect(fava.monthlyBase, closeTo(5.4, 1e-9), reason: '٥٫٥٨ × ٣٠ ÷ ٣١');
+      final r = EntitlementEngine.compute(
+          entitlement: Entitlement(itemId: 'i-fava', qtyPerPerson: fava.monthlyBase), persons: 1, days: 31);
+      expect(r.totalBaseQty, 5.58);
+      expect(m.specsOf['i-fava']!.single.itemCode, 'legumes', reason: 'الفول والفاصوليا سطرٌ واحد في الجدول');
+    });
+
+    test('لدورة ٣٠ يومًا: رقم عمود الثلاثين كما هو، وعدد الصرف داخلٌ فيه', () {
+      final m = OfficialMerge.suggestions(standard: d32, cycle: RationCycle.month30, map: map);
+      expect(m.byItem['i-chicken']!.monthlyBase, 5.775);
+      expect(m.byItem['i-lemon']!.monthlyBase, 1.8, reason: '٠٫٩ × ٢');
+      expect(m.byItem['i-water']!.monthlyBase, 270, reason: 'الصنف بالعبوة ٣٣٠ مل');
+      expect(m.byItem['i-chicken']!.isCritical, isTrue);
+      expect(m.byItem['i-lemon']!.isCritical, isFalse);
+    });
+
+    test('البزالياء المعلبة بديلٌ جزئي للفول وزنًا بوزن، ولا مقرر لها', () {
+      final m = OfficialMerge.suggestions(standard: d32, cycle: RationCycle.month30, map: map);
+      expect((m.byItem['i-fava']!.substituteItemId, m.byItem['i-fava']!.substituteRatio), ('i-peas', 1.0));
+      expect(m.byItem.containsKey('i-peas'), isFalse);
+    });
+
+    test('ما لم يُربط يُذكر، والبديل يدخل حين لا يُربط أصله', () {
+      final m = OfficialMerge.suggestions(standard: c27, cycle: RationCycle.month30, map: map);
+      expect(m.byItem['i-pasta']!.monthlyBase, 0.4, reason: 'الشعيرية غير مربوطة');
+      expect(m.unlinked.map((s) => s.itemCode), isNot(contains('vermicelli')));
+      expect(m.unlinked.map((s) => s.itemCode), contains('rice'));
+      final both = OfficialMerge.suggestions(
+        standard: c27,
+        cycle: RationCycle.month30,
+        map: StandardMap({...map.links, 'vermicelli': const StdLink(itemId: 'i-verm', perBase: 1000)}),
+      );
+      expect(both.byItem.containsKey('i-pasta'), isFalse, reason: 'الأصل مربوط');
+      expect(both.byItem['i-verm']!.monthlyBase, 0.08);
+    });
+
+    test('الجدول المدمج: علبة البقوليات ٤٥٠ جم بوحدة أساس الكيلو', () {
+      final m = OfficialMerge.suggestions(standard: c27, cycle: RationCycle.month30, map: map);
+      expect(m.byItem['i-fava']!.monthlyBase, 4.5);
+      final alt = OfficialMerge.suggestions(
+          standard: c27, cycle: RationCycle.month30, variant: RationVariant.alternate, map: map);
+      expect(alt.byItem['i-chicken']!.monthlyBase, 4.2);
+    });
+  });
+
+  group('طلبية الإعاشة من المعيار', () {
+    const map = StandardMap({
+      'chicken': StdLink(itemId: 'c', perBase: 1000),
+      'rice': StdLink(itemId: 'r', perBase: 1000),
+    });
+    List<OfficialUnit> units(String id) => id == 'c'
+        ? const [(name: 'كجم', factor: 1, isBase: true), (name: 'كرتون', factor: 8, isBase: false)]
+        : const [(name: 'كجم', factor: 1, isBase: true)];
+
+    test('بوحدة العبوة متى وُجدت، وبالكسر المرحَّل بسياسة التقريب', () {
+      final p = OfficialOrderPlanner.plan(
+        standard: d32,
+        config: const RationPlanConfig(rounding: PackRounding.wholeWithCarry),
+        headcount: 7000,
+        days: 31,
+        map: map,
+        unitsOf: units,
+      );
+      final c = p.lines.firstWhere((l) => l.itemId == 'c');
+      expect((c.unitName, c.qty, c.carry, c.inPacks), ('كرتون', 5327.0, 0.875, true));
+      expect(c.baseQty, 42623);
+      final r = p.lines.firstWhere((l) => l.itemId == 'r');
+      expect((r.unitName, r.qty, r.inPacks), ('كجم', 36022.0, false), reason: 'لا وحدة كيس ٤٠ للصنف');
+      expect(p.unlinked.map((s) => s.itemCode), contains('flour'));
+    });
+  });
+
+  group('خطط الوجبات وسقف المعيار', () {
+    final sat = DateTime(2026, 1, 3);
+    Map<String, double> totals(List<StdPlanDay> d) => StandardMealPlan.perPersonTotals(d);
+    double group(Map<String, double> t, OfficialRationItemSpec s) =>
+        s.allKeys.fold<double>(0, (a, k) => a + (t[k] ?? 0));
+
+    test('أسبوع القالب القياسي = حصة الأسبوع الرسمية في كل سطر، لا زيادة', () {
+      final t = totals(StandardMealPlan.generate(StdPlanKind.weekly, sat));
+      for (final s in d32.specs) {
+        if (s.weeklyFrequency == 0) continue;
+        expect(group(t, s), closeTo(s.singleServeGramsOrCount * s.weeklyFrequency, 1e-6), reason: s.itemName);
+      }
+    });
+
+    test('لا تجاوز في القياسي ورمضان والصيفي، أسبوعًا وشهرًا', () {
+      for (final tpl in [StdTemplate.standard, StdTemplate.ramadan, StdTemplate.summer]) {
+        for (final kind in [StdPlanKind.weekly, StdPlanKind.month31]) {
+          final days = StandardMealPlan.generate(kind, sat, template: tpl, caps: OfficialCapCheck.capsFor(kind.days));
+          expect(OfficialCapCheck.check(days), isEmpty, reason: '${tpl.name} ${kind.name}');
+        }
+      }
+    });
+
+    test('حارس السقف: أيّ يوم بداية وأيّ دورة طويلة، ولا غداء يفقد بروتينه', () {
+      for (var off = 0; off < 7; off++) {
+        final start = DateTime(2026, 1, 3 + off);
+        for (final tpl in [StdTemplate.standard, StdTemplate.ramadan, StdTemplate.summer]) {
+          for (final kind in [StdPlanKind.halfMonth, StdPlanKind.monthly, StdPlanKind.month31]) {
+            final days =
+                StandardMealPlan.generate(kind, start, template: tpl, caps: OfficialCapCheck.capsFor(kind.days));
+            final why = '$off ${tpl.name} ${kind.name}';
+            expect(days, hasLength(kind.days));
+            expect(OfficialCapCheck.check(days), isEmpty, reason: why);
+            final main = tpl == StdTemplate.ramadan ? StandardRations.iftar : StandardRations.lunch;
+            for (final d in days) {
+              final keys = d.meals[main]!.map((l) => l.key).toSet();
+              expect(keys.intersection({'chicken', 'meat'}), isNotEmpty, reason: '${d.date} $why');
+            }
+          }
+        }
+      }
+    });
+
+    test('ثلاثون يومًا من السبت: ١٢ عشاء تونة و٢١ غداء دجاج كعمود الثلاثين', () {
+      final days = StandardMealPlan.generate(StdPlanKind.monthly, sat, caps: OfficialCapCheck.capsFor(30));
+      int c(String meal, String k) => StandardMealPlan.countMeals(days, meal, k);
+      expect(c(StandardRations.dinner, 'tuna'), 12, reason: '٠٫٦٩٦ كجم ÷ ٥٨ جم');
+      expect(c(StandardRations.lunch, 'chicken'), 21, reason: '٥٫٧٧٥ كجم ÷ ٢٧٥ جم');
+      expect(StandardMealPlan.perPersonTotals(days)['meat'], lessThanOrEqualTo(3000));
+      expect(StandardMealPlan.countMeals(days, StandardRations.lunch, 'meat'), 9, reason: 'يسقط لحم عشاء الجمعة لا الغداء');
+      final unguarded = StandardMealPlan.generate(StdPlanKind.monthly, sat);
+      expect(StandardMealPlan.countMeals(unguarded, StandardRations.dinner, 'tuna'), 13, reason: 'بلا حارس');
+    });
+
+    test('رمضان بالسقف نفسه: كل سطرٍ كالقياسي، والشوربة من البقوليات', () {
+      final std = totals(StandardMealPlan.generate(StdPlanKind.weekly, sat));
+      final ram = totals(StandardMealPlan.generate(StdPlanKind.weekly, sat, template: StdTemplate.ramadan));
+      for (final s in d32.specs) {
+        expect(group(ram, s), closeTo(group(std, s), 1e-6), reason: s.itemName);
+      }
+      expect(ram['lentils'], 7 * StdSeasons.soupLentils);
+    });
+
+    test('الصيفي: الليمون مضاعف بعدد صرفه، والطماطم كلها ظهرًا', () {
+      final days = StandardMealPlan.generate(StdPlanKind.weekly, sat, template: StdTemplate.summer);
+      final t = totals(days);
+      expect(t['lemon'], 2 * 225);
+      expect(StandardMealPlan.perPersonTotals(days, meal: StandardRations.lunch)['tomato'], 700);
+      expect(t['water'], closeTo(7 * 2.97, 1e-6));
+    });
+
+    test('الميدان: بدائل جافة للطازج، والتونة فوق سقفها ظاهرةٌ في الفحص', () {
+      final days = StandardMealPlan.generate(StdPlanKind.weekly, sat, template: StdTemplate.field);
+      final t = totals(days);
+      for (final fresh in ['chicken', 'meat', 'zucchini', 'okra', 'eggplant', 'tomato']) {
+        expect(t.containsKey(fresh), isFalse, reason: fresh);
+      }
+      expect(t['peas'], closeTo(3 * 74 + 6 * 36, 1e-6));
+      expect(OfficialCapCheck.check(days).map((e) => e.spec.itemCode), contains('tuna'));
+    });
+
+    test('مكوّنٌ خارج الجدول يُذكر', () {
+      final days = StandardMealPlan.generate(StdPlanKind.weekly, sat, template: StdTemplate.ramadan);
+      expect(OfficialCapCheck.outside(days), isEmpty, reason: 'العدس من «فول / بقوليات»');
+      expect(OfficialCapCheck.outside(days, standard: c27), isEmpty);
+    });
+  });
+}
+// ==================== END FILE: test/official_rations_test.dart ====================
+
+// ==================== FILE: test/official_rations_repo_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/meal_dispatch_repo.dart';
+import 'package:imdad/data/repos/meal_plan_repo.dart';
+import 'package:imdad/data/repos/ration_repo.dart';
+import 'package:imdad/data/repos/settings_repo.dart';
+import 'package:imdad/domain/meal_plan.dart';
+import 'package:imdad/domain/official_rations.dart';
+
+/// معيار الاستحقاق في المستودعات: الإعداد المزامَن وتدقيقه، وطلبية الإعاشة من
+/// المعيار بأصناف الجهة، وحارس السقف في الخطط المولَّدة.
+void main() {
+  late AppDatabase db;
+  late CatalogRepo catalog;
+  setUp(() {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    catalog = CatalogRepo(db);
+  });
+  tearDown(() => db.close());
+
+  Future<void> item(String id, String name, {List<ItemUnit> units = const []}) =>
+      catalog.saveItem(id: id, code: id.toUpperCase(), name: name, baseUnit: 'كجم', units: units);
+
+  test('الإعداد يُحفظ ويُقرأ ويُدقَّق، ومزامَن', () async {
+    final repo = MealDispatchRepo(db);
+    expect((await repo.rationPlanConfig()).isManual, isTrue, reason: 'اليدوي افتراضي');
+    await repo.saveRationPlanConfig(const RationPlanConfig(
+      standard: RationStandard.detailed32,
+      cycle: RationCycle.month31,
+      packChoice: {'detailed32.oil': 1},
+    ));
+    final c = await repo.rationPlanConfig();
+    expect((c.standard, c.cycle), (RationStandard.detailed32, RationCycle.month31));
+    expect(c.packChoice, {'detailed32.oil': 1});
+    final audit = await db.select(db.auditLogs).get();
+    expect(audit.any((a) => a.action == 'ration.plan_config'), isTrue);
+    expect(SettingsRepo.localOnlyKeys.contains(MealDispatchRepo.planConfigKey), isFalse);
+  });
+
+  test('طلبية الإعاشة من المعيار: بوحدة الكرتون متى وُجدت، وما لم يُربط يُذكر', () async {
+    await item('chicken', 'دجاج مجمد', units: const [
+      ItemUnit(name: 'كجم', factor: 1, isBase: true),
+      ItemUnit(name: 'كرتون', factor: 8),
+    ]);
+    await item('rice', 'أرز');
+    await MealDispatchRepo(db).saveStandardMap(const StandardMap({
+      'chicken': StdLink(itemId: 'chicken', perBase: 1000),
+      'rice': StdLink(itemId: 'rice', perBase: 1000),
+      'flour': StdLink(itemId: 'gone', perBase: 1000),
+    }));
+    final plan = await RationRepo(db).planFromStandard(
+      standard: RationStandard.detailed32,
+      config: const RationPlanConfig(rounding: PackRounding.ceilWholePack),
+      headcount: 100,
+      days: 30,
+    );
+    final c = plan.lines.firstWhere((l) => l.itemId == 'chicken');
+    expect((c.unitName, c.qty), ('كرتون', 73.0), reason: '٥٫٧٧٥ × ١٠٠ ÷ ٨ = ٧٢٫١٩ ⇒ ٧٣');
+    final r = plan.lines.firstWhere((l) => l.itemId == 'rice');
+    expect((r.unitName, r.qty), ('كجم', 498.0));
+    expect(plan.lines.any((l) => l.itemId == 'gone'), isFalse, reason: 'صنفٌ محذوف');
+    expect(plan.unlinked.map((s) => s.itemCode), containsAll(['flour', 'sugar']));
+  });
+
+  test('الخطة الشهرية المولَّدة محروسةٌ بالسقف: ١٢ عشاء تونة في ثلاثين يومًا', () async {
+    await item('tuna', 'تونة');
+    await item('meat', 'لحم');
+    const map = StandardMap({
+      'tuna': StdLink(itemId: 'tuna', perBase: 1000),
+      'meat': StdLink(itemId: 'meat', perBase: 1000),
+    });
+    final plans = MealPlanRepo(db);
+    final res = await plans.generateStandard(
+        kind: StdPlanKind.monthly, name: 'شهرية', startDate: '2026-01-03', map: map);
+    expect(res.result.ok, isTrue, reason: res.result.error);
+    final entries = (await plans.byId(res.result.planId))!.entries;
+    expect(entries.where((e) => e.itemId == 'tuna').length, 12);
+    final meat = entries.where((e) => e.itemId == 'meat').fold<double>(0, (s, e) => s + e.qtyPerPerson);
+    expect(meat, lessThanOrEqualTo(3.0 + 1e-9), reason: 'عمود الثلاثين: ٣ كجم');
+  });
+}
+// ==================== END FILE: test/official_rations_repo_test.dart ====================
+
+// ==================== FILE: test/standard_rations_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/entitlements.dart';
+import 'package:imdad/domain/meal_plan.dart';
+
+/// المعايير القياسية: الوجبات الثلاث، ودورة الأسبوع، والخطة الشهرية وإجمالياتها،
+/// وربطها بأصناف الجهة.
+void main() {
+  group('اليوم القياسي (السبت)', () {
+    final day = StandardMealPlan.generate(StdPlanKind.daily, DateTime(2026, 10, 24)).single;
+    Map<String, double> meal(String m) => {for (final l in day.meals[m]!) l.key: l.qty};
+
+    test('الإفطار: نصف الخبز والشاي والسكر، والبقوليات ٩٠، والتمر ٥٠', () {
+      final b = meal(StandardRations.breakfast);
+      expect((b['fava'], b['flour'], b['yeast'], b['dates']), (90, 166.5, 2, 50));
+      expect((b['tea'], b['sugar'], b['oil']), (10, 18, 8));
+      expect(b['cheeseTri'], 1);
+    });
+
+    test('الغداء: الدجاج ٢٧٥ والأرز ١٦٦ ومواد الإيدام وخضار اليوم', () {
+      final l = meal(StandardRations.lunch);
+      expect((l['chicken'], l['rice'], l['potato'], l['zucchini'], l['eggplant']), (275, 166, 100, 74, 36));
+      expect((l['oil'], l['paste'], l['tomato'], l['garlic']), (12, 10, 60, 35));
+      expect(l.containsKey('flour'), isFalse, reason: 'الدقيق للإفطار والعشاء');
+    });
+
+    test('اليوم: زيت ٢٧ وطماطم ١٠٠ وبصل ٤٠ وملح ١٠ وبهارات ١٠ وتسع عبوات ماء', () {
+      final t = StandardMealPlan.perPersonTotals([day]);
+      expect((t['oil'], t['tomato'], t['onion'], t['salt'], t['spices'], t['pepper']), (27, 100, 40, 10, 10, 15));
+      expect((t['flour'], t['yeast'], t['tea'], t['sugar']), (333, 4, 20, 36));
+      expect(t['water'], closeTo(9 * 0.33, 1e-9));
+      expect((t['fava']! + t['beans']!), 180);
+    });
+  });
+
+  group('الدورة الأسبوعية', () {
+    test('تبدأ بيوم الأسبوع لا بيوم البداية: الجمعة تبقى جمعة', () {
+      // ٢٠٢٦-١٠-٢٢ خميس.
+      final week = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 22));
+      expect(week.length, 7);
+      expect(week.first.label, 'الخميس');
+      final friday = week[1];
+      expect(friday.label, 'الجمعة');
+      final dinner = {for (final l in friday.meals[StandardRations.dinner]!) l.key: l.qty};
+      expect((dinner['meat'], dinner['fava']), (250, 90), reason: 'اللحم الثالث في عشاء الجمعة');
+    });
+
+    test('البروتين: ٥ غداء دجاج، ولحمٌ ٣ (غداءان وعشاء)، وتونة ٣ عشاءات', () {
+      final week = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 24));
+      int c(String meal, String k) => StandardMealPlan.countMeals(week, meal, k);
+      expect((c(StandardRations.lunch, 'chicken'), c(StandardRations.lunch, 'meat')), (5, 2));
+      expect((c(StandardRations.dinner, 'meat'), c(StandardRations.dinner, 'tuna')), (1, 3));
+      expect(c(StandardRations.lunch, 'fish'), 0, reason: 'لا سمك في الجدول التفصيلي');
+    });
+
+    test('تناوب خضار الإيدام بأيامه', () {
+      final week = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 24));
+      List<String> on(String k) => [
+            for (final d in week)
+              if (d.meals[StandardRations.lunch]!.any((l) => l.key == k)) d.label,
+          ];
+      expect(on('zucchini'), ['السبت', 'الثلاثاء', 'الجمعة']);
+      expect(on('okra'), ['الأحد', 'الأربعاء', 'الخميس']);
+      expect(on('eggplant'), ['السبت', 'الإثنين', 'الأربعاء']);
+      expect(on('fruit'), ['الأحد', 'الثلاثاء', 'الجمعة']);
+    });
+  });
+
+  group('الخطط الطويلة', () {
+    test('نصف شهرية ١٥ يومًا، وشهريتان ٣٠ و٣١ تتبعان يوم الأسبوع', () {
+      expect(StandardMealPlan.generate(StdPlanKind.halfMonth, DateTime(2026, 1, 3)), hasLength(15));
+      final m31 = StandardMealPlan.generate(StdPlanKind.month31, DateTime(2026, 1, 3));
+      expect(m31, hasLength(31));
+      expect(m31[28].label, 'السبت');
+      expect(StdPlanKind.ofDays(15), StdPlanKind.halfMonth);
+      expect(StdPlanKind.ofDays(12), StdPlanKind.monthly);
+    });
+
+    test('الشهر المرجعي: ٢١ غداء دجاج و٩ لحم، وإجماليات الفرد اليومية × ٣٠', () {
+      final month = StandardMealPlan.referenceMonth();
+      expect(month.length, 30);
+      int c(String k) => StandardMealPlan.countMeals(month, StandardRations.lunch, k);
+      expect((c('chicken'), c('meat')), (21, 9));
+      final t = StandardMealPlan.perPersonTotals(month);
+      expect((t['salt'], t['spices'], t['rice'], t['flour']), (300, 300, 4980, 9990));
+    });
+
+    test('المقرر القياسي اليومي = الشهري ÷ ٣٠', () {
+      expect(StandardScale.dailyStd()['salt'], 10);
+      expect(StandardScale.monthlyStd()['chicken'], 21 * 275);
+    });
+  });
+
+  group('الربط بالأصناف والتوليد', () {
+    const items = {
+      'i-chicken': StdCatalogItem(id: 'i-chicken', code: 'C1', name: 'دجاج مجمد', baseUnit: 'كجم'),
+      'i-egg': StdCatalogItem(id: 'i-egg', code: 'E1', name: 'بيض', baseUnit: 'حبة'),
+      'i-tri': StdCatalogItem(id: 'i-tri', code: 'T1', name: 'جبن مثلثات', baseUnit: 'حبة'),
+      'i-oil': StdCatalogItem(id: 'i-oil', code: 'O1', name: 'زيت', baseUnit: 'لتر'),
+      'i-leg': StdCatalogItem(id: 'i-leg', code: 'L1', name: 'فول وفاصوليا', baseUnit: 'كجم'),
+    };
+    const map = StandardMap({
+      'chicken': StdLink(itemId: 'i-chicken', perBase: 1000),
+      'egg': StdLink(itemId: 'i-egg', perBase: 1),
+      'cheeseTri': StdLink(itemId: 'i-tri', perBase: 1),
+      'oil': StdLink(itemId: 'i-oil', perBase: 1000),
+      'fava': StdLink(itemId: 'i-leg', perBase: 1000),
+      'beans': StdLink(itemId: 'i-leg', perBase: 1000),
+    });
+
+    test('الكمية بوحدة أساس الصنف، والبديل القياسي يُكتب في السطر', () {
+      // الأحد ٢٠٢٦-١٠-٢٥: بيضٌ في الإفطار بديله الجبن المثلث.
+      final week = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 24));
+      final built = StandardPlanBuilder.build(days: week, map: map, itemOf: (id) => items[id]);
+      final chicken = built.entries.firstWhere((g) => g.entry.itemId == 'i-chicken');
+      expect(chicken.entry.qtyPerPerson, 0.275);
+      expect(chicken.entry.isCritical, isTrue);
+      final egg = built.entries.firstWhere((g) => g.entry.itemId == 'i-egg' && g.entry.entryDate == '2026-10-25');
+      expect(egg.entry.qtyPerPerson, 1);
+      expect(egg.entry.isCritical, isFalse);
+      expect((egg.entry.substituteItemId, egg.entry.substituteQtyPerPerson), ('i-tri', 1));
+      expect(built.unlinked.map((u) => u.key), contains('rice'));
+    });
+
+    test('مكوّنان بصنفٍ واحد في وجبة يُدمجان سطرًا واحدًا', () {
+      final week = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 24));
+      final built = StandardPlanBuilder.build(days: week, map: map, itemOf: (id) => items[id]);
+      final oils = built.entries.where((g) => g.entry.itemId == 'i-oil' && g.entry.entryDate == '2026-10-24');
+      expect(oils.length, 3, reason: 'سطرٌ لكل وجبة');
+      // سحور السبت في رمضان: فول الإفطار وبقية فاصوليا العشاء بعد الشوربة.
+      final ram = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 24), template: StdTemplate.ramadan);
+      final r = StandardPlanBuilder.build(days: ram, map: map, itemOf: (id) => items[id]);
+      final leg = r.entries.where((g) => g.entry.itemId == 'i-leg' && g.entry.entryDate == '2026-10-24');
+      expect(leg.single.entry.qtyPerPerson, 0.15);
+      expect(leg.single.stdKey, 'fava+beans');
+      // الفول بديله الفاصوليا، وكلاهما الصنف نفسه: لا بديل يُكتب.
+      expect(leg.single.entry.substituteItemId, isEmpty);
+    });
+
+    test('المقرر الشهري من الخطة يجمع المكوّنين المربوطين بصنف', () {
+      final scale = StandardScale.monthlyBase(map);
+      expect(scale['i-chicken'], 5.775);
+      expect(scale['i-leg'], 5.4, reason: '١٨٠ جم × ٣٠');
+    });
+
+    test('الربط يُحفظ ويُقرأ، ويُسقط المفتاح المجهول والمعامل غير الموجب', () {
+      final round = StandardMap.fromMap({
+        ...map.toMap(),
+        'unknown': {'itemId': 'x', 'perBase': 1},
+        'rice': {'itemId': 'i-rice', 'perBase': 0},
+      });
+      expect(round.linkedCount, map.linkedCount);
+      expect(round['oil']!.perBase, 1000);
+    });
+
+    test('تخمين المعامل من اسم الوحدة', () {
+      expect(StdUnitGuess.perBase(StdMeasure.gram, 'كجم'), 1000);
+      expect(StdUnitGuess.perBase(StdMeasure.gram, 'جرام'), 1);
+      expect(StdUnitGuess.perBase(StdMeasure.ml, 'لتر'), 1000);
+      expect(StdUnitGuess.perBase(StdMeasure.piece, 'طبق'), 30);
+      expect(StdUnitGuess.perBase(StdMeasure.gram, 'كرتون'), isNull, reason: 'لا يُخمَّن ما لا يُفهم');
+      final id = StdUnitGuess.matchItem(StandardRations.of('rice')!, const [
+        (id: 'a', name: 'سكر'),
+        (id: 'b', name: 'أرز بسمتي'),
+      ]);
+      expect(id, 'b');
+    });
+  });
+}
+// ==================== END FILE: test/standard_rations_test.dart ====================
+
+// ==================== FILE: test/standard_tune_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/meal_dispatch_repo.dart';
+import 'package:imdad/data/repos/meal_plan_repo.dart';
+import 'package:imdad/domain/entitlements.dart';
+import 'package:imdad/domain/meal_plan.dart';
+
+/// تعديل كميات القوالب الجاهزة، ونطاقات طباعة قائمة الطعام، وحراسة نسب الاستحقاق.
+void main() {
+  double qtyOf(List<StdPlanDay> days, String meal, String key) =>
+      days.first.meals[meal]!.firstWhere((l) => l.key == key).qty;
+
+  group('تعديل القوالب', () {
+    final sat = DateTime(2026, 1, 3);
+
+    test('بلا تعديل: الناتج هو الافتراضي حرفيًّا', () {
+      final a = StandardMealPlan.generate(StdPlanKind.weekly, sat);
+      final b = StandardMealPlan.generate(StdPlanKind.weekly, sat, overrides: StdOverrides.none);
+      expect(StandardMealPlan.perPersonTotals(a), StandardMealPlan.perPersonTotals(b));
+    });
+
+    test('النسبة العامة تضرب كل كمية', () {
+      final o = StdOverrides.none.with_(StdTemplate.standard, const StdTune(pct: 50));
+      final days = StandardMealPlan.generate(StdPlanKind.weekly, sat, overrides: o);
+      expect(qtyOf(days, StandardRations.lunch, 'rice'), 83);
+      expect(qtyOf(days, StandardRations.lunch, 'chicken'), 137.5);
+    });
+
+    test('الكمية المخصّصة تغلب النسبة العامة وتوحَّد في أيام الأسبوع', () {
+      final o = StdOverrides.none.with_(
+        StdTemplate.standard,
+        StdTune(pct: 50, qty: {StdTune.key(StandardRations.lunch, 'rice'): 120}),
+      );
+      final days = StandardMealPlan.generate(StdPlanKind.weekly, sat, overrides: o);
+      for (final d in days) {
+        expect(d.meals[StandardRations.lunch]!.firstWhere((l) => l.key == 'rice').qty, 120);
+      }
+    });
+
+    test('صفرٌ يُسقط السطر', () {
+      final o = StdOverrides.none.with_(
+        StdTemplate.standard,
+        StdTune(qty: {StdTune.key(StandardRations.dinner, 'tea'): 0}),
+      );
+      final days = StandardMealPlan.generate(StdPlanKind.weekly, sat, overrides: o);
+      expect(days.first.meals[StandardRations.dinner]!.any((l) => l.key == 'tea'), isFalse);
+    });
+
+    test('الصيفي يتبع تعديل القياسي ثم تُطبَّق معاملاته', () {
+      final o = StdOverrides.none.with_(
+        StdTemplate.standard,
+        StdTune(qty: {StdTune.key(StandardRations.lunch, 'lemon'): 50}),
+      );
+      // الإثنين ٢٠٢٦-٠١-٠٥: ليمونه ٥٠ بالتعديل، ثم ×٢ في الصيف.
+      final summer = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 1, 5), template: StdTemplate.summer, overrides: o);
+      expect(qtyOf(summer, StandardRations.lunch, 'lemon'), 100);
+    });
+
+    test('تعديل رمضان لا يمسّ القياسي', () {
+      final o = StdOverrides.none.with_(StdTemplate.ramadan, const StdTune(pct: 50));
+      final std = StandardMealPlan.generate(StdPlanKind.weekly, sat, overrides: o);
+      final base = StandardMealPlan.generate(StdPlanKind.weekly, sat);
+      expect(StandardMealPlan.perPersonTotals(std), StandardMealPlan.perPersonTotals(base));
+      final ram = StandardMealPlan.generate(StdPlanKind.weekly, sat, template: StdTemplate.ramadan, overrides: o);
+      final ramBase = StandardMealPlan.generate(StdPlanKind.weekly, sat, template: StdTemplate.ramadan);
+      expect(StandardMealPlan.perPersonTotals(ram)['rice']! * 2,
+          closeTo(StandardMealPlan.perPersonTotals(ramBase)['rice']!, 1e-6));
+    });
+
+    test('المقرر الشهري المقترح يتبع التعديل', () {
+      final base = StandardScale.monthlyStd()['sugar']!;
+      final o = StdOverrides.none.with_(StdTemplate.standard, const StdTune(pct: 50));
+      expect(StandardScale.monthlyStd(overrides: o)['sugar']!, closeTo(base / 2, 1e-6));
+    });
+
+    test('قراءة معدَّلٍ تالف تعيد الافتراضي ولا ترمي', () {
+      expect(StdOverrides.fromMap({'standard': {'pct': 9000}}).byTemplate, isEmpty);
+      expect(StdOverrides.fromMap({'standard': 'x'}).byTemplate, isEmpty);
+      expect(
+        StdOverrides.fromMap({
+          'standard': {
+            'pct': 80,
+            'qty': {'LUNCH|rice': 150, 'LUNCH|nope': 1, 'bad': 2},
+          },
+        }).of(StdTemplate.standard).qty,
+        {'LUNCH|rice': 150.0},
+      );
+    });
+
+    test('الكتالوج يعرض مكوّنات كل وجبة بكمياتها الافتراضية', () {
+      final c = StdOverrides.catalog(StdTemplate.standard);
+      expect(c[StandardRations.lunch]!.firstWhere((l) => l.key == 'rice').qty, 166);
+      expect(c.keys, containsAll([StandardRations.breakfast, StandardRations.lunch, StandardRations.dinner]));
+      expect(StdOverrides.catalog(StdTemplate.ramadan).keys, contains(StandardRations.iftar));
+    });
+  });
+
+  group('حفظ التعديل', () {
+    late AppDatabase db;
+    setUp(() => db = AppDatabase.forTesting(NativeDatabase.memory()));
+    tearDown(() => db.close());
+
+    test('يُحفظ ويُقرأ ويُدقَّق، وإعادة الافتراضي تمحوه', () async {
+      final repo = MealDispatchRepo(db);
+      expect(await repo.saveTemplateTune(StdTemplate.standard, const StdTune(pct: 70)), isNull);
+      expect((await repo.standardOverrides()).of(StdTemplate.standard).pct, 70);
+      final audit = await db.select(db.auditLogs).get();
+      expect(audit.any((a) => a.action == 'ration.template_tune'), isTrue);
+      expect(await repo.saveTemplateTune(StdTemplate.standard, StdTune.none), isNull);
+      expect((await repo.standardOverrides()).byTemplate, isEmpty);
+    });
+
+    test('نسبة خارج المدى تُرفض ولا تُحفظ', () async {
+      final repo = MealDispatchRepo(db);
+      expect(await repo.saveTemplateTune(StdTemplate.standard, const StdTune(pct: 5)), isNotNull);
+      expect((await repo.standardOverrides()).byTemplate, isEmpty);
+    });
+
+    test('نسب الاستحقاق: كميةٌ سالبة ومعاملٌ صفري يُصحَّحان', () async {
+      final daily = DailyRepo(db);
+      await daily.saveEntitlement(
+          itemId: 'i1', itemName: 'أرز', qtyPerPerson: -5, measureUnitName: 'كجم', measureFactor: 0);
+      final e = (await daily.entitlements()).single;
+      expect(e.qtyPerPerson, 0);
+      expect(e.measureFactor, 1);
+    });
+
+    test('الخطة الخاصة بالمرفق تغلب الخطة العامة المتداخلة', () async {
+      final plans = MealPlanRepo(db);
+      final general = await plans.savePlan(
+          name: 'عامة', planType: MealPlanType.custom, span: const DateSpan('2026-10-01', '2026-10-31'));
+      final own = await plans.savePlan(
+          name: 'خاصة',
+          planType: MealPlanType.custom,
+          span: const DateSpan('2026-10-01', '2026-10-31'),
+          facilityId: 'k1',
+          facilityName: 'مطبخ');
+      for (final id in [general.planId, own.planId]) {
+        await plans.addEntry(
+          planId: id,
+          entryDate: '2026-10-10',
+          mealType: MealType.lunch,
+          itemId: 'x',
+          itemCode: 'X',
+          itemName: 'صنف',
+          unitName: 'كجم',
+          factor: 1,
+          qtyPerPerson: 0.1,
+          isCritical: true,
+        );
+        expect((await plans.activate(id)).ok, isTrue);
+      }
+      expect((await plans.activeOn('2026-10-10', facilityId: 'k1'))!.plan.id, own.planId);
+      expect((await plans.activeOn('2026-10-10', facilityId: 'k2'))!.plan.id, general.planId);
+    });
+  });
+
+  group('نطاقات الطباعة', () {
+    MealEntry e(String date, String meal) => MealEntry(entryDate: date, mealType: meal, itemId: 'i', qtyPerPerson: 1);
+    final all = [
+      e('2026-10-12', MealType.dinner),
+      e('2026-10-10', MealType.lunch),
+      e('2026-10-10', MealType.breakfast),
+      e('2026-10-11', MealType.lunch),
+      e('2026-10-18', MealType.lunch),
+    ];
+
+    test('وجبة واحدة', () {
+      final r = MealPrintScope.meal.pick(all, date: '2026-10-10', meal: MealType.lunch);
+      expect(r, hasLength(1));
+      expect(r.single.mealType, MealType.lunch);
+    });
+
+    test('يوم واحد مرتّبًا بالوجبة', () {
+      final r = MealPrintScope.day.pick(all, date: '2026-10-10');
+      expect(r.map((x) => x.mealType), [MealType.breakfast, MealType.lunch]);
+    });
+
+    test('أسبوع: سبعة أيام من التاريخ ولا يتجاوزها', () {
+      final r = MealPrintScope.week.pick(all, date: '2026-10-10');
+      expect(r.map((x) => x.entryDate), ['2026-10-10', '2026-10-10', '2026-10-11', '2026-10-12']);
+    });
+
+    test('الخطة كلها', () {
+      expect(MealPrintScope.plan.pick(all), hasLength(5));
+    });
+  });
+}
+// ==================== END FILE: test/standard_tune_test.dart ====================
+
+// ==================== FILE: test/supply_guide_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/entitlement_groups.dart';
+import 'package:imdad/domain/meal_dishes.dart';
+import 'package:imdad/domain/official_rations.dart';
+import 'package:imdad/domain/standard_rations.dart';
+import 'package:imdad/domain/supply_guide.dart';
+
+GuideCatalogItem it(String code, String name, String unit) =>
+    GuideCatalogItem(id: 'i$code', code: code, name: name, baseUnit: unit);
+
+/// أصنافٌ بأكواد الجهة وأسمائها ووحدات أساسها كما في شاشاتها.
+final catalog = [
+  it('1', 'ارز 40 كجم', 'كجم'),
+  it('26', 'دجاج مجمد 800 جم*10 حبة', 'حبة'),
+  it('40', 'تونة 160 جم*24 حبة', 'جرام'),
+  it('38', 'بيض *12 طبق', 'حبة'),
+  it('19', 'جبن سالم 24 حبة*24 باكت', 'حبة'),
+  it('18', 'قشطة 155 جم*48', 'حبة'),
+  it('76', 'قشطة بالعسل 155 جم', 'حبة'),
+  it('43', 'حلاوة طحينية*14 كجم', 'جرام'),
+  it('39', 'تمر 1 كجم*8 باكت', 'جرام'),
+  it('46', 'خميرة الملاك 450 جم*20 باكت', 'جرام'),
+  it('94', 'ملح *10 كجم', 'كجم'),
+  it('3', 'سكر 50 كجم', 'كجم'),
+  it('95', 'بطاط', 'كجم'),
+  it('67', 'طماط', 'كجم'),
+  it('36', 'بصل', 'كجم'),
+  it('97', 'كوسة', 'كجم'),
+  it('98', 'باذنجان اسود', 'كجم'),
+  it('99', 'جزر', 'كجم'),
+  it('96', 'بسباس اخضر', 'كجم'),
+  it('6', 'فاصولياء بيضاء 50 كجم', 'كجم'),
+  it('7', 'فاصولياء رقشاء 50 كجم', 'كجم'),
+  it('69', 'فاصولياء 400جم*24 علبة', 'جرام'),
+  it('70', 'فاصولياء بيضاء 25 كجم', 'كجم'),
+  it('72', 'فول 400 جم*24 علبة', 'جرام'),
+  it('48', 'دقيق ابيض 45 كجم', 'كجم'),
+  it('50', 'دقيق احمر 50 كجم', 'كجم'),
+  it('2', 'زيت 20 لتر', 'لتر'),
+  it('5', 'صلصة 800 جم*12', 'جرام'),
+  it('59', 'شاي الكبوس 250 جم*40', 'جرام'),
+  it('41', 'ثومة قرون*10 كجم', 'جرام'),
+  it('8', 'كمون مطحون', 'جرام'),
+  it('14', 'هيل', 'جرام'),
+  it('20', 'ورق غار', 'جرام'),
+  it('53', 'زبيب اخضر', 'جرام'),
+  it('63', 'صفار البيض 100 جم', 'جرام'),
+];
+
+void main() {
+  final plan = SupplyGuide.plan(catalog);
+
+  group('معيار 4 — الأصناف المفردة', () {
+    test('المقرر بوحدة أساس الصنف', () {
+      expect(plan.entitlements['i1']!.monthlyBase, closeTo(4.8, 1e-9));
+      expect(plan.entitlements['i40']!.monthlyBase, closeTo(696, 1e-9));
+      expect(plan.entitlements['i38']!.monthlyBase, 16);
+      // دجاج ٥٫٠٤ كجم والحبة ٨٠٠ جم ⇒ ٦٫٣ حبة.
+      expect(plan.entitlements['i26']!.monthlyBase, closeTo(6.3, 1e-9));
+      expect(plan.entitlements['i94']!.monthlyBase, closeTo(0.3, 1e-9));
+    });
+
+    test('الدرجة والبديل ومعامله بوحدات الأساس', () {
+      final chicken = plan.entitlements['i26']!;
+      expect(chicken.isCritical, isTrue);
+      expect(chicken.substituteItemId, 'i40');
+      // ٠٫٣٥ كجم تونة لكل كجم دجاج = ٣٥٠ جم ÷ ١٫٢٥ حبة = ٢٨٠ جم لكل حبة.
+      expect(chicken.substituteRatio, closeTo(280, 1e-6));
+      expect(plan.entitlements['i40']!.substituteItemId, 'i38');
+      expect(plan.entitlements['i38']!.substituteRatio, 2);
+      expect(plan.entitlements['i19']!.isCritical, isFalse);
+      // حلاوة (جرام) بديلها قشطة (حبة ١٥٥ جم): جرامٌ بجرام.
+      expect(plan.entitlements['i43']!.substituteRatio, closeTo(1 / 155, 1e-6));
+    });
+
+    test('«صفار البيض» ليس بيضًا، وعضو المجموعة لا مقرر مفردًا له', () {
+      expect(SupplyGuide.matches('صفار البيض 100 جم', ['بيض'], ['صفار']), isFalse);
+      expect(SupplyGuide.matches('دقيق ابيض', ['بيض']), isFalse);
+      expect(plan.entitlements.containsKey('i6'), isFalse);
+    });
+  });
+
+  group('معيار 4 — المجموعات', () {
+    EntitlementGroup g(String id) => plan.groups.firstWhere((x) => x.id == id);
+
+    test('البقوليات ٥٫٤ كجم بأعضائها ومعاملاتها', () {
+      final l = g(SupplyGuide.legumes);
+      expect(l.monthlyPerPerson, 5.4);
+      expect(l.split, GroupSplit.byStock);
+      expect(l.memberOf('i6')!.perBase, 1);
+      expect(l.memberOf('i69')!.perBase, closeTo(0.001, 1e-12));
+      expect(l.memberOf('i72')!.perBase, closeTo(0.001, 1e-12));
+      expect(l.validate(), isNull);
+    });
+
+    test('الدقيق بنسبٍ ثابتة، والبهارات لا تأخذ القشطة ولا البصل', () {
+      final f = g(SupplyGuide.flour);
+      expect(f.split, GroupSplit.shares);
+      expect(f.planShares['i48']! > f.planShares['i50']!, isTrue);
+      final sp = g(SupplyGuide.spices);
+      expect(sp.memberOf('i18'), isNull);
+      expect(sp.memberOf('i36'), isNull);
+      expect(sp.memberOf('i14'), isNotNull);
+      expect(EntitlementGroups(plan.groups).validate(), isNull);
+    });
+
+    test('الدمج يحلّ محلّ المجموعة بالاسم ويرفع أعضاءها من غيرها', () {
+      const old = EntitlementGroups([
+        EntitlementGroup(id: 'x', name: 'فول / بقوليات', unitName: 'كجم', monthlyPerPerson: 1, members: [
+          GroupMember(itemId: 'i6', perBase: 1),
+        ]),
+        EntitlementGroup(id: 'y', name: 'خليط', unitName: 'كجم', monthlyPerPerson: 1, members: [
+          GroupMember(itemId: 'i7', perBase: 1),
+          GroupMember(itemId: 'zz', perBase: 1),
+        ]),
+      ]);
+      final merged = SupplyGuide.mergeGroups(old, plan.groups);
+      expect(merged.byKey('x'), isNull);
+      expect(merged.byKey('y')!.members.map((m) => m.itemId), ['zz']);
+      expect(merged.validate(), isNull);
+    });
+  });
+
+  group('معيار 4 — الأطباق', () {
+    test('ستة أطباق والقائمة الأسبوعية والتوابع', () {
+      final m = plan.menu;
+      expect(m.dishes, hasLength(6));
+      expect(m.weekly[DishMenu.slot(0, StandardRations.lunch)], ['guide-d3']);
+      expect(m.weekly[DishMenu.slot(3, StandardRations.dinner)], ['guide-d6']);
+      final d2 = m.dish('guide-d2')!;
+      expect(d2.components, ['grp:${SupplyGuide.legumes}', 'i38']);
+      // التمر للغداء وحده، والشاي للإفطار والعشاء.
+      expect(m.baseWeights['i39'], {StandardRations.lunch: 100});
+      expect(m.baseWeights['grp:${SupplyGuide.tea}']!.containsKey(StandardRations.lunch), isFalse);
+      // البيض والتونة مكوّنات أطباق لا توابع.
+      expect(m.componentKeys, containsAll(['i38', 'i40', 'i19', 'i43']));
+    });
+
+    test('الدمج يُبقي أطباق الجهة الأخرى وخانات رمضان', () {
+      const current = DishMenu(
+        dishes: [MealDish(id: 'mine', name: 'طبقي')],
+        weekly: {'0|SUHOOR': ['mine'], '0|LUNCH': ['mine']},
+      );
+      final merged = SupplyGuide.mergeMenu(current, plan.menu);
+      expect(merged.dish('mine'), isNotNull);
+      expect(merged.weekly['0|SUHOOR'], ['mine']);
+      expect(merged.weekly['0|LUNCH'], ['guide-d3']);
+    });
+  });
+
+  test('المصدر «معيار 4» يُحفظ ويُقرأ', () {
+    final c = const RationPlanConfig().copyWith(source: RationSource.standard4);
+    expect(RationPlanConfig.fromMap(c.toMap()).source, RationSource.standard4);
+    expect(c.isManual, isFalse);
+    expect(const RationPlanConfig().copyWith(manual: true).source, RationSource.manual);
+  });
+}
+// ==================== END FILE: test/supply_guide_test.dart ====================
