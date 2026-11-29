@@ -49,6 +49,40 @@ export class StrengthsTable extends DriftTable<Strength> {
   }
 }
 
+export interface StrengthsCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  unitId?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  campId?: CompanionInput<string>;
+  campName?: CompanionInput<string>;
+  strengthDate?: CompanionInput<string>;
+  soldierCount?: CompanionInput<number>;
+  officerCount?: CompanionInput<number>;
+  total?: CompanionInput<number>;
+  pct?: CompanionInput<number>;
+  mode?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+}
+
+export interface StrengthsCompanionInsert extends StrengthsCompanionFields {
+  id: CompanionInput<string>;
+  unitId: CompanionInput<string>;
+  strengthDate: CompanionInput<string>;
+}
+
+export function StrengthsCompanion(
+  data: StrengthsCompanionFields = {},
+): StrengthsCompanionFields {
+  return data;
+}
+
+StrengthsCompanion.insert = function insert(
+  data: StrengthsCompanionInsert,
+): StrengthsCompanionInsert {
+  return data;
+};
+
 export interface KitchenLog extends Record<string, unknown> {
   readonly id: string;
   readonly facilityId: string;
@@ -90,6 +124,42 @@ export class KitchenLogsTable extends DriftTable<KitchenLog> {
     return [this.id];
   }
 }
+
+export interface KitchenLogsCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  facilityId?: CompanionInput<string>;
+  facilityName?: CompanionInput<string>;
+  date?: CompanionInput<string>;
+  mealType?: CompanionInput<string>;
+  strength?: CompanionInput<number>;
+  itemId?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  qty?: CompanionInput<number>;
+  baseQty?: CompanionInput<number>;
+  expectedBase?: CompanionInput<number>;
+  varianceBase?: CompanionInput<number>;
+  notes?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+}
+
+export interface KitchenLogsCompanionInsert extends KitchenLogsCompanionFields {
+  id: CompanionInput<string>;
+  facilityId: CompanionInput<string>;
+  date: CompanionInput<string>;
+}
+
+export function KitchenLogsCompanion(
+  data: KitchenLogsCompanionFields = {},
+): KitchenLogsCompanionFields {
+  return data;
+}
+
+KitchenLogsCompanion.insert = function insert(
+  data: KitchenLogsCompanionInsert,
+): KitchenLogsCompanionInsert {
+  return data;
+};
 
 /// نسب الاستحقاق: كمية شهرية للفرد بوحدة مختارة
 export interface Entitlement extends Record<string, unknown> {

@@ -21,4 +21,7 @@ export class PrintForms {
 
   // MISSING: lib/domain/print_forms.dart
   static readonly stocktakeRecord = 'stocktakeRecord';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly rationOrder = 'rationOrder';
 }

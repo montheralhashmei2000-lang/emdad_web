@@ -5,9 +5,18 @@ import {
   AssetStatus,
   AssetType,
 } from '../../../domain/assets';
-import { AppDatabase } from '../../db/app_database';
-import { NativeDatabase } from '../../db/sqlite_driver';
+import {
+  RationFulfillKind,
+  RationKind,
+  RationLineDraft,
+  RationRules,
+  RationStatus,
+} from '../../../domain/ration_order';
+import { AppDatabase, WarehousesCompanion } from '../../db/app_database';
+import { NativeDatabase, Value } from '../../db/sqlite_driver';
 import { AssetsRepo } from '../assets_repo';
+import { CatalogRepo, ItemUnit } from '../catalog_repo';
+import { RationLineInput, RationRepo } from '../ration_repo';
 
 /// الأصول الثابتة وطلبيات الإعاشة — القواعد أولًا، ثم أثرها في المخزون.
 describe('assets_ration_test', () => {
@@ -168,68 +177,389 @@ describe('assets_ration_test', () => {
   });
 
   describe('دورة طلبية الإعاشة', () => {
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('الاستلام لا يقع إلا على معتمدة', () => {});
+    it('الاستلام لا يقع إلا على معتمدة', () => {
+      expect(RationRules.canReceive(RationStatus.pending)).toBe(false);
+      expect(RationRules.canReceive(RationStatus.approved)).toBe(true);
+      expect(RationRules.next(RationStatus.pending, 'receive')).toBeNull();
+      expect(RationRules.next(RationStatus.approved, 'receive')).toBe(
+        RationStatus.received,
+      );
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('المستودع الطالب لا يكون هو المورِّد', () => {});
+    it('المستودع الطالب لا يكون هو المورِّد', () => {
+      expect(
+        RationRules.validateWarehouses({ requesting: 'أ', supplying: 'أ' }),
+      ).not.toBeNull();
+      expect(
+        RationRules.validateWarehouses({ requesting: 'أ', supplying: 'ب' }),
+      ).toBeNull();
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('صنف مكرر في الطلبية مرفوض', () => {});
+    it('صنف مكرر في الطلبية مرفوض', () => {
+      const lines = [
+        new RationLineDraft({ itemId: 'i1', requestedQty: 5 }),
+        new RationLineDraft({ itemId: 'i1', requestedQty: 3 }),
+      ];
+      expect(RationRules.validateLines(lines)).toContain('مكرر');
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('الكمية المعتمدة لا تتجاوز المطلوبة', () => {});
+    it('الكمية المعتمدة لا تتجاوز المطلوبة', () => {
+      expect(
+        RationRules.validateApproved([
+          new RationLineDraft({ itemId: 'i1', requestedQty: 5, approvedQty: 7 }),
+        ]),
+      ).not.toBeNull();
+      expect(
+        RationRules.validateApproved([
+          new RationLineDraft({ itemId: 'i1', requestedQty: 5, approvedQty: 5 }),
+        ]),
+      ).toBeNull();
+    });
   });
 
   describe('مسار الطلبية: من يطلب ممّن', () => {
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('بلا مخزن رئيسي لا تُبنى طلبية — المسار مجهول', () => {});
+    async function warehouses(): Promise<void> {
+      await db.into(db.warehouses).insert(
+        WarehousesCompanion.insert({
+          id: 'wh1',
+          name: 'الرئيسي',
+          isMain: Value.of(true),
+        }),
+      );
+      await db
+        .into(db.warehouses)
+        .insert(WarehousesCompanion.insert({ id: 'wh2', name: 'الفرع' }));
+    }
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('المخزن الفرعي يطلب من الرئيسي تلقائيًّا', () => {});
+    const oneLine = (): RationLineInput[] => [
+      new RationLineInput({
+        itemId: 'i1',
+        itemCode: 'X1',
+        itemName: 'دقيق',
+        unitName: 'كجم',
+        factor: 1,
+        requestedQty: 10,
+      }),
+    ];
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('المخزن الرئيسي لا يطلب من نفسه كفرع', () => {});
+    it('بلا مخزن رئيسي لا تُبنى طلبية — المسار مجهول', async () => {
+      const res = await new RationRepo(db).save({
+        requestingWarehouse: 'الفرع',
+        date: '2026-01-01',
+        lines: oneLine(),
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('مخزن رئيسي');
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('طلبية المخزن الرئيسي بلا جهة تُرفض', () => {});
+    it('المخزن الفرعي يطلب من الرئيسي تلقائيًّا', async () => {
+      await warehouses();
+      const res = await new RationRepo(db).save({
+        requestingWarehouse: 'الفرع',
+        date: '2026-01-01',
+        lines: oneLine(),
+      });
+      expect(res.ok, res.error).toBe(true);
+      const orders = await new RationRepo(db).orders();
+      expect(orders).toHaveLength(1);
+      const o = orders[0];
+      expect(
+        o.supplyingWarehouse,
+        'المطلوب منه يُملأ عن الفرع لا يُترك لاختياره',
+      ).toBe('الرئيسي');
+      expect(o.orderKind).toBe(RationKind.branch);
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('طلبية المخزن الرئيسي تُبنى بجهة ولا مستودع مورِّد لها', () => {});
+    it('المخزن الرئيسي لا يطلب من نفسه كفرع', async () => {
+      await warehouses();
+      const res = await new RationRepo(db).save({
+        requestingWarehouse: 'الرئيسي',
+        date: '2026-01-01',
+        lines: oneLine(),
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('لا يطلب من نفسه');
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('غير الرئيسي لا يفتح طلبية جهة', () => {});
+    it('طلبية المخزن الرئيسي بلا جهة تُرفض', async () => {
+      await warehouses();
+      const res = await new RationRepo(db).save({
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        date: '2026-01-01',
+        lines: oneLine(),
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('الجهة');
+    });
+
+    it('طلبية المخزن الرئيسي تُبنى بجهة ولا مستودع مورِّد لها', async () => {
+      await warehouses();
+      const auth = await new RationRepo(db).saveAuthority({
+        name: 'ركن إمداد الفرقة',
+        title: 'ركن إمداد',
+      });
+      const res = await new RationRepo(db).save({
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        authorityId: auth.refNo,
+        authorityName: 'ركن إمداد الفرقة',
+        date: '2026-01-01',
+        lines: oneLine(),
+      });
+      expect(res.ok, res.error).toBe(true);
+      const orders = await new RationRepo(db).orders();
+      expect(orders).toHaveLength(1);
+      const o = orders[0];
+      expect(o.orderKind).toBe(RationKind.main);
+      expect(o.authorityName).toBe('ركن إمداد الفرقة');
+      expect(
+        o.supplyingWarehouse,
+        'الجهة ليست مستودعًا — لا رصيد لها ولا حركة عليها',
+      ).toBe('');
+    });
+
+    it('غير الرئيسي لا يفتح طلبية جهة', async () => {
+      await warehouses();
+      const auth = await new RationRepo(db).saveAuthority({
+        name: 'قائد الفرقة',
+      });
+      const res = await new RationRepo(db).save({
+        kind: RationKind.main,
+        requestingWarehouse: 'الفرع',
+        authorityId: auth.refNo,
+        date: '2026-01-01',
+        lines: oneLine(),
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('يطلبها');
+    });
   });
 
   describe('دليل الجهات', () => {
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('الاسم المكرر يُرفض', () => {});
+    it('الاسم المكرر يُرفض', async () => {
+      const repo = new RationRepo(db);
+      expect((await repo.saveAuthority({ name: 'ركن الإمداد' })).ok).toBe(true);
+      const again = await repo.saveAuthority({ name: 'ركن الإمداد' });
+      expect(again.ok).toBe(false);
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('الجهة التي عليها طلبيات تُعطَّل ولا تُحذف', () => {});
+    it('الجهة التي عليها طلبيات تُعطَّل ولا تُحذف', async () => {
+      const repo = new RationRepo(db);
+      await db.into(db.warehouses).insert(
+        WarehousesCompanion.insert({
+          id: 'wh1',
+          name: 'الرئيسي',
+          isMain: Value.of(true),
+        }),
+      );
+      const auth = await repo.saveAuthority({ name: 'رئيس الشعبة' });
+      await repo.save({
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        authorityId: auth.refNo,
+        date: '2026-01-01',
+        lines: [
+          new RationLineInput({
+            itemId: 'i1',
+            itemCode: 'X1',
+            itemName: 'دقيق',
+            unitName: 'كجم',
+            factor: 1,
+            requestedQty: 10,
+          }),
+        ],
+      });
+      const res = await repo.deleteAuthority(auth.refNo);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('عطّلها');
+    });
   });
 
   describe('الطلبية لا تحرّك المخزون', () => {
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('التنفيذ يربط بمستندٍ قائم ولا يولّد سندًا', () => {});
+    async function seed(): Promise<string> {
+      await new CatalogRepo(db).saveItem({
+        code: 'X1',
+        name: 'دقيق',
+        baseUnit: 'كجم',
+        units: [new ItemUnit({ name: 'كجم', factor: 1, isBase: true })],
+      });
+      const items = await new CatalogRepo(db).items();
+      expect(items).toHaveLength(1);
+      const item = items[0];
+      await db.into(db.warehouses).insert(
+        WarehousesCompanion.insert({
+          id: 'wh1',
+          name: 'الرئيسي',
+          isMain: Value.of(true),
+        }),
+      );
+      await db
+        .into(db.warehouses)
+        .insert(WarehousesCompanion.insert({ id: 'wh2', name: 'الفرع' }));
+      const res = await new RationRepo(db).save({
+        requestingWarehouse: 'الفرع',
+        date: '2026-01-01',
+        lines: [
+          new RationLineInput({
+            itemId: item.id,
+            itemCode: item.code,
+            itemName: item.name,
+            unitName: 'كجم',
+            factor: 1,
+            requestedQty: 100,
+          }),
+        ],
+      });
+      expect(res.ok, res.error).toBe(true);
+      const orders = await new RationRepo(db).orders();
+      expect(orders).toHaveLength(1);
+      return orders[0].id;
+    }
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('التنفيذ قبل الاعتماد يُرفض', () => {});
+    it('التنفيذ يربط بمستندٍ قائم ولا يولّد سندًا', async () => {
+      const repo = new RationRepo(db);
+      const id = await seed();
+      await repo.submit(id);
+      await repo.approve(id);
+      const res = await repo.linkTransfer(id, { transferRef: 'ح-000007' });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('التنفيذ بلا مرجع مستند يُرفض', () => {});
+      expect(res.ok, res.error).toBe(true);
+      // هذا هو جوهر التغيير: كان التنفيذ يولّد سند استلام بلا أن يُنقص أحدًا،
+      // فيزيد مخزون النظام من العدم كلما حُوِّلت بضاعة بين مستودعين.
+      expect(
+        await db.select(db.receipts).get(),
+        'الطلبية أنشأت حركة مخزنية — وهي طلبٌ لا حركة',
+      ).toEqual([]);
+      expect(
+        await db.select(db.transfers).get(),
+        'سند التحويل يُنشئه أمين المخزن لا الطلبية',
+      ).toEqual([]);
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('المنفَّذ هو المعتمد لا المطلوب', () => {});
+      const order = (await repo.byId(id))!.order;
+      expect(order.status).toBe(RationStatus.received);
+      expect(order.fulfillRef).toBe('ح-000007');
+      expect(order.fulfillKind).toBe(RationFulfillKind.transfer);
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('طلبية الرئيسي تُطابَق بسند توريد لا بتحويل', () => {});
+    it('التنفيذ قبل الاعتماد يُرفض', async () => {
+      const repo = new RationRepo(db);
+      const id = await seed();
+      await repo.submit(id);
+      const res = await repo.linkTransfer(id, { transferRef: 'ح-1' });
+      expect(res.ok).toBe(false);
+      expect((await repo.byId(id))!.order.fulfillRef).toBe('');
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('readyForTransfer تُظهر المعتمدة للمخزن المورِّد وحده', () => {});
+    it('التنفيذ بلا مرجع مستند يُرفض', async () => {
+      const repo = new RationRepo(db);
+      const id = await seed();
+      await repo.submit(id);
+      await repo.approve(id);
+      expect((await repo.linkTransfer(id, { transferRef: '  ' })).ok).toBe(
+        false,
+      );
+    });
 
-    // MISSING: lib/domain/ration_order.dart, lib/data/repos/ration_repo.dart
-    it.skip('لا تُحذف طلبية منفَّذة — سندها قائم', () => {});
+    it('المنفَّذ هو المعتمد لا المطلوب', async () => {
+      const repo = new RationRepo(db);
+      const id = await seed();
+      await repo.submit(id);
+      const lineId = (await repo.byId(id))!.lines[0].id;
+      await repo.approve(id, { approved: { [lineId]: 60 } });
+      await repo.linkTransfer(id, { transferRef: 'ح-2' });
+
+      const line = (await repo.byId(id))!.lines[0];
+      expect(line.receivedQty).toBe(60);
+      expect(line.requestedQty, 'المطلوب يبقى ليُعرف حجم العجز').toBe(100);
+    });
+
+    it('طلبية الرئيسي تُطابَق بسند توريد لا بتحويل', async () => {
+      const repo = new RationRepo(db);
+      await new CatalogRepo(db).saveItem({
+        code: 'X1',
+        name: 'دقيق',
+        baseUnit: 'كجم',
+        units: [new ItemUnit({ name: 'كجم', factor: 1, isBase: true })],
+      });
+      await db.into(db.warehouses).insert(
+        WarehousesCompanion.insert({
+          id: 'wh1',
+          name: 'الرئيسي',
+          isMain: Value.of(true),
+        }),
+      );
+      const auth = await repo.saveAuthority({ name: 'ركن إمداد الفرقة' });
+      await repo.save({
+        kind: RationKind.main,
+        requestingWarehouse: 'الرئيسي',
+        authorityId: auth.refNo,
+        authorityName: 'ركن إمداد الفرقة',
+        date: '2026-01-01',
+        lines: [
+          new RationLineInput({
+            itemId: 'i1',
+            itemCode: 'X1',
+            itemName: 'دقيق',
+            unitName: 'كجم',
+            factor: 1,
+            requestedQty: 500,
+          }),
+        ],
+      });
+      const id = (await repo.orders())[0].id;
+      await repo.submit(id);
+      expect(
+        await repo.awaitingReceiptMatch(),
+        'لم تُعتمد بعد',
+      ).toEqual([]);
+      await repo.approve(id);
+      const awaiting = await repo.awaitingReceiptMatch();
+      expect(awaiting).toHaveLength(1);
+      expect(awaiting[0].id).toBe(id);
+
+      await repo.matchReceipt(id, { receiptRef: 'و-000012' });
+      const o = (await repo.byId(id))!.order;
+      expect(o.fulfillKind).toBe(RationFulfillKind.receipt);
+      expect(
+        await db.select(db.receipts).get(),
+        'المطابقة ربطٌ بسندٍ قائم لا إنشاءٌ له',
+      ).toEqual([]);
+    });
+
+    it('readyForTransfer تُظهر المعتمدة للمخزن المورِّد وحده', async () => {
+      const repo = new RationRepo(db);
+      const id = await seed();
+      expect(
+        await repo.readyForTransfer('الرئيسي'),
+        'المسودة ليست جاهزة',
+      ).toEqual([]);
+      await repo.submit(id);
+      expect(
+        await repo.readyForTransfer('الرئيسي'),
+        'المرسلة لم يأذن بها أحد',
+      ).toEqual([]);
+      await repo.approve(id);
+
+      const ready = await repo.readyForTransfer('الرئيسي');
+      expect(ready).toHaveLength(1);
+      expect(ready[0].order.id).toBe(id);
+      expect(ready[0].lines).toHaveLength(1);
+      expect(ready[0].lines[0].approvedQty).toBe(100);
+      expect(
+        await repo.readyForTransfer('الفرع'),
+        'الفرع ليس مَن يحوّل',
+      ).toEqual([]);
+    });
+
+    it('لا تُحذف طلبية منفَّذة — سندها قائم', async () => {
+      const repo = new RationRepo(db);
+      const id = await seed();
+      await repo.submit(id);
+      await repo.approve(id);
+      await repo.linkTransfer(id, { transferRef: 'ح-3' });
+      expect((await repo.delete(id)).ok).toBe(false);
+    });
   });
 
   describe('الجداول الجديدة داخل المزامنة', () => {

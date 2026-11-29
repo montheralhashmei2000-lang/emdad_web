@@ -1,0 +1,5419 @@
+// المرحلة 13 — طلبيات الإعاشة والاستحقاقات (المنطق) — الشيفرة المصدرية (Dart)
+// عدد الملفات: 15
+// فهرس الملفات:
+//   - lib/domain/ration_order.dart (260 سطر)
+//   - lib/domain/ration_dispenser.dart (564 سطر)
+//   - lib/domain/entitlements.dart (199 سطر)
+//   - lib/domain/entitlement_groups.dart (561 سطر)
+//   - lib/domain/entitlement_scope.dart (397 سطر)
+//   - lib/domain/entitlement_source.dart (49 سطر)
+//   - lib/domain/entitlement_actual.dart (373 سطر)
+//   - lib/domain/strength.dart (234 سطر)
+//   - lib/domain/personnel_status.dart (104 سطر)
+//   - lib/domain/consumption_standard.dart (120 سطر)
+//   - lib/domain/variance_tracker.dart (125 سطر)
+//   - lib/data/repos/ration_repo.dart (628 سطر)
+//   - lib/data/repos/entitlement_account_repo.dart (228 سطر)
+//   - lib/features/inventory/ration_order_screen.dart (1315 سطر)
+//   - lib/features/inventory/ration_order/ration_approve_sheet.dart (213 سطر)
+
+
+// ==================== FILE: lib/domain/ration_order.dart ====================
+/// قواعد طلبيات الإعاشة — دورة الحالة والتحقق.
+///
+/// دورة الطلبية: مسودة ← مرسلة ← معتمدة ← منفَّذة. والرفض يقطعها عند الإرسال
+/// أو الاعتماد. كل انتقال له شرطه، ومنعُ الانتقال الخاطئ هنا أرخص من تصحيحه
+/// بعد وقوعه.
+///
+/// **والطلبية طلبٌ لا حركة: لا تمسّ المخزون أبدًا.** ما يحرّك الرصيد مستندٌ
+/// مستقل — سندُ تحويل للمخزن الفرعي، وسندُ توريد للمخزن الرئيسي — والطلبية
+/// تُربط به بعد إنشائه فيُعرف ما وصل مما طُلب. ولو حرّكت الطلبيةُ الرصيدَ
+/// بنفسها لصار لكل صنفٍ أثران: أثرُ الطلب وأثرُ السند، فيتضاعف المخزون ورقيًّا
+/// وهو لم يزد حبّةً واحدة.
+library;
+
+/// نوع الطلبية — ومن يُطلب منه يختلف باختلافه.
+class RationKind {
+  /// المخزن الرئيسي يطلب من **جهة** في تسلسل الفرقة، لا من مستودع.
+  ///
+  /// واعتمادُها إشعارٌ للجهة لا أمرَ صرف: لا رصيد لديها يُنقَص. وتُطابَق
+  /// لاحقًا بسند التوريد الذي تأتي به الإعاشة.
+  static const String main = 'MAIN';
+
+  /// مخزن فرعي يطلب من المخزن الرئيسي.
+  ///
+  /// واعتمادُها إذنٌ بالتحويل: يسحبها أمين المخزن الرئيسي في شاشة التحويل
+  /// فيُنشأ سندٌ حقيقي بين المستودعين.
+  static const String branch = 'BRANCH';
+
+  static const List<String> all = [main, branch];
+
+  static const Map<String, String> labels = {
+    main: 'طلبية المخزن الرئيسي (من جهة)',
+    branch: 'طلبية مخزن فرعي (من المخزن الرئيسي)',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+
+  static bool isMain(String v) => v == main;
+}
+
+class RationStatus {
+  static const String draft = 'DRAFT';
+  static const String pending = 'PENDING';
+  static const String approved = 'APPROVED';
+  static const String received = 'RECEIVED';
+  static const String rejected = 'REJECTED';
+
+  static const List<String> all = [draft, pending, approved, received, rejected];
+
+  static const Map<String, String> labels = {
+    draft: 'مسودة',
+    pending: 'مرسلة',
+    approved: 'معتمدة',
+    received: 'منفَّذة',
+    rejected: 'مرفوضة',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+
+  /// الوصف الدقيق للحالة بحسب نوع الطلبية.
+  ///
+  /// «معتمدة» تعني في الفرعية إذنًا بالتحويل، وفي الرئيسية إشعارًا لجهةٍ لا
+  /// مخزن لها. وخلطُ المعنيين في كلمةٍ واحدة يجعل أمين المخزن ينتظر بضاعةً
+  /// لا أحد يرسلها.
+  static String labelOf(String status, String kind) => switch (status) {
+        approved => RationKind.isMain(kind)
+            ? 'معتمدة — إشعار للجهة'
+            : 'معتمدة — جاهزة للتحويل',
+        received => RationKind.isMain(kind) ? 'مطابَقة بتوريد' : 'محوَّلة',
+        _ => label(status),
+      };
+
+  /// الحالات التي ما زالت تنتظر إجراءً — تُعدّ في لوحة «إجراءات تحتاج تدخل».
+  static const List<String> open = [draft, pending, approved];
+}
+
+/// المستند الذي نُفِّذت به الطلبية.
+class RationFulfillKind {
+  /// سند تحويل بين مستودعين — طلبية مخزن فرعي.
+  static const String transfer = 'TRANSFER';
+
+  /// سند توريد من خارج الفرقة — طلبية المخزن الرئيسي.
+  static const String receipt = 'RECEIPT';
+
+  static const Map<String, String> labels = {
+    transfer: 'سند تحويل',
+    receipt: 'سند توريد',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+
+  /// المستند الذي تنتظره طلبيةٌ من هذا النوع.
+  static String expectedFor(String orderKind) =>
+      RationKind.isMain(orderKind) ? receipt : transfer;
+}
+
+class RationPriority {
+  static const String normal = 'NORMAL';
+  static const String urgent = 'URGENT';
+
+  static const List<String> all = [normal, urgent];
+
+  static const Map<String, String> labels = {normal: 'عادي', urgent: 'عاجل'};
+
+  static String label(String v) => labels[v] ?? v;
+}
+
+/// سطر طلبية كما تراه القواعد — بلا ارتباط بجدول، فيُختبر وحده.
+class RationLineDraft {
+  const RationLineDraft({
+    required this.itemId,
+    required this.requestedQty,
+    this.approvedQty = 0,
+  });
+
+  final String itemId;
+  final double requestedQty;
+  final double approvedQty;
+}
+
+class RationRules {
+  const RationRules._();
+
+  // ───────────────────────── انتقالات الحالة
+
+  static bool canEdit(String status) => status == RationStatus.draft;
+
+  static bool canSubmit(String status) => status == RationStatus.draft;
+
+  static bool canApprove(String status) => status == RationStatus.pending;
+
+  /// التنفيذ لا يقع إلا على طلبية **معتمدة**.
+  ///
+  /// والتنفيذ هنا ربطٌ بمستند لا حركةُ مخزون: سندُ التحويل أو التوريد هو من
+  /// يحرّك الرصيد، وقد مرّ بفحوصه. لكن ربطَ طلبيةٍ لم يعتمدها أحدٌ بسندٍ
+  /// يجعل السجل يشهد بإذنٍ لم يُعطَ.
+  static bool canFulfill(String status) => status == RationStatus.approved;
+
+  @Deprecated('استُبدل بـ canFulfill — الطلبية لا تُستلم بل تُربط بمستندها')
+  static bool canReceive(String status) => canFulfill(status);
+
+  static bool canReject(String status) =>
+      status == RationStatus.pending || status == RationStatus.approved;
+
+  static bool canDelete(String status) =>
+      status == RationStatus.draft || status == RationStatus.rejected;
+
+  /// الحالة التالية لإجراءٍ ما، أو `null` إن كان الإجراء غير مسموح الآن.
+  static String? next(String status, String action) => switch (action) {
+        'submit' => canSubmit(status) ? RationStatus.pending : null,
+        'approve' => canApprove(status) ? RationStatus.approved : null,
+        'fulfill' => canFulfill(status) ? RationStatus.received : null,
+        'receive' => canFulfill(status) ? RationStatus.received : null,
+        'reject' => canReject(status) ? RationStatus.rejected : null,
+        _ => null,
+      };
+
+  // ───────────────────────── التحقق
+
+  static String? validateWarehouses({
+    required String requesting,
+    required String supplying,
+  }) {
+    if (requesting.trim().isEmpty) return 'المستودع الطالب مطلوب';
+    if (supplying.trim().isEmpty) return 'المستودع المورِّد مطلوب';
+    if (requesting.trim() == supplying.trim()) {
+      return 'المستودع الطالب هو نفسه المورِّد — اختر مستودعًا آخر';
+    }
+    return null;
+  }
+
+  /// توجيه الطلبية: المخزن الرئيسي يطلب من جهة، وغيره يطلب من المخزن الرئيسي.
+  ///
+  /// المسار ليس تفضيلًا تنظيميًّا: هو ما يحدد أثر الاعتماد. فلو طلب فرعٌ من
+  /// فرعٍ آخر لم يُعرف من يحوّل، ولو طلب الرئيسي من مستودعٍ لانتظر بضاعةً من
+  /// نفسه.
+  static String? validateRouting({
+    required String kind,
+    required String requesting,
+    required String supplying,
+    required String authorityId,
+    required String mainWarehouse,
+  }) {
+    final main = mainWarehouse.trim();
+    if (main.isEmpty) {
+      return 'لم يُعيَّن مخزن رئيسي بعد — عيّنه من شاشة المستودعات أولًا';
+    }
+    final req = requesting.trim();
+    if (RationKind.isMain(kind)) {
+      if (req != main) {
+        return 'طلبية المخزن الرئيسي يطلبها «$main» وحده — '
+            'اختر «طلبية مخزن فرعي» لغيره';
+      }
+      if (authorityId.trim().isEmpty) {
+        return 'اختر الجهة المطلوب منها';
+      }
+      return null;
+    }
+    if (req.isEmpty) return 'المستودع الطالب مطلوب';
+    if (req == main) {
+      return 'المخزن الرئيسي لا يطلب من نفسه — اختر «طلبية المخزن الرئيسي»';
+    }
+    if (supplying.trim() != main) {
+      return 'المخزن الفرعي يطلب من المخزن الرئيسي «$main» وحده';
+    }
+    return null;
+  }
+
+  /// [date] و[requiredDate] بصيغة yyyy-MM-dd. تاريخ الاحتياج الفارغ مقبول.
+  static String? validateRequiredDate(String date, String requiredDate) {
+    final need = requiredDate.trim();
+    if (need.isEmpty) return null;
+    final order = DateTime.tryParse(date.trim());
+    final want = DateTime.tryParse(need);
+    if (want == null) return 'تاريخ الاحتياج غير صالح';
+    if (order != null && want.isBefore(order)) {
+      return 'تاريخ الاحتياج قبل تاريخ الطلبية';
+    }
+    return null;
+  }
+
+  static String? validateLines(List<RationLineDraft> lines) {
+    if (lines.isEmpty) return 'أضف صنفًا واحدًا على الأقل';
+    for (final l in lines) {
+      if (l.itemId.trim().isEmpty) return 'كل سطر يحتاج صنفًا';
+      if (l.requestedQty <= 0) return 'الكمية المطلوبة أكبر من صفر في كل سطر';
+    }
+    final ids = lines.map((l) => l.itemId).toSet();
+    if (ids.length != lines.length) {
+      return 'صنف مكرر في الطلبية — ادمج سطريه في سطر واحد';
+    }
+    return null;
+  }
+
+  static String? validateQty(String? value) {
+    final v = (value ?? '').trim();
+    if (v.isEmpty) return 'الكمية مطلوبة';
+    final d = double.tryParse(v);
+    if (d == null) return 'الكمية يجب أن تكون رقمًا';
+    if (d <= 0) return 'الكمية أكبر من صفر';
+    return null;
+  }
+
+  /// الكمية المعتمدة لا تتجاوز المطلوبة: الاعتماد تقليصٌ أو إقرار، لا زيادة
+  /// من طرف واحد على ما طلبه الفرع.
+  static String? validateApproved(List<RationLineDraft> lines) {
+    for (final l in lines) {
+      if (l.approvedQty < 0) return 'الكمية المعتمدة لا تكون سالبة';
+      if (l.approvedQty > l.requestedQty) {
+        return 'الكمية المعتمدة تتجاوز المطلوبة — راجع السطور';
+      }
+    }
+    return null;
+  }
+
+  static String? validateRejectReason(String? reason) {
+    if ((reason ?? '').trim().isEmpty) return 'اذكر سبب الرفض';
+    return null;
+  }
+}
+// ==================== END FILE: lib/domain/ration_order.dart ====================
+
+// ==================== FILE: lib/domain/ration_dispenser.dart ====================
+/// محرّك صرف مكوّنات الوجبة (Smart BOM Dispenser): من قائمة مكوّنات الوجبة وعدد
+/// حاضريها إلى ما يُخصم من المستودع — مع البدائل، والأصناف الحرجة، وترحيل الكسور.
+///
+/// **التقييم هنا والخصم في المستودع.** هذا الملف لا يلمس قاعدة: يأخذ أرصدةً ومرحَّلات
+/// ويعيد خطة خصم. والخصم الفعلي سندُ صرفٍ إلى المطبخ يكتبه `MealDispatchRepo` في
+/// معاملةٍ واحدة بعد إعادة التقييم داخلها — فالرصيد الذي حُكم عليه هو الرصيد
+/// الذي خُصم منه.
+///
+/// **ثلاثة فروق عن النموذج المرجعي في خطة التطوير، كلها في صالح الدفتر:**
+/// • **رصيدٌ جارٍ لا رصيدٌ لكل سطر:** سطران من الصنف نفسه (أو صنفٌ هو بديلُ
+///   غيره) كانا يُفحصان كلٌّ بالرصيد كاملًا فيُعتمد ما لا يوجد.
+/// • **البديل يستكمل ولا يستبدل:** سمكٌ يكفي ثلثي القوة يُصرف ويُستكمل الثلث
+///   تونة، بدل ترك السمك في المستودع وصرف التونة كلها ([DispensePolicy.mixSubstitute]).
+/// • **الكسور تُرحَّل** إن كان الصرف بالعبوات الكاملة ([FractionCarry]).
+library;
+
+import 'unit_carry.dart';
+
+/// بأي وحدةٍ يُكتب سطر سند الصرف.
+enum DispenseUnitMode {
+  /// حسب السياسة: عبوات كاملة إن فُعّلت، وإلا وحدة الأساس.
+  auto('تلقائي (حسب السياسة)'),
+
+  /// وحدة الأساس لكل صنف (جم، علبة، لتر…).
+  base('الوحدة الأساسية'),
+
+  /// الوحدة الافتراضية للصنف (وحدة التقارير إن عُيّنت، وإلا أكبر وحداته).
+  itemDefault('الوحدة الافتراضية للصنف');
+
+  const DispenseUnitMode(this.label);
+
+  final String label;
+}
+
+/// سياسة الصرف — تُحفظ في الإعداد المزامَن `rationPolicy`.
+class DispensePolicy {
+  const DispensePolicy({
+    this.wastePct = 0,
+    this.allowPartialNonCritical = true,
+    this.mixSubstitute = true,
+    this.wholePacks = false,
+    this.supplyDays = 7,
+    this.criticalDays = 3,
+    this.softExcessPct = 10,
+    this.tolerancePct = 5,
+    this.underPct = 15,
+  });
+
+  /// نسبة الهدر المحسوبة فوق الحاجة (٪).
+  final double wastePct;
+
+  /// التكميلي الناقص يُصرف منه المتاح ولا يوقف الوجبة.
+  final bool allowPartialNonCritical;
+
+  /// يُصرف المتاح من الأصل ويُستكمل العجز بالبديل.
+  final bool mixSubstitute;
+
+  /// الصرف بالعبوات الكاملة وترحيل الكسور.
+  final bool wholePacks;
+
+  /// أيام الكفاية لحدّ إعادة الطلب الديناميكي، وأيام حدّ الخطر.
+  final int supplyDays;
+  final int criticalDays;
+
+  /// تجاوز الاستحقاق اليومي حتى هذه النسبة تنبيهٌ بمبرر، وفوقها قفلٌ بتوقيع.
+  final double softExcessPct;
+
+  /// حدّا مؤشر الانحراف (٪).
+  final double tolerancePct;
+  final double underPct;
+
+  static const DispensePolicy defaults = DispensePolicy();
+
+  double get wasteFraction => (wastePct.isNaN || wastePct < 0) ? 0 : wastePct / 100;
+
+  /// تحقّق قبل الحفظ.
+  String? validate() {
+    if (wastePct < 0 || wastePct > 50) return 'نسبة الهدر بين ٠ و٥٠٪';
+    if (supplyDays < 1 || supplyDays > 90) return 'أيام الكفاية بين ١ و٩٠';
+    if (criticalDays < 0 || criticalDays >= supplyDays) return 'أيام الخطر أقل من أيام الكفاية';
+    if (softExcessPct < 0 || softExcessPct > 100) return 'هامش التجاوز بين ٠ و١٠٠٪';
+    if (tolerancePct < 0 || underPct < tolerancePct) return 'حدّ النقص لا يقل عن هامش المعيار';
+    return null;
+  }
+
+  Map<String, dynamic> toMap() => {
+        'wastePct': wastePct,
+        'allowPartialNonCritical': allowPartialNonCritical,
+        'mixSubstitute': mixSubstitute,
+        'wholePacks': wholePacks,
+        'supplyDays': supplyDays,
+        'criticalDays': criticalDays,
+        'softExcessPct': softExcessPct,
+        'tolerancePct': tolerancePct,
+        'underPct': underPct,
+      };
+
+  /// قراءةٌ متسامحة: مفتاحٌ مفقود أو تالف يأخذ قيمته الافتراضية.
+  static DispensePolicy fromMap(Map<String, dynamic> m) {
+    double d(String k, double def) {
+      final v = m[k];
+      final x = v is num ? v.toDouble() : double.tryParse('${v ?? ''}');
+      return x == null || x.isNaN ? def : x;
+    }
+
+    bool b(String k, bool def) => m[k] is bool ? m[k] as bool : def;
+    final p = DispensePolicy(
+      wastePct: d('wastePct', 0),
+      allowPartialNonCritical: b('allowPartialNonCritical', true),
+      mixSubstitute: b('mixSubstitute', true),
+      wholePacks: b('wholePacks', false),
+      supplyDays: d('supplyDays', 7).round(),
+      criticalDays: d('criticalDays', 3).round(),
+      softExcessPct: d('softExcessPct', 10),
+      tolerancePct: d('tolerancePct', 5),
+      underPct: d('underPct', 15),
+    );
+    // إعدادٌ وارد بقيمٍ خارج المدى لا يُعمل به: الافتراضي أسلم من حدٍّ مقلوب.
+    return p.validate() == null ? p : defaults;
+  }
+
+  DispensePolicy copyWith({
+    double? wastePct,
+    bool? allowPartialNonCritical,
+    bool? mixSubstitute,
+    bool? wholePacks,
+    int? supplyDays,
+    int? criticalDays,
+    double? softExcessPct,
+    double? tolerancePct,
+    double? underPct,
+  }) =>
+      DispensePolicy(
+        wastePct: wastePct ?? this.wastePct,
+        allowPartialNonCritical: allowPartialNonCritical ?? this.allowPartialNonCritical,
+        mixSubstitute: mixSubstitute ?? this.mixSubstitute,
+        wholePacks: wholePacks ?? this.wholePacks,
+        supplyDays: supplyDays ?? this.supplyDays,
+        criticalDays: criticalDays ?? this.criticalDays,
+        softExcessPct: softExcessPct ?? this.softExcessPct,
+        tolerancePct: tolerancePct ?? this.tolerancePct,
+        underPct: underPct ?? this.underPct,
+      );
+}
+
+/// مكوّن وجبة كما يحتاجه المحرّك — الكميات **بوحدة الأساس**.
+class BomItemEntry {
+  const BomItemEntry({
+    required this.itemId,
+    required this.itemName,
+    required this.unit,
+    required this.qtyPerPerson,
+    required this.currentStock,
+    this.isCritical = true,
+    this.substituteItemId,
+    this.substituteItemName,
+    this.substituteUnit,
+    this.substituteQtyPerPerson,
+    this.substituteStock,
+    this.carryIn = 0,
+    this.packFactor = 1,
+    this.packUnit = '',
+    this.substituteCarryIn = 0,
+    this.substitutePackFactor = 1,
+    this.substitutePackUnit = '',
+  });
+
+  final String itemId;
+  final String itemName;
+  final String unit;
+  final double qtyPerPerson;
+
+  /// رصيد الصنف في المستودع قبل هذه الوجبة. سطران للصنف نفسه يحملان الرقم
+  /// نفسه، والمحرّك يخصم منه جاريًا.
+  final double currentStock;
+  final bool isCritical;
+  final String? substituteItemId;
+  final String? substituteItemName;
+  final String? substituteUnit;
+  final double? substituteQtyPerPerson;
+  final double? substituteStock;
+
+  /// المرحَّل للجهة من الصنف (وبديله) قبل هذا الصرف.
+  final double carryIn;
+  final double substituteCarryIn;
+
+  /// عبوة الصرف ومعاملها — للصرف بالعبوات الكاملة.
+  final double packFactor;
+  final String packUnit;
+  final double substitutePackFactor;
+  final String substitutePackUnit;
+
+  bool get hasSubstitute =>
+      substituteItemId != null &&
+      substituteItemId!.isNotEmpty &&
+      (substituteQtyPerPerson ?? 0) > 0 &&
+      substituteStock != null;
+}
+
+/// نوع الخصم.
+enum DeductionKind {
+  /// صرفٌ معياري كامل.
+  full('معياري'),
+
+  /// بديلٌ تلقائي (كاملًا أو مستكملًا).
+  substitute('بديل تلقائي'),
+
+  /// المتاح من صنفٍ تكميلي ناقص.
+  partial('جزئي — تكميلي'),
+
+  /// كله مرحَّل: الحاجة دون عبوةٍ كاملة.
+  carried('مرحَّل');
+
+  const DeductionKind(this.label);
+
+  final String label;
+}
+
+class PlannedDeduction {
+  const PlannedDeduction({
+    required this.itemId,
+    required this.itemName,
+    required this.unit,
+    required this.requiredQty,
+    required this.actualDeducted,
+    required this.newStock,
+    required this.note,
+    required this.isSubstituted,
+    this.kind = DeductionKind.full,
+    this.isCritical = true,
+    this.substituteForId = '',
+    this.substituteForName = '',
+    this.carryIn = 0,
+    this.carryOut = 0,
+    this.packs = 0,
+    this.packUnit = '',
+  });
+
+  final String itemId;
+  final String itemName;
+  final String unit;
+
+  /// حاجة الوجبة من الصنف (مع الهدر) قبل المرحَّل.
+  final double requiredQty;
+  final double actualDeducted;
+  final double newStock;
+  final String note;
+  final bool isSubstituted;
+  final DeductionKind kind;
+  final bool isCritical;
+
+  /// الصنف الأصلي الذي صُرف هذا بديلًا عنه.
+  final String substituteForId;
+  final String substituteForName;
+  final double carryIn;
+  final double carryOut;
+  final int packs;
+  final String packUnit;
+
+  /// نسخةٌ بكمية صرفٍ أخرى (تعديل الأمين) — يُسقط العبوات لأن الكمية لم تعد
+  /// عددًا صحيحًا منها، ويُبقي المرحَّل كما حُسب.
+  PlannedDeduction withQty(double qty, {required String note}) => PlannedDeduction(
+        itemId: itemId,
+        itemName: itemName,
+        unit: unit,
+        requiredQty: requiredQty,
+        actualDeducted: qty,
+        newStock: SmartRationDispenserLogic.round3(newStock + actualDeducted - qty),
+        note: note,
+        isSubstituted: isSubstituted,
+        kind: kind,
+        isCritical: isCritical,
+        substituteForId: substituteForId,
+        substituteForName: substituteForName,
+        carryIn: carryIn,
+        carryOut: carryOut,
+        packs: 0,
+        packUnit: packUnit,
+      );
+}
+
+class RationDispenseEvaluation {
+  const RationDispenseEvaluation({
+    required this.canProceed,
+    required this.deductions,
+    required this.criticalErrors,
+    required this.warnings,
+  });
+
+  final bool canProceed;
+  final List<PlannedDeduction> deductions;
+  final List<String> criticalErrors;
+  final List<String> warnings;
+
+  /// ما يُخصم من كل صنف بعد جمع سطوره — عليه يُبنى سند الصرف.
+  Map<String, double> get totalsByItem {
+    final out = <String, double>{};
+    for (final d in deductions) {
+      if (d.actualDeducted <= 0) continue;
+      out.update(d.itemId, (v) => v + d.actualDeducted, ifAbsent: () => d.actualDeducted);
+    }
+    return {for (final e in out.entries) e.key: SmartRationDispenserLogic.round3(e.value)};
+  }
+
+  /// المرحَّل بعد الصرف لكل صنفٍ مسّه — آخر قيمةٍ له.
+  Map<String, double> get carryOutByItem => {for (final d in deductions) d.itemId: d.carryOut};
+
+  bool get hasSubstitutions => deductions.any((d) => d.isSubstituted);
+
+  /// نسخةٌ بكمياتٍ عدّلها الأمين: كل صنفٍ في [edits] تُوزَّع كميته الجديدة على
+  /// سطوره بنسبة ما كان. صنفٌ ليس في الصرف يُتجاهل (الإضافة ليست تعديلًا).
+  RationDispenseEvaluation withEdits(Map<String, double> edits) {
+    if (edits.isEmpty) return this;
+    final totals = totalsByItem;
+    final out = <PlannedDeduction>[];
+    for (final d in deductions) {
+      final want = edits[d.itemId];
+      final total = totals[d.itemId] ?? 0;
+      if (want == null || total <= 0 || d.actualDeducted <= 0 || (want - total).abs() < 1e-9) {
+        out.add(d);
+        continue;
+      }
+      final q = SmartRationDispenserLogic.round3(want * d.actualDeducted / total);
+      out.add(d.withQty(q, note: '${d.note} — كمية معدّلة يدويًا'));
+    }
+    return RationDispenseEvaluation(
+      canProceed: canProceed,
+      deductions: out,
+      criticalErrors: criticalErrors,
+      warnings: warnings,
+    );
+  }
+}
+
+class SmartRationDispenserLogic {
+  const SmartRationDispenserLogic._();
+
+  /// تقريبٌ لثلاث منازل (جرام/مل) بلا تحويلٍ إلى نص.
+  static double round3(double val) => (val * 1000).roundToDouble() / 1000;
+
+  /// تقييم مكوّنات الوجبة قبل الخصم الفعلي من المستودع.
+  ///
+  /// [wastePercentage] كسرٌ (٠٫٠٥ = ٥٪) كما في النموذج المرجعي. و[policy] يضيف
+  /// الاستكمال بالبديل والعبوات الكاملة؛ وبلا تمريره يسلك المحرّك سلوك المرجع
+  /// مع الرصيد الجاري.
+  ///
+  /// [addCarried] `false` ⇒ المرحَّل لا يدخل هذا الصرف ويبقى للجهة (ويُضاف إليه
+  /// فرق تقريب العبوات): الشاشة تعرض ما تجمّع منه عبواتٍ كاملة ويقرّر الأمين
+  /// إضافته («إضافة وتصفير الكسور») بدل أن يُضاف خفيةً.
+  static RationDispenseEvaluation evaluateMealBom({
+    required List<BomItemEntry> bomItems,
+    required num headcount,
+    double wastePercentage = 0.0,
+    bool allowPartialNonCritical = true,
+    DispensePolicy? policy,
+    bool addCarried = true,
+  }) {
+    if (bomItems.isEmpty) {
+      throw ArgumentError('لا توجد مكونات (BOM) معرّفة لهذه الوجبة.');
+    }
+    final mix = policy?.mixSubstitute ?? false;
+    final wholePacks = policy?.wholePacks ?? false;
+    final persons = headcount <= 0 ? 0.0 : headcount.toDouble();
+    final waste = wastePercentage < 0 ? 0.0 : wastePercentage;
+
+    final deductions = <PlannedDeduction>[];
+    final criticalErrors = <String>[];
+    final warnings = <String>[];
+
+    // الرصيد الجاري والمرحَّل المستهلَك: الصنف يُرى مرةً واحدة مهما تكرّر.
+    final remaining = <String, double>{};
+    final carryUsed = <String>{};
+    double stockOf(String id, double initial) => remaining.putIfAbsent(id, () => initial);
+    double takeCarry(String id, double carry) => carryUsed.add(id) ? carry : 0;
+
+    /// يخصم [need] من [id] ويسجّل السطر؛ يعيد ما خُصم.
+    PlannedDeduction settle({
+      required String id,
+      required String name,
+      required String unit,
+      required double need,
+      required double initialStock,
+      required double carry,
+      required double pack,
+      required String packUnit,
+      required DeductionKind kind,
+      required bool critical,
+      required String note,
+      String forId = '',
+      String forName = '',
+      bool settleCarry = true,
+    }) {
+      final avail = stockOf(id, initialStock);
+      final carryIn = settleCarry && addCarried ? takeCarry(id, carry) : 0.0;
+      final settled = FractionCarry.settle(
+        need: need,
+        carryIn: carryIn,
+        available: avail,
+        packFactor: pack,
+        wholePacks: wholePacks,
+      );
+      // في مسار العجز لا يُرحَّل فرق التقريب ولا يُسوّى المرحَّل القديم: العجز
+      // يُبلَّغ تحذيرًا لا دَينًا، والمرحَّل السابق يبقى كما كان للصرف التالي.
+      final CarrySettlement s;
+      if (!settleCarry) {
+        s = CarrySettlement(
+          issuedBase: settled.issuedBase,
+          carryOut: carryUsed.contains(id) ? 0 : round3(carry),
+          packs: settled.packs,
+          addedWholeUnit: false,
+        );
+      } else if (!addCarried) {
+        // المرحَّل السابق يبقى كما هو ويُضاف إليه فرق تقريب هذا الصرف.
+        s = CarrySettlement(
+          issuedBase: settled.issuedBase,
+          carryOut: round3(settled.carryOut + takeCarry(id, carry)),
+          packs: settled.packs,
+          addedWholeUnit: false,
+        );
+      } else {
+        s = settled;
+      }
+      remaining[id] = round3(avail - s.issuedBase);
+      var finalNote = note;
+      var finalKind = kind;
+      if (s.addedWholeUnit) {
+        warnings.add('أُضيفت عبوةٌ كاملة (${packUnit.isEmpty ? unit : packUnit}) من «$name» تراكمت من الكسور المرحّلة — صُفّر ما يقابلها');
+        finalNote = '$finalNote — أُضيفت عبوة من المرحَّل';
+      }
+      if (s.issuedBase <= 0 && s.carryOut > 0) finalKind = DeductionKind.carried;
+      if (s.carryOut > 0 && wholePacks) finalNote = '$finalNote — مرحَّل ${round3(s.carryOut)} $unit';
+      final d = PlannedDeduction(
+        itemId: id,
+        itemName: name,
+        unit: unit,
+        requiredQty: need,
+        actualDeducted: s.issuedBase,
+        newStock: remaining[id]!,
+        note: finalNote,
+        isSubstituted: kind == DeductionKind.substitute,
+        kind: finalKind,
+        isCritical: critical,
+        substituteForId: forId,
+        substituteForName: forName,
+        carryIn: carryIn,
+        carryOut: s.carryOut,
+        packs: s.packs,
+        packUnit: packUnit,
+      );
+      deductions.add(d);
+      return d;
+    }
+
+    for (final item in bomItems) {
+      final totalRequired = round3((item.qtyPerPerson * persons) * (1 + waste));
+      if (totalRequired <= 0) continue;
+      final available = stockOf(item.itemId, item.currentStock);
+
+      // الحالة ١: الرصيد الأصلي كافٍ.
+      if (available + 1e-9 >= totalRequired) {
+        settle(
+          id: item.itemId,
+          name: item.itemName,
+          unit: item.unit,
+          need: totalRequired,
+          initialStock: item.currentStock,
+          carry: item.carryIn,
+          pack: item.packFactor,
+          packUnit: item.packUnit,
+          kind: DeductionKind.full,
+          critical: item.isCritical,
+          note: 'صرف معياري كامل',
+        );
+        continue;
+      }
+
+      // الحالة ٢: الأصل لا يكفي ⇒ البديل، استكمالًا أو استبدالًا.
+      if (item.hasSubstitute) {
+        final subId = item.substituteItemId!;
+        final subName = item.substituteItemName ?? subId;
+        final subUnit = item.substituteUnit ?? item.unit;
+        final subAvail = stockOf(subId, item.substituteStock!);
+        final fullSub = round3((item.substituteQtyPerPerson! * persons) * (1 + waste));
+        final useOriginal = mix && available > 1e-9 ? available : 0.0;
+        final deficitShare = (totalRequired - useOriginal) / totalRequired;
+        final subRequired = round3(fullSub * deficitShare);
+        if (subRequired > 0 && subAvail + 1e-9 >= subRequired) {
+          if (useOriginal > 0) {
+            settle(
+              id: item.itemId,
+              name: item.itemName,
+              unit: item.unit,
+              need: round3(useOriginal),
+              initialStock: item.currentStock,
+              carry: item.carryIn,
+              pack: item.packFactor,
+              packUnit: item.packUnit,
+              kind: DeductionKind.full,
+              critical: item.isCritical,
+              note: 'صرف المتاح من الأصل واستُكمل العجز بالبديل',
+              settleCarry: false,
+            );
+          }
+          final d = settle(
+            id: subId,
+            name: subName,
+            unit: subUnit,
+            need: subRequired,
+            initialStock: item.substituteStock!,
+            carry: item.substituteCarryIn,
+            pack: item.substitutePackFactor,
+            packUnit: item.substitutePackUnit,
+            kind: DeductionKind.substitute,
+            critical: item.isCritical,
+            note: 'صرف كبديل تلقائي عن (${item.itemName})',
+            forId: item.itemId,
+            forName: item.itemName,
+          );
+          warnings.add(useOriginal > 0
+              ? 'استُكمل عجز (${item.itemName}) بالبديل (${d.itemName}) بكمية $subRequired $subUnit'
+              : 'تم استبدال (${item.itemName}) بالبديل (${d.itemName}) بكمية $subRequired $subUnit');
+          continue;
+        }
+      }
+
+      // الحالة ٣: لا بديل يكفي ⇒ حرجٌ يوقف، وتكميليٌّ يُصرف منه المتاح.
+      final deficit = round3(totalRequired - available);
+      final partialOk = policy?.allowPartialNonCritical ?? allowPartialNonCritical;
+      if (!item.isCritical && partialOk) {
+        if (available > 1e-9) {
+          settle(
+            id: item.itemId,
+            name: item.itemName,
+            unit: item.unit,
+            need: round3(available),
+            initialStock: item.currentStock,
+            carry: item.carryIn,
+            pack: item.packFactor,
+            packUnit: item.packUnit,
+            kind: DeductionKind.partial,
+            critical: false,
+            note: 'صرف جزئي للمتاح (عجز غير حرج: $deficit ${item.unit})',
+            settleCarry: false,
+          );
+        }
+        warnings.add(
+          'نقص في صنف تكميلي غير حرج (${item.itemName}): المطلوب $totalRequired، اعتُمد المتاح فقط (${round3(available)})',
+        );
+      } else {
+        criticalErrors.add(
+          'عجز أساسي في (${item.itemName}): المطلوب $totalRequired ${item.unit}، المتوفر ${round3(available)} ${item.unit} (العجز: $deficit)',
+        );
+      }
+    }
+
+    return RationDispenseEvaluation(
+      canProceed: criticalErrors.isEmpty,
+      deductions: deductions,
+      criticalErrors: criticalErrors,
+      warnings: warnings,
+    );
+  }
+}
+// ==================== END FILE: lib/domain/ration_dispenser.dart ====================
+
+// ==================== FILE: lib/domain/entitlements.dart ====================
+import 'dart:math' as math;
+
+import 'meal_plan.dart';
+
+/// نسب الاستحقاق — نقل مطابق لمنطق النسخة الحالية:
+/// • تُسجَّل الكمية للفرد **شهريًا** بوحدة قياس مختارة (`qtyPerPerson` + `measureUnitName`).
+/// • المعدل اليومي بوحدة الأساس = (الكمية الشهرية × معامل الوحدة المختارة) ÷ 30.
+/// • الاستحقاق = المعدل اليومي × عدد الأفراد × عدد الأيام.
+///
+/// **وفي المقرر درجة الصنف وبديله** (v28): الأساسيُّ الحرج ([isCritical]) نقصه بلا
+/// بديل يوقف صرف الوجبة، والتكميلي يُصرف منه المتاح. والبديل ([substituteItemId])
+/// يُحسب بمعامل ([substituteRatio]) = وحدات أساس البديل لكل وحدة أساس من الأصل،
+/// فيصلح لكل وجبةٍ يرد فيها الصنف دون تكراره في كل سطر خطة.
+class Entitlement {
+  const Entitlement({
+    required this.itemId,
+    required this.qtyPerPerson,
+    this.measureUnitName = '',
+    this.measureFactor = 1,
+    this.itemName = '',
+    this.isCritical = true,
+    this.substituteItemId = '',
+    this.substituteItemName = '',
+    this.substituteRatio = 0,
+  });
+
+  final String itemId;
+  final String itemName;
+
+  /// الكمية الشهرية للفرد الواحد بوحدة القياس المختارة.
+  final double qtyPerPerson;
+
+  /// اسم وحدة القياس المختارة (قد تكون وحدة الأساس أو وحدة أكبر).
+  final String measureUnitName;
+
+  /// معامل تحويل الوحدة المختارة إلى وحدة الأساس (كيس 40 كجم ⇒ 40).
+  final double measureFactor;
+
+  final bool isCritical;
+  final String substituteItemId;
+  final String substituteItemName;
+
+  /// وحدات أساس البديل لكل وحدة أساس من الأصل (سمك ⇒ تونة: ٠٫٦). صفر ⇒ لا بديل.
+  final double substituteRatio;
+
+  bool get hasSubstitute => substituteItemId.isNotEmpty && substituteRatio > 0;
+
+  /// الكمية الشهرية للفرد محوَّلة إلى وحدة الأساس.
+  double get monthlyBaseQty => qtyPerPerson * (measureFactor <= 0 ? 1 : measureFactor);
+
+  /// المعدل اليومي للفرد بوحدة الأساس.
+  double get dailyBaseRate => monthlyBaseQty / 30.0;
+}
+
+class EntitlementResult {
+  const EntitlementResult({
+    required this.itemId,
+    required this.persons,
+    required this.days,
+    required this.dailyBaseRate,
+    required this.totalBaseQty,
+  });
+
+  final String itemId;
+  final int persons;
+  final int days;
+  final double dailyBaseRate;
+
+  /// إجمالي الاستحقاق بوحدة الأساس.
+  final double totalBaseQty;
+
+  String get formula => 'المعدل اليومي للفرد × عدد الأفراد × عدد الأيام';
+}
+
+class EntitlementEngine {
+  /// حساب الاستحقاق لصنف واحد.
+  static EntitlementResult compute({
+    required Entitlement entitlement,
+    required int persons,
+    required int days,
+  }) {
+    final p = math.max(0, persons);
+    final d = math.max(1, days);
+    final rate = entitlement.dailyBaseRate;
+    final total = _round3(rate * p * d);
+    return EntitlementResult(
+      itemId: entitlement.itemId,
+      persons: p,
+      days: d,
+      dailyBaseRate: rate,
+      totalBaseQty: total,
+    );
+  }
+
+  /// تحويل الاستحقاق من وحدة الأساس إلى وحدة الإدخال المختارة (للعرض في السند).
+  static double toMeasureUnit(double baseQty, double measureFactor) {
+    final f = measureFactor <= 0 ? 1 : measureFactor;
+    return _round3(baseQty / f);
+  }
+
+  /// مقارنة الرصيد المتاح بالاستحقاق المحسوب.
+  static EntitlementCheck assess({
+    required Entitlement entitlement,
+    required int persons,
+    required int days,
+    required double availableBaseQty,
+  }) {
+    final r = compute(entitlement: entitlement, persons: persons, days: days);
+    return EntitlementCheck(
+      due: r.totalBaseQty,
+      available: availableBaseQty,
+      shortage: _round3(math.max(0, r.totalBaseQty - availableBaseQty)),
+    );
+  }
+
+  static double _round3(double v) => (v * 1000).round() / 1000;
+}
+
+class EntitlementCheck {
+  const EntitlementCheck({
+    required this.due,
+    required this.available,
+    required this.shortage,
+  });
+
+  final double due;
+  final double available;
+  final double shortage;
+
+  bool get isEnough => shortage <= 0;
+}
+
+/// المقرر القياسي — نسب الاستحقاق كما تخرج من الخطة الشهرية القياسية.
+///
+/// الخطة تُجيب «ماذا يُطبخ»، والمقرر «كم يستحق الفرد في الشهر». وهذا مجموع ما في
+/// الخطة الشهرية المرجعية (ثلاثون يومًا من السبت، تسعون وجبة) للفرد.
+///
+/// **المعتمد للدمج في نسب الاستحقاق هو الجدول الرسمي** (`OfficialMerge` في
+/// `official_rations.dart`، المعياران ٣٢ و٢٧ صنفًا)؛ والخطة مبنيةٌ على حصص الجدول
+/// التفصيلي فلا يتعارض رقماها — هذا المقرر يبقى مرجعًا لما تطبخه الخطة.
+class StandardScale {
+  const StandardScale._();
+
+  /// المقرر الشهري للفرد بوحدة المعيار (جم، مل، حبة، لتر) لكل مكوّن.
+  static Map<String, double> monthlyStd({StdOverrides overrides = StdOverrides.none}) =>
+      StandardMealPlan.perPersonTotals(StandardMealPlan.referenceMonth(overrides: overrides));
+
+  /// المعدل اليومي للفرد بوحدة المعيار (الشهري ÷ ٣٠).
+  static Map<String, double> dailyStd({StdOverrides overrides = StdOverrides.none}) => {
+        for (final e in monthlyStd(overrides: overrides).entries) e.key: (e.value / 30 * 1000).round() / 1000,
+      };
+
+  /// المقرر الشهري للفرد بوحدة أساس كل صنفٍ مربوط.
+  static Map<String, double> monthlyBase(StandardMap map, {StdOverrides overrides = StdOverrides.none}) =>
+      StandardPlanBuilder.monthlyScale(map, overrides: overrides);
+
+  /// اقتراح نسب الاستحقاق من المعيار لكل صنفٍ مربوط: المقرر الشهري بوحدة أساسه،
+  /// ودرجته (حرجٌ إن كان أحد مكوّناته حرجًا)، وبديله القياسي بمعاملٍ بين وحدتي
+  /// الأساس: أساسُ الأصل = [StdLink.perBase] وحدة معيار، يقابلها بديلٌ =
+  /// ذلك × معامل البديل، وهو بأساس البديل ÷ معامل ربطه.
+  static Map<String, ScaleSuggestion> suggestions(StandardMap map, {StdOverrides overrides = StdOverrides.none}) {
+    final monthly = monthlyBase(map, overrides: overrides);
+    final out = <String, ScaleSuggestion>{};
+    for (final ing in StandardRations.ingredients) {
+      final link = map[ing.key];
+      if (link == null || !monthly.containsKey(link.itemId)) continue;
+      final prev = out[link.itemId];
+      var subId = prev?.substituteItemId ?? '';
+      var ratio = prev?.substituteRatio ?? 0.0;
+      final subLink = ing.substituteKey == null ? null : map[ing.substituteKey!];
+      if (subId.isEmpty && subLink != null && subLink.itemId != link.itemId && subLink.perBase > 0) {
+        subId = subLink.itemId;
+        ratio = ((link.perBase * ing.substituteRatio / subLink.perBase) * 10000).round() / 10000;
+      }
+      out[link.itemId] = ScaleSuggestion(
+        monthlyBase: monthly[link.itemId]!,
+        isCritical: (prev?.isCritical ?? false) || ing.critical,
+        substituteItemId: subId,
+        substituteRatio: ratio,
+      );
+    }
+    return out;
+  }
+}
+
+class ScaleSuggestion {
+  const ScaleSuggestion({
+    required this.monthlyBase,
+    required this.isCritical,
+    this.substituteItemId = '',
+    this.substituteRatio = 0,
+  });
+
+  final double monthlyBase;
+  final bool isCritical;
+  final String substituteItemId;
+  final double substituteRatio;
+}
+// ==================== END FILE: lib/domain/entitlements.dart ====================
+
+// ==================== FILE: lib/domain/entitlement_groups.dart ====================
+/// مجموعات الاستحقاق: صنفٌ واحد في التفريدة تقابله عدة أصناف في المخزن.
+///
+/// التفريدة تقول «بقوليات ٥٫٥٨ كجم للفرد»، والمخزن فيه فول علب ٤٠٠ جم وفاصوليا
+/// وعدس جاف وبزالياء. فالمقرر للمجموعة **بوحدتها** (كجم)، ولكل صنفٍ عضو معامل:
+/// كم من وحدة المجموعة في وحدة أساسه (علبة الفول ⇒ ٠٫٤ كجم). والمستحق يُوزَّع
+/// على الأعضاء فيكون مجموعُ ما يُصرف منهم — بوحدة المجموعة — مستحقَّها نفسه.
+///
+/// **ثلاث طرق للتوزيع** ([GroupSplit]):
+/// • **حسب الرصيد المتاح** (الافتراضي): يُصرف من كل صنفٍ بنسبة رصيده، فتنفد الأصناف
+///   معًا ولا يبقى صنفٌ راكدًا وآخر نافدًا.
+/// • **نسبٌ ثابتة**: الفول ٥٠٪ والفاصوليا ٣٠٪ والعدس ٢٠٪ — وما لا يكفيه رصيده
+///   يُكمَّل من الباقين بنسبهم.
+/// • **بالأولوية**: من الأول حتى ينفد ثم الذي يليه (الأقرب انتهاءً أولًا مثلًا).
+///
+/// **المجموعة تغلب مقرر الصنف:** صنفٌ عضوٌ في مجموعة لا يُحتسب بمقرره الفردي في
+/// الصرف ولا في الحسابات، وإلا دخل مرتين.
+library;
+
+import 'entitlements.dart';
+
+/// طريقة توزيع مستحق المجموعة على أصنافها.
+enum GroupSplit {
+  byStock('حسب الرصيد المتاح'),
+  shares('نسبٌ ثابتة'),
+  priority('بالأولوية (الأول حتى ينفد)');
+
+  const GroupSplit(this.label);
+
+  final String label;
+
+  static GroupSplit byName(Object? v) {
+    for (final s in values) {
+      if (s.name == v) return s;
+    }
+    return GroupSplit.byStock;
+  }
+}
+
+/// صنفٌ عضو في مجموعة.
+class GroupMember {
+  const GroupMember({required this.itemId, this.itemName = '', required this.perBase, this.share = 0});
+
+  final String itemId;
+  final String itemName;
+
+  /// كم من وحدة المجموعة في وحدة أساس الصنف (علبة ٤٠٠ جم ومجموعةٌ بالكجم ⇒ ٠٫٤).
+  final double perBase;
+
+  /// النسبة في طريقة «نسبٌ ثابتة» (أي أرقامٍ موجبة؛ تُطبَّع على مجموعها).
+  final double share;
+
+  GroupMember copyWith({double? perBase, double? share, String? itemName}) => GroupMember(
+        itemId: itemId,
+        itemName: itemName ?? this.itemName,
+        perBase: perBase ?? this.perBase,
+        share: share ?? this.share,
+      );
+
+  Map<String, dynamic> toMap() => {'itemId': itemId, 'itemName': itemName, 'perBase': perBase, 'share': share};
+
+  static GroupMember? fromMap(Object? m) {
+    if (m is! Map) return null;
+    final id = '${m['itemId'] ?? ''}';
+    final per = _num(m['perBase']);
+    if (id.isEmpty || per <= 0) return null;
+    final share = _num(m['share']);
+    return GroupMember(itemId: id, itemName: '${m['itemName'] ?? ''}', perBase: per, share: share < 0 ? 0 : share);
+  }
+}
+
+/// صنف التفريدة المجمَّع.
+class EntitlementGroup {
+  const EntitlementGroup({
+    required this.id,
+    required this.name,
+    required this.unitName,
+    required this.monthlyPerPerson,
+    this.isCritical = true,
+    this.split = GroupSplit.byStock,
+    this.wholeUnits = true,
+    this.members = const [],
+    this.stdCode = '',
+    this.notes = '',
+  });
+
+  final String id;
+  final String name;
+
+  /// وحدة المجموعة (كجم، لتر، حبة، علبة).
+  final String unitName;
+
+  /// استحقاق الفرد بأساس ثلاثين يومًا بوحدة المجموعة — كمقرر الصنف.
+  final double monthlyPerPerson;
+  final bool isCritical;
+  final GroupSplit split;
+
+  /// يُصرف كل صنفٍ بعددٍ صحيح من وحدة أساسه (علبة، كيس) — الكسر يُقرَّب بأقل خطأ.
+  final bool wholeUnits;
+  final List<GroupMember> members;
+
+  /// سطر المعيار الرسمي المأخوذ منه المقرر (`legumes`…)، إن أُخذ منه.
+  final String stdCode;
+  final String notes;
+
+  /// مفتاح المجموعة في الحسابات (سجل المعسكر والاستحقاق الفعلي).
+  String get key => EntitlementGroups.keyPrefix + id;
+
+  double get dailyRate => monthlyPerPerson / 30.0;
+
+  /// مستحق المجموعة لقوةٍ وأيام بوحدتها.
+  double dueFor(double strength, int days) =>
+      _r6(dailyRate * (strength < 0 ? 0 : strength) * (days <= 0 ? 1 : days));
+
+  /// حصة كل صنفٍ من المجموعة في **خطة الوجبات** (مجموعها ١): نسبها الثابتة إن
+  /// كانت طريقتها «نسبٌ ثابتة»، والأول وحده في «الأولوية»، وإلا بالتساوي — فالخطة
+  /// لا تعرف رصيد يوم الصرف، والصرف نفسه يوزّع برصيده.
+  Map<String, double> get planShares {
+    if (members.isEmpty) return const {};
+    if (split == GroupSplit.priority) return {members.first.itemId: 1};
+    final sum = members.fold<double>(0, (a, m) => a + m.share);
+    if (split == GroupSplit.shares && sum > 0) {
+      return {for (final m in members) if (m.share > 0) m.itemId: m.share / sum};
+    }
+    return {for (final m in members) m.itemId: 1 / members.length};
+  }
+
+  GroupMember? memberOf(String itemId) {
+    for (final m in members) {
+      if (m.itemId == itemId) return m;
+    }
+    return null;
+  }
+
+  EntitlementGroup copyWith({
+    String? name,
+    String? unitName,
+    double? monthlyPerPerson,
+    bool? isCritical,
+    GroupSplit? split,
+    bool? wholeUnits,
+    List<GroupMember>? members,
+    String? stdCode,
+    String? notes,
+  }) =>
+      EntitlementGroup(
+        id: id,
+        name: name ?? this.name,
+        unitName: unitName ?? this.unitName,
+        monthlyPerPerson: monthlyPerPerson ?? this.monthlyPerPerson,
+        isCritical: isCritical ?? this.isCritical,
+        split: split ?? this.split,
+        wholeUnits: wholeUnits ?? this.wholeUnits,
+        members: members ?? this.members,
+        stdCode: stdCode ?? this.stdCode,
+        notes: notes ?? this.notes,
+      );
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'name': name,
+        'unitName': unitName,
+        'monthlyPerPerson': monthlyPerPerson,
+        'isCritical': isCritical,
+        'split': split.name,
+        'wholeUnits': wholeUnits,
+        'members': [for (final m in members) m.toMap()],
+        'stdCode': stdCode,
+        'notes': notes,
+      };
+
+  static EntitlementGroup? fromMap(Object? m) {
+    if (m is! Map) return null;
+    final id = '${m['id'] ?? ''}';
+    final name = '${m['name'] ?? ''}'.trim();
+    if (id.isEmpty || name.isEmpty) return null;
+    final raw = m['members'];
+    final monthly = _num(m['monthlyPerPerson']);
+    return EntitlementGroup(
+      id: id,
+      name: name,
+      unitName: '${m['unitName'] ?? ''}',
+      monthlyPerPerson: monthly < 0 ? 0 : monthly,
+      isCritical: m['isCritical'] != false,
+      split: GroupSplit.byName(m['split']),
+      wholeUnits: m['wholeUnits'] != false,
+      members: [
+        if (raw is List)
+          for (final x in raw)
+            if (GroupMember.fromMap(x) case final mm?) mm,
+      ],
+      stdCode: '${m['stdCode'] ?? ''}',
+      notes: '${m['notes'] ?? ''}',
+    );
+  }
+
+  /// سببُ رفض المجموعة، أو `null`.
+  String? validate() {
+    if (name.trim().isEmpty) return 'اسم المجموعة مطلوب';
+    if (unitName.trim().isEmpty) return 'وحدة المجموعة مطلوبة («${name.trim()}»)';
+    if (monthlyPerPerson.isNaN || monthlyPerPerson < 0) return 'مقرر «$name» غير صالح';
+    if (members.isEmpty) return 'أضف صنفًا واحدًا على الأقل إلى «$name»';
+    final seen = <String>{};
+    for (final m in members) {
+      if (!seen.add(m.itemId)) return 'صنفٌ مكرر في «$name»: ${m.itemName}';
+      if (m.perBase.isNaN || m.perBase <= 0) return 'معامل «${m.itemName}» في «$name» رقمٌ موجب';
+    }
+    if (split == GroupSplit.shares && members.every((m) => m.share <= 0)) {
+      return 'اكتب نسب «$name» أو اختر طريقة توزيعٍ أخرى';
+    }
+    return null;
+  }
+}
+
+/// مجموعات الجهة — إعدادٌ مزامَن (`entitlementGroups`).
+class EntitlementGroups {
+  const EntitlementGroups([this.groups = const []]);
+
+  final List<EntitlementGroup> groups;
+
+  static const EntitlementGroups none = EntitlementGroups();
+
+  /// بادئة مفتاح المجموعة في الحسابات — لا يشبه معرّف صنف.
+  static const String keyPrefix = 'grp:';
+
+  static bool isGroupKey(String key) => key.startsWith(keyPrefix);
+
+  bool get isEmpty => groups.isEmpty;
+
+  /// المجموعة التي يُحتسب بها الصنف، أو `null`.
+  EntitlementGroup? groupOf(String itemId) {
+    for (final g in groups) {
+      if (g.memberOf(itemId) != null) return g;
+    }
+    return null;
+  }
+
+  EntitlementGroup? byKey(String key) {
+    for (final g in groups) {
+      if (g.key == key || g.id == key) return g;
+    }
+    return null;
+  }
+
+  Set<String> get memberIds => {for (final g in groups) for (final m in g.members) m.itemId};
+
+  /// مفتاح الحساب للصنف: مفتاح مجموعته، وإلا معرّفه.
+  String accountKeyOf(String itemId) => groupOf(itemId)?.key ?? itemId;
+
+  /// كمية الصنف بوحدة حسابه: بوحدة مجموعته إن كان عضوًا، وإلا بوحدة أساسه.
+  double accountQtyOf(String itemId, double baseQty) {
+    final g = groupOf(itemId);
+    if (g == null) return baseQty;
+    return baseQty * g.memberOf(itemId)!.perBase;
+  }
+
+  /// يجمع كمياتٍ بالأصناف إلى حساباتها (الأعضاء في مجموعاتهم بوحدتها).
+  Map<String, double> pool(Map<String, double> byItem) {
+    final out = <String, double>{};
+    byItem.forEach((id, q) {
+      final k = accountKeyOf(id);
+      final v = accountQtyOf(id, q);
+      out.update(k, (x) => x + v, ifAbsent: () => v);
+    });
+    return {for (final e in out.entries) e.key: _r6(e.value)};
+  }
+
+  /// سببُ رفض المجموعات، أو `null`: كلٌّ صالحة، وصنفٌ في مجموعةٍ واحدة وحدها.
+  String? validate() {
+    final owner = <String, String>{};
+    final names = <String>{};
+    for (final g in groups) {
+      final e = g.validate();
+      if (e != null) return e;
+      if (!names.add(g.name.trim())) return 'اسم مجموعةٍ مكرر: ${g.name}';
+      for (final m in g.members) {
+        final prev = owner[m.itemId];
+        if (prev != null) return '«${m.itemName}» في مجموعتين: $prev و${g.name}';
+        owner[m.itemId] = g.name;
+      }
+    }
+    return null;
+  }
+
+  EntitlementGroups upsert(EntitlementGroup g) => EntitlementGroups([
+        for (final x in groups)
+          if (x.id == g.id) g else x,
+        if (!groups.any((x) => x.id == g.id)) g,
+      ]);
+
+  EntitlementGroups remove(String id) => EntitlementGroups([for (final x in groups) if (x.id != id) x]);
+
+  List<Map<String, dynamic>> toList() => [for (final g in groups) g.toMap()];
+
+  /// مجموعةٌ تالفة تُسقط وحدها؛ والقائمة كلها بلا شكلٍ صالح ⇒ لا مجموعات.
+  static EntitlementGroups fromList(Object? raw) {
+    if (raw is Map && raw['groups'] is List) raw = raw['groups'];
+    if (raw is! List) return none;
+    return EntitlementGroups([
+      for (final x in raw)
+        if (EntitlementGroup.fromMap(x) case final g?) g,
+    ]);
+  }
+}
+
+/// نصيب صنفٍ من مستحق مجموعته.
+class GroupLine {
+  const GroupLine({required this.itemId, required this.baseQty, required this.groupQty});
+
+  final String itemId;
+
+  /// بوحدة أساس الصنف.
+  final double baseQty;
+
+  /// بوحدة المجموعة.
+  final double groupQty;
+}
+
+/// توزيع مستحق مجموعةٍ واحدة.
+class GroupAllocation {
+  const GroupAllocation({required this.group, required this.due, required this.lines});
+
+  final EntitlementGroup group;
+
+  /// المستحق بوحدة المجموعة.
+  final double due;
+  final List<GroupLine> lines;
+
+  double get allocated => _r6(lines.fold<double>(0, (s, l) => s + l.groupQty));
+
+  /// ما لم يُغطِّه رصيد الأعضاء.
+  double get shortage {
+    final s = due - allocated;
+    return s > 1e-6 ? _r6(s) : 0;
+  }
+}
+
+class GroupAllocator {
+  const GroupAllocator._();
+
+  /// يوزّع [due] (بوحدة المجموعة) على أعضاء [group].
+  ///
+  /// [stock] رصيد كل صنف بوحدة أساسه — لا يُصرف من صنفٍ أكثر من رصيده، والنقص
+  /// يُذكر في [GroupAllocation.shortage]. بلا رصيد (`null`) لا سقف.
+  /// [only] يحصر التوزيع في أعضاءٍ بعينهم (الموجودين في السند) بترتيب المجموعة.
+  static GroupAllocation allocate(
+    EntitlementGroup group,
+    double due, {
+    Map<String, double>? stock,
+    Set<String>? only,
+  }) {
+    final members = [
+      for (final m in group.members)
+        if (only == null || only.contains(m.itemId)) m,
+    ];
+    if (due <= 0 || members.isEmpty) return GroupAllocation(group: group, due: due < 0 ? 0 : due, lines: const []);
+    double availOf(GroupMember m) {
+      if (stock == null) return double.infinity;
+      final s = stock[m.itemId] ?? 0;
+      return (s <= 0 ? 0 : s) * m.perBase;
+    }
+
+    final avail = {for (final m in members) m.itemId: availOf(m)};
+    final give = {for (final m in members) m.itemId: 0.0};
+    final totalAvail = avail.values.fold<double>(0, (s, v) => s + v);
+    final target = totalAvail < due ? totalAvail : due;
+
+    switch (group.split) {
+      case GroupSplit.priority:
+        var rest = target;
+        for (final m in members) {
+          if (rest <= 1e-12) break;
+          final g = avail[m.itemId]! < rest ? avail[m.itemId]! : rest;
+          give[m.itemId] = g;
+          rest -= g;
+        }
+      case GroupSplit.byStock when stock != null:
+        if (totalAvail > 0) {
+          for (final m in members) {
+            give[m.itemId] = target * avail[m.itemId]! / totalAvail;
+          }
+        }
+      case GroupSplit.byStock:
+      case GroupSplit.shares:
+        // نسبٌ ثابتة (أو بالتساوي بلا رصيد): ملءٌ بالماء — من لا يكفيه رصيده يأخذ
+        // رصيده كله، والباقي يُعاد توزيعه على الآخرين بنسبهم.
+        final useShares = group.split == GroupSplit.shares && members.any((m) => m.share > 0);
+        double w(GroupMember m) => useShares ? m.share : 1;
+        var active = [for (final m in members) if (avail[m.itemId]! > 0 && w(m) > 0) m];
+        var rest = target;
+        for (var guard = 0; guard < members.length + 1 && rest > 1e-12 && active.isNotEmpty; guard++) {
+          final sw = active.fold<double>(0, (s, m) => s + w(m));
+          final capped = <GroupMember>[];
+          for (final m in active) {
+            final want = rest * w(m) / sw;
+            final room = avail[m.itemId]! - give[m.itemId]!;
+            if (want >= room - 1e-12) capped.add(m);
+          }
+          if (capped.isEmpty) {
+            for (final m in active) {
+              give[m.itemId] = give[m.itemId]! + rest * w(m) / sw;
+            }
+            rest = 0;
+            break;
+          }
+          for (final m in capped) {
+            final room = avail[m.itemId]! - give[m.itemId]!;
+            give[m.itemId] = give[m.itemId]! + room;
+            rest -= room;
+          }
+          active = [for (final m in active) if (!capped.contains(m)) m];
+        }
+    }
+
+    // إلى وحدة أساس كل صنف، صحيحةً إن طُلب: الأرضية ثم أكبر الكسور حتى يقترب المجموع.
+    final base = <String, double>{
+      for (final m in members) m.itemId: give[m.itemId]! / m.perBase,
+    };
+    if (group.wholeUnits) {
+      final floor = {for (final e in base.entries) e.key: (e.value + 1e-9).floorToDouble()};
+      var rest = members.fold<double>(0, (s, m) => s + give[m.itemId]!) -
+          members.fold<double>(0, (s, m) => s + floor[m.itemId]! * m.perBase);
+      final order = [...members]
+        ..sort((a, b) => (base[b.itemId]! - floor[b.itemId]!).compareTo(base[a.itemId]! - floor[a.itemId]!));
+      for (final m in order) {
+        if (rest < m.perBase / 2 - 1e-9) continue;
+        final limit = stock == null ? double.infinity : (stock[m.itemId] ?? 0);
+        if (floor[m.itemId]! + 1 > limit + 1e-9) continue;
+        floor[m.itemId] = floor[m.itemId]! + 1;
+        rest -= m.perBase;
+      }
+      base
+        ..clear()
+        ..addAll(floor);
+    }
+    return GroupAllocation(group: group, due: _r6(due), lines: [
+      for (final m in members)
+        if (base[m.itemId]! > 1e-9)
+          GroupLine(
+            itemId: m.itemId,
+            baseQty: _r3(base[m.itemId]!),
+            groupQty: _r6(base[m.itemId]! * m.perBase),
+          ),
+    ]);
+  }
+}
+
+/// سطرٌ يملؤه الاحتساب التلقائي في سند الصرف أو التحويل.
+class EntitlementFillLine {
+  const EntitlementFillLine({required this.itemId, required this.qty, this.unitName = '', this.groupId = ''});
+
+  final String itemId;
+
+  /// الكمية بوحدة [unitName] — فارغةٌ تعني وحدة أساس الصنف.
+  final double qty;
+  final String unitName;
+
+  /// المجموعة التي وُزِّع منها السطر، إن كان.
+  final String groupId;
+}
+
+class EntitlementFillResult {
+  const EntitlementFillResult({required this.lines, required this.groups});
+
+  final List<EntitlementFillLine> lines;
+  final List<GroupAllocation> groups;
+
+  /// وصف النقص لكل مجموعة لم يغطّها رصيدها.
+  List<String> get shortages => [
+        for (final a in groups)
+          if (a.shortage > 0) '${a.group.name}: نقص ${_fmt(a.shortage)} ${a.group.unitName} من ${_fmt(a.due)}',
+      ];
+}
+
+/// الاحتساب التلقائي بالاستحقاق: مقرر كل صنفٍ ليس في مجموعة، ومستحق كل مجموعة
+/// موزَّعًا على أصنافها بطريقتها ورصيد المستودع.
+class EntitlementFill {
+  const EntitlementFill._();
+
+  static EntitlementFillResult compute({
+    required List<Entitlement> entitlements,
+    required EntitlementGroups groups,
+    required double strength,
+    required int days,
+    Map<String, double>? stock,
+    required bool Function(String itemId) exists,
+  }) {
+    final d = days <= 0 ? 1 : days;
+    final members = groups.memberIds;
+    final lines = <EntitlementFillLine>[];
+    for (final e in entitlements) {
+      if (e.qtyPerPerson <= 0 || members.contains(e.itemId) || !exists(e.itemId)) continue;
+      final qty = _r3(e.qtyPerPerson / 30.0 * strength * d);
+      if (qty <= 0) continue;
+      lines.add(EntitlementFillLine(itemId: e.itemId, qty: qty, unitName: e.measureUnitName));
+    }
+    final allocs = <GroupAllocation>[];
+    for (final g in groups.groups) {
+      if (g.monthlyPerPerson <= 0) continue;
+      final present = {for (final m in g.members) if (exists(m.itemId)) m.itemId};
+      final a = GroupAllocator.allocate(g, g.dueFor(strength, d), stock: stock, only: present);
+      allocs.add(a);
+      for (final l in a.lines) {
+        lines.add(EntitlementFillLine(itemId: l.itemId, qty: l.baseQty, groupId: g.id));
+      }
+    }
+    return EntitlementFillResult(lines: lines, groups: allocs);
+  }
+}
+
+/// تخمين معامل العضو من اسم الصنف ووحدته — يُقترح ولا يُفرض.
+class GroupUnitGuess {
+  const GroupUnitGuess._();
+
+  static final RegExp _qty = RegExp(r'(\d+(?:[.,٫]\d+)?)\s*(كجم|كيلو|كغ|جم|جرام|غرام|غم|لتر|ليتر|مل)');
+
+  /// كم من [groupUnit] في وحدة أساس الصنف، أو `null`.
+  static double? perBase(String groupUnit, String baseUnit, String itemName) {
+    final g = _kind(groupUnit);
+    final b = baseUnit.trim();
+    if (b == groupUnit.trim()) return 1;
+    final bk = _kind(b);
+    if (g != null && bk != null && g.$1 == bk.$1) return bk.$2 / g.$2;
+    // علبة/كرتون/كيس: الوزن من الاسم («فول ٤٠٠ جم»).
+    final m = _qty.firstMatch(_latin(itemName));
+    if (m != null && g != null) {
+      final v = double.tryParse(m.group(1)!.replaceAll(RegExp('[,٫]'), '.'));
+      final k = _kind(m.group(2)!);
+      if (v != null && k != null && k.$1 == g.$1) return v * k.$2 / g.$2;
+    }
+    return null;
+  }
+
+  /// (البُعد، معامل الوحدة الصغرى): كتلة بالجرام، حجم بالمل.
+  static (String, double)? _kind(String u) {
+    final s = u.trim();
+    if (s.contains('كجم') || s.contains('كيلو') || s.contains('كغ')) return ('m', 1000);
+    if (s.contains('جم') || s.contains('جرام') || s.contains('غرام') || s == 'غم') return ('m', 1);
+    if (s.contains('لتر') || s.contains('ليتر')) return ('v', 1000);
+    if (s.contains('مل')) return ('v', 1);
+    return null;
+  }
+
+  static String _latin(String s) {
+    const ar = '٠١٢٣٤٥٦٧٨٩';
+    final b = StringBuffer();
+    for (final c in s.split('')) {
+      final i = ar.indexOf(c);
+      b.write(i >= 0 ? '$i' : c);
+    }
+    return b.toString();
+  }
+}
+
+double _num(Object? v) => v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
+double _r3(double v) => (v * 1000).round() / 1000;
+double _r6(double v) => (v * 1000000).round() / 1000000;
+String _fmt(double v) {
+  final r = _r3(v);
+  return r == r.roundToDouble() ? r.toInt().toString() : r.toString();
+}
+// ==================== END FILE: lib/domain/entitlement_groups.dart ====================
+
+// ==================== FILE: lib/domain/entitlement_scope.dart ====================
+/// نطاق حساب الاستحقاق: لمن يُحسب (القوة)، وما الذي يُعدّ واصلًا إليه (الحركات).
+///
+/// **مصدرٌ واحد لسجل المعسكر والاستحقاق الفعلي.** كان كلٌّ منهما يحسب بطريقته:
+/// الاستحقاق الفعلي يأخذ قوة الجهة كلها ولو رُشّح بوحدةٍ أو مستودع، فيقارن صرفَ
+/// وحدةٍ واحدة باستحقاق الجميع؛ وسجل المعسكر يعدّ التحويل إلى مخزن المعسكر **ثم**
+/// صرفَ ذلك المخزن لوحدات المعسكر، فيُحسب الواصل مرتين، ويُدخل المسودة والملغى.
+///
+/// **أربعة نطاقات** ([ScopeKind]):
+/// • **الجهة كلها:** المستحق لقوة الجهة، والواصل كل صرفٍ لمستفيد ناقص مرتجعه.
+///   التحويل بين المستودعات حركةٌ داخلية لا تسليم.
+/// • **معسكر ومخزنه:** مخزن المعسكر = مستودعٌ غير رئيسي لا يغذّي الكل ويغذّي هذا
+///   المعسكر. الواصل = المحوَّل إليه أو إلى مخزنه من خارجه + المصروف لوحداته ومطابخه
+///   **من خارج مخزنه** − المرتجع منه إلى خارجه. وصرفُ مخزن المعسكر لوحداته يظهر
+///   «داخليًّا» ولا يُعدّ ثانيةً.
+/// • **وحدة مستفيدة:** قوتها (وما تحتها)، والواصل صرفها ومطابخها ناقص مرتجعها.
+/// • **مستودع:** المستحق لقوة المعسكرات التي يغذّيها، والواصل ما خرج منه: صرفه
+///   للمستفيدين وتحويله إلى مستودعٍ آخر، ناقص المرتجع إليه.
+library;
+
+import 'stock_ledger.dart' show MovementRecord;
+
+enum ScopeKind {
+  all('الجهة كلها'),
+  camp('معسكر ومخزنه'),
+  unit('وحدة مستفيدة'),
+  warehouse('مستودع');
+
+  const ScopeKind(this.label);
+
+  final String label;
+
+  static ScopeKind byName(Object? v) {
+    for (final k in values) {
+      if (k.name == v) return k;
+    }
+    return ScopeKind.all;
+  }
+}
+
+/// نطاق سجل الحساب الشهري وتصفيته (قرار المالك 2026-10-25): معسكرٌ ومخزنه، أو
+/// وحدةٌ مستفيدة، أو مستودع — بقاعدة [EntitlementScopes] نفسها التي يحسب بها
+/// «الاستحقاق الفعلي». و[allCamps] للتصفية وحدها: كل المعسكرات كما كانت.
+///
+/// **المفتاح في `camp_ledgers.camp_id`:** المعسكر بمعرّفه كما كان (فلا يتغيّر صفٌّ
+/// قائم ولا سلسلة ترحيله)، والوحدة `unit:<معرّفها>`، والمستودع `wh:<اسمه>`.
+/// ومفتاح التصفية `''` لكل المعسكرات (التصفيات القديمة كلها)، وإلا `<النوع>:<المعرّف>`.
+class LedgerScope {
+  const LedgerScope(this.kind, this.id);
+
+  /// كل المعسكرات — للتصفية؛ السجل يُعرض لنطاقٍ واحد.
+  static const LedgerScope allCamps = LedgerScope(ScopeKind.all, '');
+
+  /// أنواع نطاق السجل.
+  static const List<ScopeKind> ledgerKinds = [ScopeKind.camp, ScopeKind.unit, ScopeKind.warehouse];
+
+  static const String unitPrefix = 'unit:';
+  static const String warehousePrefix = 'wh:';
+
+  final ScopeKind kind;
+  final String id;
+
+  bool get isAllCamps => kind == ScopeKind.all;
+
+  /// مفتاح صفوف السجل (`camp_id`).
+  String get rowKey => switch (kind) {
+        ScopeKind.camp => id,
+        ScopeKind.unit => '$unitPrefix$id',
+        ScopeKind.warehouse => '$warehousePrefix$id',
+        ScopeKind.all => '',
+      };
+
+  /// مفتاح سجل التصفية (`monthly_settlements.scope_key`).
+  String get settlementKey => isAllCamps ? '' : '${kind.name}:$id';
+
+  /// صفُّ معسكرٍ (لا وحدة ولا مستودع)؟
+  static bool isCampRow(String rowKey) => !rowKey.startsWith(unitPrefix) && !rowKey.startsWith(warehousePrefix);
+
+  static LedgerScope ofRowKey(String rowKey) {
+    if (rowKey.startsWith(unitPrefix)) return LedgerScope(ScopeKind.unit, rowKey.substring(unitPrefix.length));
+    if (rowKey.startsWith(warehousePrefix)) {
+      return LedgerScope(ScopeKind.warehouse, rowKey.substring(warehousePrefix.length));
+    }
+    return LedgerScope(ScopeKind.camp, rowKey);
+  }
+
+  @override
+  bool operator ==(Object other) => other is LedgerScope && other.kind == kind && other.id == id;
+
+  @override
+  int get hashCode => Object.hash(kind, id);
+
+  @override
+  String toString() => isAllCamps ? 'allCamps' : '${kind.name}:$id';
+}
+
+/// وحدةٌ مستفيدة كما يحتاجها النطاق.
+class ScopeUnit {
+  const ScopeUnit({required this.id, required this.name, this.parentId = '', this.facilityIds = const []});
+
+  final String id;
+  final String name;
+  final String parentId;
+  final List<String> facilityIds;
+
+  bool get isCamp => parentId.isEmpty;
+}
+
+/// مستودعٌ كما يحتاجه النطاق.
+class ScopeWarehouse {
+  const ScopeWarehouse({required this.name, this.isMain = false, this.feedsAll = false, this.campIds = const []});
+
+  final String name;
+  final bool isMain;
+  final bool feedsAll;
+  final List<String> campIds;
+}
+
+/// سطر تفريدة.
+class ScopeStrength {
+  const ScopeStrength({required this.date, required this.unitId, this.campId = '', this.campMode = false, required this.total});
+
+  final String date;
+  final String unitId;
+  final String campId;
+
+  /// سطر «المعسكر» الإجمالي — يُغني عنه تفصيل وحداته في اليوم نفسه.
+  final bool campMode;
+  final double total;
+}
+
+enum ScopeMoveKind { issue, transfer, returnIn }
+
+/// حركةٌ كما يحتاجها النطاق — بوحدة أساس الصنف.
+class ScopeMove {
+  const ScopeMove({
+    required this.kind,
+    required this.itemId,
+    required this.baseQty,
+    this.date = '',
+    this.status = 'COMPLETED',
+    this.warehouse = '',
+    this.destWarehouse = '',
+    this.unitId = '',
+    this.facilityId = '',
+    this.campId = '',
+    this.party = '',
+  });
+
+  final ScopeMoveKind kind;
+  final String itemId;
+  final double baseQty;
+  final String date;
+  final String status;
+
+  /// مستودع السند (المصدر في التحويل).
+  final String warehouse;
+  final String destWarehouse;
+
+  /// الوحدة المستفيدة (المصروف لها أو المرتجع منها).
+  final String unitId;
+  final String facilityId;
+
+  /// المعسكر المحوَّل له.
+  final String campId;
+
+  /// اسم الجهة المرتجِعة في السطور القديمة بلا معرّف.
+  final String party;
+
+  bool get active => !MovementRecord.inactiveStatuses.contains(status);
+}
+
+/// النطاق بعد حلّه إلى مجموعاتٍ تُطابَق بها الحركات والقوة.
+class ResolvedScope {
+  const ResolvedScope({
+    required this.kind,
+    required this.id,
+    required this.label,
+    this.unitIds = const {},
+    this.unitNames = const {},
+    this.facilityIds = const {},
+    this.campIds = const {},
+    this.ownWarehouses = const {},
+  });
+
+  final ScopeKind kind;
+
+  /// معرّف المعسكر أو الوحدة، أو اسم المستودع.
+  final String id;
+  final String label;
+  final Set<String> unitIds;
+  final Set<String> unitNames;
+  final Set<String> facilityIds;
+
+  /// المعسكرات التي تُحسب قوتها.
+  final Set<String> campIds;
+
+  /// مخزن المعسكر (أو المستودع نفسه في نطاق المستودع).
+  final Set<String> ownWarehouses;
+}
+
+/// ما وصل النطاق من صنفٍ واحد بوحدة أساسه.
+class ScopeFlow {
+  double transferredIn = 0;
+  double issuedDirect = 0;
+  double returned = 0;
+
+  /// صرف مخزن المعسكر لوحداته — داخليٌّ لا يُعدّ في الواصل.
+  double internalIssued = 0;
+
+  double get delivered => transferredIn + issuedDirect - returned;
+}
+
+class EntitlementScopes {
+  const EntitlementScopes._();
+
+  /// يحلّ النطاق. معرّفٌ مجهول ⇒ نطاقٌ فارغ (لا قوة ولا حركة) لا الجهة كلها.
+  static ResolvedScope resolve(
+    ScopeKind kind,
+    String id, {
+    required List<ScopeUnit> units,
+    required List<ScopeWarehouse> warehouses,
+  }) {
+    final byId = {for (final u in units) u.id: u};
+    Set<String> subtree(String root) {
+      final out = <String>{root};
+      var grew = true;
+      while (grew) {
+        grew = false;
+        for (final u in units) {
+          if (u.parentId.isNotEmpty && out.contains(u.parentId) && out.add(u.id)) grew = true;
+        }
+      }
+      return out;
+    }
+
+    String rootOf(String unitId) {
+      var cur = byId[unitId];
+      for (var i = 0; cur != null && cur.parentId.isNotEmpty && i < 16; i++) {
+        cur = byId[cur.parentId] ?? cur;
+        if (cur.parentId.isEmpty) break;
+      }
+      return cur?.id ?? unitId;
+    }
+
+    ResolvedScope ofUnits(ScopeKind k, String id, String label, Set<String> ids, {Set<String> own = const {}}) =>
+        ResolvedScope(
+          kind: k,
+          id: id,
+          label: label,
+          unitIds: ids,
+          unitNames: {for (final i in ids) if (byId[i] != null) byId[i]!.name.trim()}..remove(''),
+          facilityIds: {for (final i in ids) ...?byId[i]?.facilityIds}..remove(''),
+          campIds: {for (final i in ids) if (byId[i]?.isCamp ?? false) i},
+          ownWarehouses: own,
+        );
+
+    switch (kind) {
+      case ScopeKind.all:
+        return ResolvedScope(
+          kind: kind,
+          id: '',
+          label: kind.label,
+          campIds: {for (final u in units) if (u.isCamp) u.id},
+        );
+      case ScopeKind.camp:
+        final camp = byId[id];
+        if (camp == null) return ResolvedScope(kind: kind, id: id, label: id);
+        return ofUnits(kind, id, camp.name, subtree(id), own: ownStoresOf(id, warehouses));
+      case ScopeKind.unit:
+        final u = byId[id];
+        if (u == null) return ResolvedScope(kind: kind, id: id, label: id);
+        final ids = subtree(id);
+        final r = ofUnits(kind, id, u.name, ids);
+        // وحدةٌ فرعية: قوتها من سطورها لا من معسكرها كله.
+        return u.isCamp
+            ? r
+            : ResolvedScope(
+                kind: kind,
+                id: id,
+                label: '${u.name} (${byId[rootOf(id)]?.name ?? ''})',
+                unitIds: r.unitIds,
+                unitNames: r.unitNames,
+                facilityIds: r.facilityIds,
+              );
+      case ScopeKind.warehouse:
+        final w = warehouses.where((x) => x.name == id).firstOrNull;
+        if (w == null) return ResolvedScope(kind: kind, id: id, label: id);
+        final camps = w.feedsAll || w.isMain ? {for (final u in units) if (u.isCamp) u.id} : w.campIds.toSet();
+        return ResolvedScope(kind: kind, id: id, label: w.name, campIds: camps, ownWarehouses: {w.name});
+    }
+  }
+
+  /// مخازن المعسكر: غير رئيسية، لا تغذّي الكل، وتغذّي هذا المعسكر.
+  static Set<String> ownStoresOf(String campId, List<ScopeWarehouse> warehouses) => {
+        for (final w in warehouses)
+          if (!w.isMain && !w.feedsAll && w.campIds.contains(campId)) w.name,
+      };
+
+  /// قوة النطاق لكل يوم.
+  ///
+  /// لكل معسكرٍ في كل يوم: تفصيل وحداته إن سُجّل، وإلا سطره الإجمالي — جمعهما
+  /// يضاعف القوة. ونطاق الوحدة الفرعية يأخذ سطورها التفصيلية وحدها.
+  static Map<String, double> personsByDay(
+    ResolvedScope scope,
+    List<ScopeStrength> rows, {
+    required List<ScopeUnit> units,
+  }) {
+    final parent = {for (final u in units) u.id: u.parentId};
+    String campOf(ScopeStrength s) {
+      if (s.campId.isNotEmpty) return s.campId;
+      var id = s.unitId;
+      for (var i = 0; i < 16 && (parent[id] ?? '').isNotEmpty; i++) {
+        id = parent[id]!;
+      }
+      return id;
+    }
+
+    final out = <String, double>{};
+    if (scope.kind == ScopeKind.unit && scope.campIds.isEmpty) {
+      for (final s in rows) {
+        if (s.campMode || !scope.unitIds.contains(s.unitId)) continue;
+        out.update(s.date, (v) => v + s.total, ifAbsent: () => s.total);
+      }
+      return out;
+    }
+    final detail = <String, double>{};
+    final total = <String, double>{};
+    for (final s in rows) {
+      final camp = campOf(s);
+      if (scope.kind != ScopeKind.all && !scope.campIds.contains(camp)) continue;
+      final key = '$camp|${s.date}';
+      (s.campMode ? total : detail).update(key, (v) => v + s.total, ifAbsent: () => s.total);
+    }
+    final merged = <String, double>{...total, ...detail};
+    merged.forEach((k, v) {
+      final date = k.substring(k.indexOf('|') + 1);
+      out.update(date, (x) => x + v, ifAbsent: () => v);
+    });
+    return out;
+  }
+
+  /// ما وصل النطاق من كل صنف (بوحدة أساسه) من [moves] النشطة.
+  static Map<String, ScopeFlow> flows(ResolvedScope scope, Iterable<ScopeMove> moves) {
+    final out = <String, ScopeFlow>{};
+    ScopeFlow f(String id) => out.putIfAbsent(id, ScopeFlow.new);
+    final own = scope.ownWarehouses;
+    bool targets(ScopeMove m) =>
+        (m.unitId.isNotEmpty && scope.unitIds.contains(m.unitId)) ||
+        (m.facilityId.isNotEmpty && scope.facilityIds.contains(m.facilityId));
+
+    for (final m in moves) {
+      if (!m.active || m.baseQty == 0) continue;
+      switch (scope.kind) {
+        case ScopeKind.all:
+          if (m.kind == ScopeMoveKind.issue) f(m.itemId).issuedDirect += m.baseQty;
+          if (m.kind == ScopeMoveKind.returnIn) f(m.itemId).returned += m.baseQty;
+        case ScopeKind.camp:
+          switch (m.kind) {
+            case ScopeMoveKind.transfer:
+              final inbound = (scope.campIds.contains(m.campId) || own.contains(m.destWarehouse)) &&
+                  !own.contains(m.warehouse);
+              final outbound = own.contains(m.warehouse) && !own.contains(m.destWarehouse);
+              if (inbound) f(m.itemId).transferredIn += m.baseQty;
+              if (outbound) f(m.itemId).returned += m.baseQty;
+            case ScopeMoveKind.issue:
+              if (!targets(m)) continue;
+              if (own.contains(m.warehouse)) {
+                f(m.itemId).internalIssued += m.baseQty;
+              } else {
+                f(m.itemId).issuedDirect += m.baseQty;
+              }
+            case ScopeMoveKind.returnIn:
+              final mine = targets(m) || (m.unitId.isEmpty && scope.unitNames.contains(m.party.trim()));
+              if (mine && !own.contains(m.warehouse)) f(m.itemId).returned += m.baseQty;
+          }
+        case ScopeKind.unit:
+          if (m.kind == ScopeMoveKind.issue && targets(m)) f(m.itemId).issuedDirect += m.baseQty;
+          if (m.kind == ScopeMoveKind.returnIn &&
+              (targets(m) || (m.unitId.isEmpty && scope.unitNames.contains(m.party.trim())))) {
+            f(m.itemId).returned += m.baseQty;
+          }
+        case ScopeKind.warehouse:
+          if (!own.contains(m.warehouse)) continue;
+          switch (m.kind) {
+            case ScopeMoveKind.issue:
+              f(m.itemId).issuedDirect += m.baseQty;
+            case ScopeMoveKind.transfer:
+              if (!own.contains(m.destWarehouse)) f(m.itemId).transferredIn += m.baseQty;
+            case ScopeMoveKind.returnIn:
+              f(m.itemId).returned += m.baseQty;
+          }
+      }
+    }
+    return out;
+  }
+}
+// ==================== END FILE: lib/domain/entitlement_scope.dart ====================
+
+// ==================== FILE: lib/domain/entitlement_source.dart ====================
+/// من أين يحتسب الصرف والتحويل الاستحقاق — يُقال للمستخدم صراحةً.
+///
+/// الشكوى (2026-10-25): «المعيار» في نسب الاستحقاق «إدخالٌ يدوي» ولم يُدخَل مقرر،
+/// والصرف يحتسب الاستحقاق مع ذلك. والسبب مصدران لا يمسّهما اختيار المعيار:
+/// **مقررات الأصناف** المحفوظة (بدمجٍ سابق أو استيراد Excel)، و**مجموعات الاستحقاق**
+/// بمقررها الشهري. فهذا الملخّص يُعرض بجوار كل احتسابٍ تلقائي وفي نسب الاستحقاق.
+library;
+
+import 'entitlement_groups.dart';
+
+class ActiveEntitlements {
+  const ActiveEntitlements({this.itemNames = const [], this.groupNames = const []});
+
+  /// أصنافٌ لها مقررٌ فرديّ موجب (والعضو في مجموعةٍ لا يُعدّ — مجموعته تغلبه).
+  final List<String> itemNames;
+
+  /// مجموعاتٌ لها مقررٌ شهريّ موجب.
+  final List<String> groupNames;
+
+  bool get isEmpty => itemNames.isEmpty && groupNames.isEmpty;
+
+  /// [rates] (معرّف الصنف، اسمه، مقرره الشهري للفرد).
+  static ActiveEntitlements of(Iterable<(String, String, double)> rates, EntitlementGroups groups) {
+    final members = groups.memberIds;
+    return ActiveEntitlements(
+      itemNames: [
+        for (final (id, name, qty) in rates)
+          if (qty > 0 && !members.contains(id)) name.trim().isEmpty ? id : name.trim(),
+      ],
+      groupNames: [
+        for (final g in groups.groups)
+          if (g.monthlyPerPerson > 0) g.name,
+      ],
+    );
+  }
+
+  static String _sample(List<String> names) =>
+      names.length <= 4 ? names.join('، ') : '${names.take(4).join('، ')} و${names.length - 4} غيرها';
+
+  /// سطرٌ واحد يقول المصدرين بعدّهما وأمثلةٍ منهما.
+  String get summary {
+    if (isEmpty) return 'لا مقررات فعّالة: لا صنف له مقرر في «نسب الاستحقاق» ولا مجموعة استحقاق بمقرر.';
+    return [
+      if (itemNames.isNotEmpty) 'مقررات أصناف (${itemNames.length}): ${_sample(itemNames)}',
+      if (groupNames.isNotEmpty) 'مجموعات استحقاق (${groupNames.length}): ${_sample(groupNames)}',
+    ].join(' — ');
+  }
+}
+// ==================== END FILE: lib/domain/entitlement_source.dart ====================
+
+// ==================== FILE: lib/domain/entitlement_actual.dart ====================
+/// حساب الاستحقاق الفعلي: ما يستحقه المستفيدون على مدى، مقابل ما صُرف لهم فعلًا.
+///
+/// **مصدران للاستحقاق لا واحد** ([EntitlementSource]):
+/// • **نسب المقرر** — الحصة الشهرية الثابتة للفرد من كل صنف. تُجيب عن السؤال
+///   المحاسبي: «كم يستحق اللواء هذا الشهر؟».
+/// • **خطة الوجبات** — قائمة الطعام يومًا بيوم. تُجيب عن السؤال التشغيلي:
+///   «كم كان يلزم فعلًا لما طُبخ؟».
+///
+/// والفرق بينهما ليس أكاديميًا: وحدةٌ تطبخ أقل مما تستحق يظهر لها فائضٌ بمقياس
+/// المقرر وتوازنٌ بمقياس الخطة. الأول يقول «لم يأخذوا حقهم»، والثاني يقول
+/// «طُبخ ما خُطط له». وكلاهما صحيح ويُسأل عنه.
+library;
+
+import 'entitlements.dart';
+
+class EntitlementSource {
+  /// من نسب المقرر الشهرية (`Entitlements`).
+  static const String scale = 'SCALE';
+
+  /// من خطة وجبات نشطة (`MealPlans`).
+  static const String plan = 'PLAN';
+
+  static const List<String> all = [scale, plan];
+
+  static const Map<String, String> labels = {
+    scale: 'من نسب المقرر',
+    plan: 'من خطة الوجبات',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+}
+
+/// حركة مبسّطة كما يحتاجها الحساب — تُبنى من `MoveRow` في طبقة التقارير.
+class ConsumptionMove {
+  const ConsumptionMove({
+    required this.itemId,
+    required this.type,
+    required this.baseQty,
+    this.active = true,
+  });
+
+  final String itemId;
+
+  /// `IN` | `OUT` | `RETURN_IN` | `RETURN_OUT` | `TRANSFER` | `OPENING`
+  final String type;
+  final double baseQty;
+
+  /// سند مسودة أو ملغى ⇒ لا يدخل الحساب.
+  final bool active;
+}
+
+/// سطر المقارنة لصنف واحد.
+class ActualRow {
+  const ActualRow({
+    required this.itemId,
+    required this.itemName,
+    required this.unitName,
+    required this.entitled,
+    required this.issued,
+    required this.returned,
+    this.transferred = 0,
+    this.internal = 0,
+  });
+
+  final String itemId;
+  final String itemName;
+  final String unitName;
+
+  /// المستحق بوحدة الأساس.
+  final double entitled;
+
+  /// المصروف لهم.
+  final double issued;
+
+  /// ما ردّوه — يُخصم من المصروف لأنهم لم يستهلكوه.
+  final double returned;
+
+  /// المحوَّل إلى المعسكر أو مخزنه (نطاق المعسكر)، أو المحوَّل من المستودع (نطاقه).
+  final double transferred;
+
+  /// صرف مخزن المعسكر لوحداته — يُعرض ولا يدخل الواصل (دخل مرةً بتحويله).
+  final double internal;
+
+  /// الواصل فعلًا: المصروف والمحوَّل ناقص المرتجع.
+  double get consumed => issued + transferred - returned;
+
+  /// مفتاح مجموعة استحقاق (`grp:`) لا صنف.
+  bool get isGroup => itemId.startsWith('grp:');
+
+  /// موجب ⇒ لهم، وسالب ⇒ عليهم.
+  double get balance => entitled - consumed;
+
+  /// نسبة الاستهلاك إلى الاستحقاق. استحقاق صفر ⇒ صفر، لا قسمة على صفر.
+  double get ratio => entitled <= 0 ? 0 : consumed / entitled;
+
+  /// صُرف لهم صنفٌ لا يستحقونه أصلًا — يستحق انتباه المراجع.
+  bool get unentitled => entitled <= 0 && consumed > 0;
+
+  /// مؤشر الانحراف التمويني بالحدود الافتراضية.
+  VarianceLevel get variance => VarianceIndicator.classify(standard: entitled, actual: consumed);
+}
+
+/// مستويات الانحراف التمويني بين المعياري والفعلي.
+enum VarianceLevel {
+  /// ضمن الهامش — أخضر.
+  normal('ضمن المعيار', 'ok'),
+
+  /// صُرف أقل من المعياري بأكثر من حدّ النقص — نقص إمداد، أصفر.
+  underIssued('نقص إمداد', 'pend'),
+
+  /// صُرف أكثر من المعياري فوق الهامش — هدر أو تجاوز، أحمر.
+  overIssued('تجاوز / هدر', 'err');
+
+  const VarianceLevel(this.label, this.tone);
+
+  final String label;
+
+  /// نغمة الشارة: ok | pend | err.
+  final String tone;
+}
+
+/// مؤشر الانحراف: نسبة الفعلي إلى المعياري، وحكمها.
+///
+/// **الحدّان غير متناظرين عمدًا:** الزيادة فوق [tolerancePct] (٥٪) هدرٌ يُسأل عنه،
+/// أما النقص فلا يصير «نقص إمداد» إلا بعد [underPct] (١٥٪) — النقص الطفيف أثرُ
+/// غيابٍ أو تقريبٍ في العبوات لا خللٌ في الإمداد، ووسمُه أصفر يغرق التقرير
+/// بإنذاراتٍ لا يتبعها عمل. ما بين ٥٪ و١٥٪ نقصًا يبقى «ضمن المعيار» ويظهر رقمه.
+class VarianceIndicator {
+  const VarianceIndicator._();
+
+  static const double tolerancePct = 5;
+  static const double underPct = 15;
+
+  /// نسبة الانحراف (٪): موجبة ⇒ زيادة، سالبة ⇒ نقص. معياري صفر ⇒ `null`.
+  static double? deviationPct({required double standard, required double actual}) {
+    if (standard <= 0) return null;
+    return ((actual - standard) / standard * 1000).round() / 10;
+  }
+
+  static VarianceLevel classify({
+    required double standard,
+    required double actual,
+    double tolerance = tolerancePct,
+    double under = underPct,
+  }) {
+    // صرفٌ بلا معيار تجاوزٌ كامل؛ ولا صرف ولا معيار ⇒ لا شيء يُحكم عليه.
+    if (standard <= 0) return actual > 1e-9 ? VarianceLevel.overIssued : VarianceLevel.normal;
+    final pct = (actual - standard) / standard * 100;
+    if (pct > tolerance + 1e-9) return VarianceLevel.overIssued;
+    if (pct < -under - 1e-9) return VarianceLevel.underIssued;
+    return VarianceLevel.normal;
+  }
+
+  /// تصنيف صفوف فترة: معرّف الصنف ⇦ المستوى.
+  static Map<String, VarianceLevel> classifyRows(
+    List<ActualRow> rows, {
+    double tolerance = tolerancePct,
+    double under = underPct,
+  }) =>
+      {
+        for (final r in rows)
+          r.itemId: classify(standard: r.entitled, actual: r.consumed, tolerance: tolerance, under: under),
+      };
+
+  /// عدد الأصناف في كل مستوى — لشريط المؤشرات.
+  static Map<VarianceLevel, int> summary(Iterable<VarianceLevel> levels) {
+    final out = {for (final l in VarianceLevel.values) l: 0};
+    for (final l in levels) {
+      out[l] = out[l]! + 1;
+    }
+    return out;
+  }
+}
+
+class ActualEntitlement {
+  const ActualEntitlement._();
+
+  /// يبني سطور المقارنة.
+  ///
+  /// [entitled] معرّف الصنف ⇦ المستحق بوحدة الأساس، أيًّا كان مصدره.
+  /// [moves] الحركات المرشَّحة مسبقًا بالمدى والمستودع والوحدة.
+  ///
+  /// **المرتجع يُخصم من المصروف.** حصرُ الاستهلاك في سندات الصرف وحدها — كما
+  /// يفعل أكثر ما يُكتب في هذا الباب — يُظهر وحدةً ردّت نصف ما أخذت وكأنها
+  /// استهلكته، فتُحرم من استحقاقها في الشهر التالي.
+  static List<ActualRow> compute({
+    required Map<String, double> entitled,
+    required List<ConsumptionMove> moves,
+    Map<String, String> names = const {},
+    Map<String, String> units = const {},
+  }) {
+    final issued = <String, double>{};
+    final returned = <String, double>{};
+    for (final m in moves) {
+      if (!m.active) continue;
+      switch (m.type) {
+        case 'OUT':
+          issued.update(m.itemId, (v) => v + m.baseQty, ifAbsent: () => m.baseQty);
+        case 'RETURN_IN':
+          returned.update(m.itemId, (v) => v + m.baseQty, ifAbsent: () => m.baseQty);
+        default:
+          // الوارد والتحويل والرصيد الافتتاحي حركات مستودع لا استهلاك مستفيد.
+          break;
+      }
+    }
+
+    final ids = <String>{...entitled.keys, ...issued.keys, ...returned.keys};
+    final out = [
+      for (final id in ids)
+        ActualRow(
+          itemId: id,
+          itemName: names[id] ?? '',
+          unitName: units[id] ?? '',
+          entitled: _round3(entitled[id] ?? 0),
+          issued: _round3(issued[id] ?? 0),
+          returned: _round3(returned[id] ?? 0),
+        ),
+    ];
+    // الأبعد عن التوازن أولًا: من يقرأ التقرير يبحث عن الخلل لا عن الاتزان.
+    out.sort((a, b) => b.balance.abs().compareTo(a.balance.abs()));
+    return out;
+  }
+
+  /// المستحق من نسب المقرر: المعدل اليومي للفرد × متوسط القوة × عدد الأيام.
+  ///
+  /// المتوسط هنا صحيح — بخلاف خطة الوجبات: المقرر حصة شهرية لا ترتبط بيوم
+  /// بعينه، فتوزيعها على أيام الفترة بمتوسط القوة هو معناها نفسه.
+  ///
+  /// و[personsByDay] تُهمَل أيامها الخالية من التسجيل عمدًا: يومٌ لا تفريدة له
+  /// ليس يومًا بقوة صفر، بل يوم لم يُسجَّل. اعتباره صفرًا يخفض الاستحقاق
+  /// بسبب إهمال إداري.
+  static Map<String, double> fromScale({
+    required List<Entitlement> scales,
+    required Map<String, int> personsByDay,
+    required int days,
+  }) {
+    final recorded = personsByDay.values.where((v) => v > 0).toList();
+    final avg = recorded.isEmpty
+        ? 0
+        : (recorded.reduce((a, b) => a + b) / recorded.length).round();
+    return {
+      for (final s in scales)
+        s.itemId: _round3(
+          EntitlementEngine.compute(entitlement: s, persons: avg, days: days).totalBaseQty,
+        ),
+    };
+  }
+
+  /// إجماليات التقرير.
+  static ({double entitled, double consumed, double balance}) totals(List<ActualRow> rows) {
+    var e = 0.0;
+    var c = 0.0;
+    for (final r in rows) {
+      e += r.entitled;
+      c += r.consumed;
+    }
+    return (entitled: _round3(e), consumed: _round3(c), balance: _round3(e - c));
+  }
+
+  static double _round3(double v) => (v * 1000).round() / 1000;
+}
+
+/// سطر مؤشر الانحراف لصنفٍ على فترة: المعياري والفعلي وحكمهما.
+class VarianceLine {
+  const VarianceLine({
+    required this.itemId,
+    required this.itemName,
+    required this.unitName,
+    required this.standard,
+    required this.actual,
+    required this.level,
+    this.records = 0,
+  });
+
+  final String itemId;
+  final String itemName;
+  final String unitName;
+  final double standard;
+  final double actual;
+  final VarianceLevel level;
+
+  /// عدد السجلات التي جُمعت فيه.
+  final int records;
+
+  double get delta => ((actual - standard) * 1000).round() / 1000;
+  double? get pct => VarianceIndicator.deviationPct(standard: standard, actual: actual);
+}
+
+/// تجميع سجلات الاستهلاك (معياري/فعلي لكل سجل) إلى مؤشرٍ لكل صنف.
+///
+/// **السجل بلا معيار لا يُجمع** ويُعدّ وحده ([VarianceSummary.unjudged]): سجلٌ
+/// كُتب يوم لم تكن خطةٌ ولا مقرر لا يُحكم عليه بأنه «تجاوز»، ولو جُمع مع غيره
+/// لنفخ الفعلي فوق معياره.
+class VarianceSummary {
+  const VarianceSummary({required this.lines, required this.unjudged});
+
+  final List<VarianceLine> lines;
+  final int unjudged;
+
+  Map<VarianceLevel, int> get counts => VarianceIndicator.summary(lines.map((l) => l.level));
+
+  static VarianceSummary of(
+    Iterable<({String itemId, String itemName, String unitName, double standard, double actual})> records, {
+    double tolerance = VarianceIndicator.tolerancePct,
+    double under = VarianceIndicator.underPct,
+  }) {
+    final std = <String, double>{};
+    final act = <String, double>{};
+    final names = <String, String>{};
+    final units = <String, String>{};
+    final n = <String, int>{};
+    var unjudged = 0;
+    for (final r in records) {
+      if (r.standard <= 0) {
+        unjudged++;
+        continue;
+      }
+      std.update(r.itemId, (v) => v + r.standard, ifAbsent: () => r.standard);
+      act.update(r.itemId, (v) => v + r.actual, ifAbsent: () => r.actual);
+      names.putIfAbsent(r.itemId, () => r.itemName);
+      units.putIfAbsent(r.itemId, () => r.unitName);
+      n.update(r.itemId, (v) => v + 1, ifAbsent: () => 1);
+    }
+    final lines = [
+      for (final id in std.keys)
+        VarianceLine(
+          itemId: id,
+          itemName: names[id] ?? '',
+          unitName: units[id] ?? '',
+          standard: (std[id]! * 1000).round() / 1000,
+          actual: (act[id]! * 1000).round() / 1000,
+          level: VarianceIndicator.classify(standard: std[id]!, actual: act[id]!, tolerance: tolerance, under: under),
+          records: n[id] ?? 0,
+        ),
+    ];
+    // الأحمر ثم الأصفر ثم الأخضر، والأبعد انحرافًا أولًا داخل كلٍّ.
+    int rank(VarianceLevel l) => switch (l) {
+          VarianceLevel.overIssued => 0,
+          VarianceLevel.underIssued => 1,
+          VarianceLevel.normal => 2,
+        };
+    lines.sort((a, b) {
+      final r = rank(a.level).compareTo(rank(b.level));
+      return r != 0 ? r : (b.pct ?? 0).abs().compareTo((a.pct ?? 0).abs());
+    });
+    return VarianceSummary(lines: lines, unjudged: unjudged);
+  }
+}
+
+/// أساس القوة في المستحق من نسب المقرر.
+enum StrengthBasis {
+  /// متوسط القوة في الأيام المسجّلة × أيام الفترة — يومٌ بلا تفريدة لا يُعدّ صفرًا.
+  average('متوسط القوة × أيام الفترة'),
+
+  /// مجموع التفريدات اليومية المسجّلة — كسجل حساب المعسكر وتصفية الشهر.
+  recorded('مجموع التفريدات المسجّلة (كسجل المعسكر)');
+
+  const StrengthBasis(this.label);
+
+  final String label;
+
+  /// أيام الأفراد على الفترة.
+  double personDays(Map<String, double> personsByDay, int days) {
+    final recorded = personsByDay.values.where((v) => v > 0).toList();
+    if (recorded.isEmpty) return 0;
+    final sum = recorded.reduce((a, b) => a + b);
+    return switch (this) {
+      StrengthBasis.average => (sum / recorded.length).roundToDouble() * (days <= 0 ? 1 : days),
+      StrengthBasis.recorded => sum,
+    };
+  }
+}
+// ==================== END FILE: lib/domain/entitlement_actual.dart ====================
+
+// ==================== FILE: lib/domain/strength.dart ====================
+/// حساب القوة (التفريدة) — نقل مطابق لمنطق strength-fix.js:
+/// • قوة المعسكر ليوم محدد = سجل «إجمالي المعسكر» لذلك اليوم، وإلا مجموع سجلات وحداته لنفس اليوم.
+/// • قوة الوحدة الفرعية = سجلها لذلك اليوم، وإلا حصتها من إجمالي المعسكر لذلك اليوم، وإلا صفر.
+/// • قوة المطبخ/الفرن = معسكراته المرتبطة (مرة واحدة) + وحداته التي لا يُحسب معسكرها.
+/// لا يُؤخذ أي سجل من يوم آخر، ولا يُجمع المعسكر مع وحداته.
+library;
+
+class StrengthRecord {
+  const StrengthRecord({
+    required this.unitId,
+    required this.date,
+    required this.total,
+    this.campId = '',
+    this.mode = 'detail', // camp | detail
+  });
+
+  final String unitId;
+  final String campId;
+  final String date; // yyyy-MM-dd
+  final double total;
+  final String mode;
+
+  bool get isCampRecord => mode == 'camp' || (unitId.isNotEmpty && unitId == campId);
+}
+
+class UnitNode {
+  const UnitNode({
+    required this.id,
+    this.parentId = '',
+    this.isCamp = false,
+    this.facilityIds = const [],
+    this.name = '',
+  });
+
+  final String id;
+  final String parentId;
+  final bool isCamp;
+
+  /// المنشآت المشترِكة فيها الوحدة — مطبخ وفرن معًا مثلًا.
+  final List<String> facilityIds;
+
+  final String name;
+
+  bool subscribesTo(String facilityId) => facilityIds.contains(facilityId);
+}
+
+/// قوة الوجبات الثلاث لمرفقٍ في يوم — من يحضر الإفطار ليس بالضرورة من يحضر
+/// العشاء (حراسة، دورية، مهمة).
+///
+/// **التفريدة اليومية هي الأصل:** وجبةٌ لم يُدخَل لها عدد تأخذ قوة اليوم كاملة
+/// ([dayTotal])، فلا يتغيّر شيء على من لا يفصّل. والتفصيل يُدخَل على مستوى
+/// المطبخ/الفرن لا الوحدة: هناك يُعرف من حضر الوجبة.
+class MealHeadcount {
+  const MealHeadcount({
+    required this.dayTotal,
+    this.breakfastHeadcount,
+    this.lunchHeadcount,
+    this.dinnerHeadcount,
+    this.others = const {},
+  });
+
+  final double dayTotal;
+  final double? breakfastHeadcount;
+  final double? lunchHeadcount;
+  final double? dinnerHeadcount;
+
+  /// وجباتٌ أخرى أُدخل عددها (السحور وإفطار رمضان) — الوجبة ⇦ العدد.
+  final Map<String, double> others;
+
+  /// قوة الوجبة: المدخَلة إن وُجدت، وإلا قوة اليوم.
+  double forMeal(String mealType) => explicitFor(mealType) ?? dayTotal;
+
+  /// العدد المدخَل صراحةً للوجبة، أو `null`.
+  double? explicitFor(String mealType) => switch (mealType) {
+        'BREAKFAST' => breakfastHeadcount,
+        'LUNCH' => lunchHeadcount,
+        'DINNER' => dinnerHeadcount,
+        _ => others[mealType],
+      };
+
+  bool isExplicit(String mealType) => explicitFor(mealType) != null;
+
+  /// يبني القوة من أعداد الوجبات المحفوظة (الوجبة ⇦ العدد).
+  static MealHeadcount of(double dayTotal, Map<String, double> byMeal) => MealHeadcount(
+        dayTotal: dayTotal,
+        breakfastHeadcount: byMeal['BREAKFAST'],
+        lunchHeadcount: byMeal['LUNCH'],
+        dinnerHeadcount: byMeal['DINNER'],
+        others: {
+          for (final e in byMeal.entries)
+            if (e.key != 'BREAKFAST' && e.key != 'LUNCH' && e.key != 'DINNER') e.key: e.value,
+        },
+      );
+
+  /// تحقّق من عددٍ مدخَل: لا سالب. وما زاد على قوة اليوم يُقبل (ضيوف، إسناد)
+  /// ويُنبَّه إليه في الصرف، لأنه يتجاوز الاستحقاق.
+  static String? validate(double? v) {
+    if (v == null) return null;
+    if (v < 0 || v.isNaN) return 'عدد الأفراد لا يكون سالبًا';
+    return null;
+  }
+}
+
+enum StrengthSource { campRecord, unitsSum, none }
+
+class CampStrength {
+  const CampStrength({required this.total, required this.source, required this.unitsCounted});
+
+  final double total;
+  final StrengthSource source;
+  final int unitsCounted;
+}
+
+class StrengthCalculator {
+  StrengthCalculator({required this.records, required this.units});
+
+  final List<StrengthRecord> records;
+  final List<UnitNode> units;
+
+  /// قوة المعسكر في يوم محدد.
+  CampStrength campStrengthOn(String campId, String date) {
+    if (campId.isEmpty || date.isEmpty) {
+      return const CampStrength(total: 0, source: StrengthSource.none, unitsCounted: 0);
+    }
+    final sameDay = records
+        .where((r) => r.date == date && (r.campId == campId || r.unitId == campId))
+        .toList();
+
+    final campRec = sameDay.where((r) => r.isCampRecord).toList();
+    if (campRec.isNotEmpty) {
+      return CampStrength(
+        total: campRec.first.total,
+        source: StrengthSource.campRecord,
+        unitsCounted: 0,
+      );
+    }
+
+    final details = sameDay.where((r) => !r.isCampRecord).toList();
+    if (details.isEmpty) {
+      return const CampStrength(total: 0, source: StrengthSource.none, unitsCounted: 0);
+    }
+    final total = details.fold<double>(0, (sum, r) => sum + r.total);
+    return CampStrength(
+      total: _round(total),
+      source: StrengthSource.unitsSum,
+      unitsCounted: details.length,
+    );
+  }
+
+  /// قوة وحدة في يوم محدد.
+  double unitStrengthOn(String unitId, String date) {
+    if (unitId.isEmpty || date.isEmpty) return 0;
+
+    final own = records
+        .where((r) => r.unitId == unitId && r.date == date && !r.isCampRecord)
+        .toList();
+    if (own.isNotEmpty) return own.first.total;
+
+    final node = _node(unitId);
+    final isCamp = node != null &&
+        (node.isCamp || node.parentId.isEmpty) &&
+        units.any((u) => u.parentId == unitId);
+    if (isCamp) return campStrengthOn(unitId, date).total;
+
+    // معسكر بلا وحدات تابعة: أي سجل له في ذلك اليوم (strength-fix.js).
+    if (node != null && node.parentId.isEmpty) {
+      final campOnly = records.where((r) => r.unitId == unitId && r.date == date).toList();
+      return campOnly.isEmpty ? 0 : campOnly.first.total;
+    }
+
+    if (node != null && node.parentId.isNotEmpty) {
+      final camp = records
+          .where((r) =>
+              r.date == date &&
+              r.isCampRecord &&
+              (r.unitId == node.parentId || r.campId == node.parentId))
+          .toList();
+      if (camp.isNotEmpty) {
+        final siblings = units.where((u) => u.parentId == node.parentId).toList();
+        // النسبة من آخر قوة معروفة لكل وحدة (للتوزيع فقط)، وإلا بالتساوي
+        final last = siblings.map(_lastKnown).toList();
+        final sum = last.fold<double>(0, (a, b) => a + b);
+        final index = siblings.indexWhere((u) => u.id == unitId);
+        if (index < 0) return 0;
+        final share = sum > 0 ? last[index] / sum : (siblings.isEmpty ? 0 : 1 / siblings.length);
+        return (camp.first.total * share).round().toDouble();
+      }
+    }
+    return 0;
+  }
+
+  /// قوة مطبخ أو فرن في يوم محدد (بلا ازدواج بين المعسكر ووحداته).
+  double facilityStrengthOn(String facilityId, String date) {
+    if (facilityId.isEmpty || date.isEmpty) return 0;
+    final linked = units.where((u) => u.subscribesTo(facilityId)).toList();
+    if (linked.isEmpty) return 0;
+
+    final campIds = linked
+        .where((u) => u.isCamp || u.parentId.isEmpty)
+        .map((u) => u.id)
+        .toSet();
+
+    var total = 0.0;
+    for (final campId in campIds) {
+      total += campStrengthOn(campId, date).total;
+    }
+    for (final u in linked) {
+      if (campIds.contains(u.id)) continue;
+      if (u.parentId.isNotEmpty && campIds.contains(u.parentId)) continue;
+      total += unitStrengthOn(u.id, date);
+    }
+    return _round(total);
+  }
+
+  /// قوة وجبةٍ في مرفق: العدد المدخَل للوجبة إن وُجد، وإلا قوة المرفق ذلك اليوم.
+  MealHeadcount facilityMealsOn(String facilityId, String date, Map<String, double> byMeal) =>
+      MealHeadcount.of(facilityStrengthOn(facilityId, date), byMeal);
+
+  UnitNode? _node(String id) {
+    for (final u in units) {
+      if (u.id == id) return u;
+    }
+    return null;
+  }
+
+  double _lastKnown(UnitNode u) {
+    final history = records.where((r) => r.unitId == u.id && !r.isCampRecord).toList()
+      ..sort((a, b) => b.date.compareTo(a.date));
+    return history.isEmpty ? 0 : history.first.total;
+  }
+
+  static double _round(double v) => (v * 1000).round() / 1000;
+}
+// ==================== END FILE: lib/domain/strength.dart ====================
+
+// ==================== FILE: lib/domain/personnel_status.dart ====================
+/// الحسابات والانتقالات الآلية لحالات أفراد القوة البشرية.
+///
+/// الحالة المؤرَّخة ذات النهاية (إجازة، إذن، مهمة، وكل حالةٍ مضافة) إذا انقضى
+/// تاريخ نهايتها ولم تُسجَّل عودة الفرد **تتحول وحدها** إلى «متجاوز …»
+/// (`overdue:<الحالة>`) من اليوم التالي لنهايتها، فيظهر ذلك في العدّادات
+/// والكشف والتنبيهات دون أن يتذكره أحد. وتسجيل العودة (مواصلة/مباشرة عمل) يعيده
+/// «موجودًا» ويحفظ أيام التأخير. والتغيير اليدوي متاحٌ دائمًا، ومنه اختيار
+/// «متجاوز …» نفسه أو تمديد الإجازة بتاريخ نهايةٍ جديد.
+///
+/// الغياب والفرار مفتوحان بطبيعتهما (لا يُتجاوزان)، و«موجود» لا مدى له.
+///
+/// نقيٌّ بلا Flutter ولا قاعدة: المفاتيح هنا مطابقةٌ لمفاتيح `LinkStatus`
+/// (يحرس ذلك `personnel_status_test`).
+library;
+
+import 'iso_date.dart';
+
+class PersonnelRules {
+  PersonnelRules._();
+
+  static const String present = 'present';
+  static const String absent = 'absent';
+  static const String deserter = 'deserter';
+
+  static const String overduePrefix = 'overdue:';
+
+  static String overdueOf(String status) => '$overduePrefix$status';
+  static bool isOverdue(String status) => status.startsWith(overduePrefix);
+
+  /// الحالة الأصلية لحالة «متجاوز …» (أو الحالة نفسها).
+  static String baseOf(String status) => isOverdue(status) ? status.substring(overduePrefix.length) : status;
+
+  /// حالةٌ تنتهي بانقضاء مدتها فتُتجاوز.
+  static bool expires(String status) =>
+      status.isNotEmpty && status != present && status != absent && status != deserter && !isOverdue(status);
+}
+
+/// انتقالٌ آليٌّ مستحق: الحالة الجديدة وبدايتها، وملاحظة السجل.
+class PersonnelTransition {
+  const PersonnelTransition({required this.status, required this.fromIso, required this.endedIso});
+
+  final String status;
+
+  /// أول يوم في الحالة الجديدة = اليوم التالي لنهاية السابقة.
+  final String fromIso;
+
+  /// تاريخ نهاية الحالة السابقة كما كان مسجَّلًا.
+  final String endedIso;
+}
+
+DateTime _utc(DateTime d) => DateTime.utc(d.year, d.month, d.day);
+
+String _iso(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+/// أيامٌ من [from] إلى [to] شاملةً الطرفين (من 5 إلى 5 = يومٌ واحد)، وصفرٌ إن سبقت النهايةُ البداية.
+int daysInclusive(DateTime from, DateTime to) {
+  final d = _utc(to).difference(_utc(from)).inDays + 1;
+  return d > 0 ? d : 0;
+}
+
+/// الانتقال المستحق اليوم ([today]) لحالةٍ [status] من [fromIso] إلى [toIso]، أو `null`.
+///
+/// يستحق متى كانت الحالة مما ينتهي، ولها نهايةٌ صحيحة، و[today] بعدها.
+PersonnelTransition? dueTransition({required String status, required String toIso, required DateTime today}) {
+  if (!PersonnelRules.expires(status)) return null;
+  final end = parseIsoDay(toIso);
+  if (end == null || !_utc(today).isAfter(_utc(end))) return null;
+  return PersonnelTransition(
+    status: PersonnelRules.overdueOf(status),
+    fromIso: _iso(_utc(end).add(const Duration(days: 1))),
+    endedIso: _iso(end),
+  );
+}
+
+/// أيام الحالة كما تُعرض وتُطبع حتى [today]:
+///
+/// * لها نهاية: المدة المقررة ([storedDays] إن عُدِّلت يدويًّا، وإلا من..إلى).
+/// * مفتوحة (غياب، فرار، متجاوز…، أو بلا نهاية): من بدايتها حتى اليوم — تزيد وحدها كل يوم.
+/// * «موجود» أو بلا بداية: صفر.
+int statusDaysAsOf({
+  required String status,
+  required String fromIso,
+  required String toIso,
+  required int storedDays,
+  required DateTime today,
+}) {
+  if (status.isEmpty || status == PersonnelRules.present) return 0;
+  final from = parseIsoDay(fromIso);
+  if (toIso.isNotEmpty) {
+    if (storedDays > 0) return storedDays;
+    final to = parseIsoDay(toIso);
+    return from == null || to == null ? 0 : daysInclusive(from, to);
+  }
+  return from == null ? storedDays : daysInclusive(from, today);
+}
+
+/// أيام التأخير لحالة «متجاوز …» بدأت في [fromIso]، حتى [today].
+int overdueDays({required String status, required String fromIso, required DateTime today}) {
+  if (!PersonnelRules.isOverdue(status)) return 0;
+  final from = parseIsoDay(fromIso);
+  return from == null ? 0 : daysInclusive(from, today);
+}
+// ==================== END FILE: lib/domain/personnel_status.dart ====================
+
+// ==================== FILE: lib/domain/consumption_standard.dart ====================
+/// معيار الاستهلاك: نسب الاستحقاق من الاستهلاك الفعلي في المطابخ والأفران.
+///
+/// يقرأ سجل الطهي (ما استُهلك فعلًا لكل مرفقٍ ويوم) ويقسمه على **أيام الأفراد**
+/// (قوة المرفق في كل يومٍ سُجّل فيه استهلاك) خلال نافذةٍ يختارها المستخدم: يوم أو
+/// أسبوع أو ١٠ أيام أو ١٥ يومًا أو شهر. فالناتج استهلاك الفرد اليومي الفعلي لكل
+/// صنف، ومنه المقرر الشهري (× ٣٠) الذي يُدمج في «نسب الاستحقاق» أو يُحتسب به الطلب.
+///
+/// **قاعدتان تمنعان تضخيم المتوسط:**
+/// • مرفقٌ وُجد له استهلاك يومَ لا قوة له يُسقط من الحساب (لا يُقسم على صفر ولا يُحسب
+///   كأنه استهلك بلا أفراد) ويُعدّ في [ConsumptionResult.missingStrength].
+/// • أيام الأفراد تُجمع **مرةً لكل مرفقٍ ويوم** لا مرةً لكل سطر استهلاك: وجبةٌ بعشرة
+///   أصناف ليست عشرة أضعاف الأفراد.
+library;
+
+import 'entitlement_groups.dart';
+import 'entitlements.dart';
+
+/// سطر استهلاك — بوحدة أساس الصنف.
+class ConsumptionRecord {
+  const ConsumptionRecord({required this.date, required this.facilityId, required this.itemId, required this.baseQty});
+
+  final String date;
+  final String facilityId;
+  final String itemId;
+  final double baseQty;
+}
+
+class ConsumptionResult {
+  const ConsumptionResult({
+    required this.perPersonDaily,
+    required this.personDays,
+    required this.recordedDays,
+    required this.facilities,
+    required this.missingStrength,
+  });
+
+  /// استهلاك الفرد اليومي لكل صنف بوحدة أساسه.
+  final Map<String, double> perPersonDaily;
+
+  /// مجموع قوة المرافق في أيام الاستهلاك المسجّلة.
+  final double personDays;
+
+  /// عدد الأيام المميّزة التي سُجّل فيها استهلاك.
+  final int recordedDays;
+  final int facilities;
+
+  /// مرفق+يوم له استهلاك بلا قوة — أُسقط من الحساب.
+  final int missingStrength;
+
+  bool get isEmpty => perPersonDaily.isEmpty;
+
+  /// المقرر الشهري للفرد (× ٣٠) بوحدة الأساس.
+  Map<String, double> get monthly => {for (final e in perPersonDaily.entries) e.key: _r6(e.value * 30)};
+
+  /// المقررات بصيغة نسب الاستحقاق، ومجموعاتٌ مقرّرها من الاستهلاك نفسه:
+  /// أعضاء كل مجموعة يُجمعون بوحدتها فيكون استهلاكهم مقرّر المجموعة.
+  ({List<Entitlement> entitlements, EntitlementGroups groups}) asEntitlements(EntitlementGroups groups) {
+    final members = groups.memberIds;
+    final pooled = groups.pool(perPersonDaily);
+    return (
+      entitlements: [
+        for (final e in perPersonDaily.entries)
+          if (!members.contains(e.key) && e.value > 0)
+            Entitlement(itemId: e.key, qtyPerPerson: _r6(e.value * 30), measureFactor: 1),
+      ],
+      groups: EntitlementGroups([
+        for (final g in groups.groups)
+          g.copyWith(monthlyPerPerson: _r6((pooled[g.key] ?? 0) * 30)),
+      ]),
+    );
+  }
+}
+
+class ConsumptionStandard {
+  const ConsumptionStandard._();
+
+  /// يحسب استهلاك الفرد اليومي من [records].
+  ///
+  /// [strengthOf] قوة المرفق في اليوم (صفر ⇒ غير معروفة). [only] يحصر الحساب في مرافق.
+  static ConsumptionResult compute(
+    Iterable<ConsumptionRecord> records, {
+    required double Function(String facilityId, String date) strengthOf,
+    Set<String>? only,
+  }) {
+    final strength = <String, double>{};
+    final qty = <String, double>{};
+    final days = <String>{};
+    final facilities = <String>{};
+    var missing = 0;
+    final seenMissing = <String>{};
+    for (final r in records) {
+      if (r.itemId.isEmpty || r.baseQty <= 0) continue;
+      if (only != null && !only.contains(r.facilityId)) continue;
+      final key = '${r.facilityId}|${r.date}';
+      final s = strength.putIfAbsent(key, () => strengthOf(r.facilityId, r.date));
+      if (s <= 0) {
+        if (seenMissing.add(key)) missing++;
+        continue;
+      }
+      days.add(r.date);
+      facilities.add(r.facilityId);
+      qty.update(r.itemId, (v) => v + r.baseQty, ifAbsent: () => r.baseQty);
+    }
+    final personDays = strength.entries.where((e) => e.value > 0 && !seenMissing.contains(e.key)).fold<double>(0, (s, e) {
+      final f = e.key.substring(0, e.key.indexOf('|'));
+      final d = e.key.substring(e.key.indexOf('|') + 1);
+      return days.contains(d) && facilities.contains(f) ? s + e.value : s;
+    });
+    return ConsumptionResult(
+      perPersonDaily: personDays <= 0 ? const {} : {for (final e in qty.entries) e.key: _r6(e.value / personDays)},
+      personDays: personDays,
+      recordedDays: days.length,
+      facilities: facilities.length,
+      missingStrength: missing,
+    );
+  }
+}
+
+double _r6(double v) => (v * 1000000).round() / 1000000;
+// ==================== END FILE: lib/domain/consumption_standard.dart ====================
+
+// ==================== FILE: lib/domain/variance_tracker.dart ====================
+/// انحراف التفريدة اليومية عن متوسط الشهر.
+///
+/// **الغرض:** حين يُصرف للمعسكر بحسب متوسط القوة، فاليوم الذي قوته أعلى من
+/// المتوسط يكون قد أخذ أقل من حاجته (فله فرق)، واليوم الذي قوته أدنى يكون قد
+/// أخذ أكثر (فعليه فرق). والتراكم يبيّن أي المعسكرات يُظلم بالمتوسط وأيها
+/// يُحابى — وهو ما لا يظهره إجمالي الشهر أبدًا لأنه يُلغي الفروق بجمعها.
+///
+/// **ولا يُحفظ في جدول.** الانحراف مشتقّ من التفريدة والمقرر، وكلاهما محفوظ.
+/// حفظه ثالثًا يعني نسخة تُصبح كاذبة أول ما تُصحَّح تفريدة يوم — وتصحيح
+/// التفريدة يقع كثيرًا.
+library;
+
+import 'camp_ledger.dart';
+
+/// انحراف يوم واحد.
+class VarianceDay {
+  const VarianceDay({
+    required this.date,
+    required this.actual,
+    required this.average,
+    required this.variance,
+    required this.cumulative,
+  });
+
+  /// yyyy-MM-dd
+  final String date;
+
+  /// القوة المسجّلة لهذا اليوم.
+  final double actual;
+
+  /// متوسط الشهر الذي صُرف على أساسه.
+  final int average;
+
+  /// موجب ⇒ له (قوته فوق المتوسط)، سالب ⇒ عليه.
+  final double variance;
+
+  /// المجموع حتى هذا اليوم.
+  final double cumulative;
+
+  bool get isCredit => variance > CampLedgerCalc.epsilon;
+  bool get isDebit => variance < -CampLedgerCalc.epsilon;
+}
+
+class VarianceTracker {
+  const VarianceTracker._();
+
+  /// انحراف يوم: المعدل اليومي للفرد × (القوة الفعلية − المتوسط).
+  static double dailyVariance({
+    required double dailyRatePerPerson,
+    required double actualStrength,
+    required int averageStrength,
+  }) =>
+      CampLedgerCalc.round(dailyRatePerPerson * (actualStrength - averageStrength));
+
+  /// المعدل اليومي للفرد من المقرر الشهري.
+  static double dailyRate({
+    required double monthlyQtyPerPerson,
+    required double measureFactor,
+  }) {
+    final factor = measureFactor <= 0 ? 1.0 : measureFactor;
+    return monthlyQtyPerPerson * factor / 30.0;
+  }
+
+  /// سلسلة الانحراف اليومي مرتّبة بالتاريخ، مع التراكم.
+  ///
+  /// [strengthByDay] التاريخ ⇦ القوة المسجّلة. الأيام غير المسجّلة لا تدخل:
+  /// لا انحراف ليوم لا قوة له.
+  static List<VarianceDay> series({
+    required Map<String, double> strengthByDay,
+    required double monthlyQtyPerPerson,
+    required double measureFactor,
+  }) {
+    final days = strengthByDay.entries.where((e) => e.value > 0).toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    if (days.isEmpty) return const [];
+
+    final avg = CampLedgerCalc.averageStrength(days.map((e) => e.value));
+    final rate = dailyRate(
+      monthlyQtyPerPerson: monthlyQtyPerPerson,
+      measureFactor: measureFactor,
+    );
+
+    final out = <VarianceDay>[];
+    var cumulative = 0.0;
+    for (final e in days) {
+      final v = dailyVariance(
+        dailyRatePerPerson: rate,
+        actualStrength: e.value,
+        averageStrength: avg,
+      );
+      cumulative = CampLedgerCalc.round(cumulative + v);
+      out.add(VarianceDay(
+        date: e.key,
+        actual: e.value,
+        average: avg,
+        variance: v,
+        cumulative: cumulative,
+      ));
+    }
+    return out;
+  }
+
+  /// خلاصة السلسلة: الانحراف الصافي، وأكبر يوم له وأكبر يوم عليه.
+  ///
+  /// الصافي يقارب الصفر دائمًا حين يُحسب المتوسط من الأيام نفسها — فالفائدة
+  /// في **أطراف** السلسلة لا في مجموعها: يومٌ انحرافه كبير يعني قوةً تبدّلت
+  /// فجأةً، وهي إما حركة وحدات أو خطأ تفريدة.
+  static ({double net, VarianceDay? maxCredit, VarianceDay? maxDebit}) summary(
+    List<VarianceDay> series,
+  ) {
+    if (series.isEmpty) return (net: 0, maxCredit: null, maxDebit: null);
+    VarianceDay? up;
+    VarianceDay? down;
+    for (final d in series) {
+      if (up == null || d.variance > up.variance) up = d;
+      if (down == null || d.variance < down.variance) down = d;
+    }
+    return (
+      net: series.last.cumulative,
+      maxCredit: up != null && up.isCredit ? up : null,
+      maxDebit: down != null && down.isDebit ? down : null,
+    );
+  }
+}
+// ==================== END FILE: lib/domain/variance_tracker.dart ====================
+
+// ==================== FILE: lib/data/repos/ration_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../../domain/entitlement_groups.dart';
+import '../../domain/entitlements.dart' as ent;
+import '../../domain/official_rations.dart';
+import '../../domain/ration_order.dart';
+import '../../domain/maker_checker.dart';
+import '../db/app_database.dart';
+import 'audit_repo.dart';
+import 'catalog_repo.dart' show unitsOfItem;
+import 'daily_repo.dart';
+import 'entitlement_account_repo.dart';
+import 'meal_dispatch_repo.dart';
+import 'movements_repo.dart';
+
+/// سطر طلبية كما تُدخله الشاشة.
+class RationLineInput {
+  const RationLineInput({
+    required this.itemId,
+    required this.itemCode,
+    required this.itemName,
+    required this.unitName,
+    required this.factor,
+    required this.requestedQty,
+    this.approvedQty = 0,
+    this.notes = '',
+  });
+
+  final String itemId;
+  final String itemCode;
+  final String itemName;
+  final String unitName;
+  final double factor;
+  final double requestedQty;
+  final double approvedQty;
+  final String notes;
+
+  RationLineDraft get draft =>
+      RationLineDraft(itemId: itemId, requestedQty: requestedQty, approvedQty: approvedQty);
+}
+
+/// طلبية مع سطورها — ما تعرضه الشاشة وما تطبعه.
+class RationOrderFull {
+  const RationOrderFull({required this.order, required this.lines});
+
+  final RationOrder order;
+  final List<RationOrderLine> lines;
+
+  double get totalRequested => lines.fold(0, (s, l) => s + l.requestedQty);
+  double get totalApproved => lines.fold(0, (s, l) => s + l.approvedQty);
+}
+
+class RationResult {
+  const RationResult({required this.ok, this.error = '', this.refNo = ''});
+
+  final bool ok;
+  final String error;
+  final String refNo;
+}
+
+/// طلبيات الإعاشة: الطلب والاعتماد والربط بالمستند المنفِّذ.
+///
+/// **الطلبية لا تحرّك المخزون.** هي طلبٌ وإذنٌ به، لا حركة. ومن يحرّك الرصيد
+/// مستندٌ مستقل له فحوصه وتجميده وسجله:
+///
+/// * **مخزن فرعي** ← سند تحويل من المخزن الرئيسي، يُنشئه أمين المخزن من شاشة
+///   التحويل بخيار «سحب من طلبية» بعد أن يأذن ركن الإمداد.
+/// * **المخزن الرئيسي** ← سند توريد يأتي بالإعاشة من خارج الفرقة، تُطابَق به
+///   الطلبية لاحقًا.
+///
+/// وكان الاستلام قبلُ يولّد سند استلام في المستودع الطالب بلا أن يُنقص أحدًا،
+/// فيزيد مخزون النظام من العدم كلما حُوِّلت بضاعةٌ بين مستودعين. فصار التنفيذ
+/// **ربطًا** بمستندٍ قائم عبر [fulfill]، لا توليدًا لحركة.
+class RationRepo {
+  RationRepo(this.db);
+
+  final AppDatabase db;
+
+  // ───────────────────────── الحساب من المعيار الرسمي
+
+  /// سطور طلبيةٍ من معيار الاستحقاق الرسمي لقوةٍ ودورة، بأصناف الجهة المربوطة
+  /// بمكوّناته (`standardRationMap`) — بوحدة العبوة متى كان للصنف وحدةٌ بسعتها.
+  /// لا يكتب شيئًا: الشاشة تملأ بها الطلبية فتُراجَع وتُحفظ كأي طلبية.
+  Future<OfficialOrderPlan> planFromStandard({
+    required RationStandard standard,
+    required RationPlanConfig config,
+    required int headcount,
+    required int days,
+  }) async {
+    final map = await MealDispatchRepo(db).standardMap();
+    final items = {for (final i in await db.select(db.items).get()) i.id: i};
+    return OfficialOrderPlanner.plan(
+      standard: standard,
+      config: config,
+      headcount: headcount,
+      days: days,
+      map: map,
+      unitsOf: (id) {
+        final it = items[id];
+        if (it == null) return const [];
+        return [for (final u in unitsOfItem(it)) (name: u.name, factor: u.factor, isBase: u.isBase)];
+      },
+    );
+  }
+
+  /// سطور طلبيةٍ من **نسب الاستحقاق المحفوظة** (الافتراضية)، أو من **معيار الاستهلاك**
+  /// ([consumption]) لقوةٍ ودورة. مجموعات الاستحقاق تُوزَّع على أصنافها برصيد
+  /// [stock] (رصيد المستودع المورِّد)، ويُذكر نقصها في [OfficialOrderPlan.shortages].
+  Future<OfficialOrderPlan> planFromRates({
+    required bool consumption,
+    int windowDays = 30,
+    required int headcount,
+    required int days,
+    Map<String, double>? stock,
+  }) async {
+    final groups = await DailyRepo(db).entitlementGroups();
+    final items = {for (final i in await db.select(db.items).get()) i.id: i};
+    var ents = <ent.Entitlement>[];
+    var g = groups;
+    if (consumption) {
+      final r = (await EntitlementAccountRepo(db).consumption(days: windowDays)).asEntitlements(groups);
+      ents = r.entitlements;
+      g = r.groups;
+    } else {
+      ents = [
+        for (final e in await DailyRepo(db).entitlements())
+          ent.Entitlement(
+            itemId: e.itemId,
+            qtyPerPerson: e.qtyPerPerson,
+            measureUnitName: e.measureUnitName,
+            measureFactor: e.measureFactor,
+          ),
+      ];
+    }
+    final fill = EntitlementFill.compute(
+      entitlements: ents,
+      groups: g,
+      strength: headcount.toDouble(),
+      days: days,
+      stock: stock,
+      exists: items.containsKey,
+    );
+    final lines = <OfficialOrderLine>[];
+    for (final l in fill.lines) {
+      final it = items[l.itemId]!;
+      final unit = l.unitName.isNotEmpty ? l.unitName : it.baseUnit;
+      final factor = unitsOfItem(it).where((u) => u.name == unit).firstOrNull?.factor ?? 1;
+      lines.add(OfficialOrderLine(
+        itemId: l.itemId,
+        specs: const [],
+        qty: (l.qty * 1000).round() / 1000,
+        unitName: unit,
+        baseQty: (l.qty * factor * 1000).round() / 1000,
+        exactPacks: 0,
+        carry: 0,
+        packLabel: '',
+        inPacks: false,
+      ));
+    }
+    return OfficialOrderPlan(lines: lines, unlinked: const [], shortages: fill.shortages);
+  }
+
+  // ───────────────────────── دليل الجهات
+
+  Future<List<SupplyAuthority>> authorities({bool onlyActive = false}) async {
+    final q = db.select(db.supplyAuthorities);
+    if (onlyActive) q.where((t) => t.active.equals(true));
+    final rows = await q.get();
+    rows.sort((a, b) => a.name.compareTo(b.name));
+    return rows;
+  }
+
+  Future<RationResult> saveAuthority({
+    String? id,
+    required String name,
+    String title = '',
+    String notes = '',
+    bool active = true,
+    String actor = '',
+  }) async {
+    if (name.trim().isEmpty) {
+      return const RationResult(ok: false, error: '✖ اسم الجهة مطلوب');
+    }
+    final all = await authorities();
+    if (all.any((a) => a.id != id && a.name.trim() == name.trim())) {
+      return const RationResult(ok: false, error: '✖ توجد جهة بهذا الاسم');
+    }
+    final newId = id ?? Ids.next('auth');
+    await db
+        .into(db.supplyAuthorities)
+        .insertOnConflictUpdate(SupplyAuthoritiesCompanion.insert(
+          id: newId,
+          name: name.trim(),
+          title: Value(title.trim()),
+          notes: Value(notes.trim()),
+          active: Value(active),
+        ));
+    await AuditRepo(db).log(
+      action: id == null ? 'authority.create' : 'authority.update',
+      entityType: 'جهة إمداد',
+      summary: '${id == null ? 'إضافة' : 'تعديل'} الجهة ${name.trim()}',
+      details: {'authorityId': newId},
+      actorEmail: actor,
+    );
+    return RationResult(ok: true, refNo: newId);
+  }
+
+  /// الجهة لا تُحذف إن عُلّقت بها طلبية: حذفها يترك طلبيةً بلا مَن طُلب منه.
+  Future<RationResult> deleteAuthority(String id, {String actor = ''}) async {
+    final used = await (db.select(db.rationOrders)
+          ..where((t) => t.authorityId.equals(id))
+          ..limit(1))
+        .get();
+    if (used.isNotEmpty) {
+      return const RationResult(
+        ok: false,
+        error: '✖ لا تُحذف جهة عليها طلبيات — عطّلها بدل حذفها',
+      );
+    }
+    await (db.delete(db.supplyAuthorities)..where((t) => t.id.equals(id))).go();
+    await AuditRepo(db).log(
+      action: 'authority.delete',
+      entityType: 'جهة إمداد',
+      summary: 'حذف جهة إمداد',
+      details: {'authorityId': id},
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+    return const RationResult(ok: true);
+  }
+
+  // ───────────────────────── قراءة
+
+  /// اسم المخزن الرئيسي، أو فراغ إن لم يُعيَّن.
+  Future<String> mainWarehouseName() async {
+    final rows = await (db.select(db.warehouses)
+          ..where((t) => t.isMain.equals(true))
+          ..limit(1))
+        .get();
+    return rows.isEmpty ? '' : rows.first.name;
+  }
+
+  /// الطلبيات المعتمدة الجاهزة للتحويل من [warehouse] — ما يسحبه أمين المخزن.
+  Future<List<RationOrderFull>> readyForTransfer(String warehouse) async {
+    if (warehouse.trim().isEmpty) return const [];
+    final rows = await (db.select(db.rationOrders)
+          ..where((t) =>
+              t.orderKind.equals(RationKind.branch) &
+              t.status.equals(RationStatus.approved) &
+              t.supplyingWarehouse.equals(warehouse.trim()))
+          ..orderBy([(t) => OrderingTerm.desc(t.createdAt)]))
+        .get();
+    return [
+      for (final o in rows) RationOrderFull(order: o, lines: await lines(o.id)),
+    ];
+  }
+
+  /// طلبيات المخزن الرئيسي المعتمدة التي تنتظر مطابقةً بسند توريد.
+  Future<List<RationOrder>> awaitingReceiptMatch() =>
+      (db.select(db.rationOrders)
+            ..where((t) =>
+                t.orderKind.equals(RationKind.main) &
+                t.status.equals(RationStatus.approved))
+            ..orderBy([(t) => OrderingTerm.desc(t.createdAt)]))
+          .get();
+
+  Future<List<RationOrder>> orders({
+    String status = '',
+    List<String>? scope,
+  }) async {
+    final q = db.select(db.rationOrders);
+    if (status.isNotEmpty) q.where((t) => t.status.equals(status));
+    if (scope != null) {
+      // الفرع يرى ما طلبه وما طُلب منه: طرفا الطلبية كلاهما صاحب شأن.
+      q.where((t) =>
+          t.requestingWarehouse.isIn(scope) | t.supplyingWarehouse.isIn(scope));
+    }
+    q.orderBy([(t) => OrderingTerm.desc(t.createdAt)]);
+    return q.get();
+  }
+
+  Future<RationOrderFull?> byId(String id) async {
+    final rows = await (db.select(db.rationOrders)..where((t) => t.id.equals(id))).get();
+    if (rows.isEmpty) return null;
+    return RationOrderFull(order: rows.first, lines: await lines(id));
+  }
+
+  Future<List<RationOrderLine>> lines(String orderId) =>
+      (db.select(db.rationOrderLines)..where((t) => t.orderId.equals(orderId))).get();
+
+  /// عدد الطلبيات التي تنتظر إجراءً — تُعرض في لوحة المدير.
+  Future<int> openCount({List<String>? scope}) async {
+    final rows = await orders(scope: scope);
+    return rows.where((o) => RationStatus.open.contains(o.status)).length;
+  }
+
+  // ───────────────────────── كتابة
+
+  /// حفظ مسودة أو تعديلها. السطور تُستبدل كاملةً — الطلبية وحدة واحدة لا
+  /// سطور مستقلة، ودمج التعديل سطرًا سطرًا يترك سطورًا يتيمة عند الحذف.
+  Future<RationResult> save({
+    String? id,
+    required String requestingWarehouse,
+    String supplyingWarehouse = '',
+    required String date,
+    required List<RationLineInput> lines,
+    String kind = RationKind.branch,
+    String authorityId = '',
+    String authorityName = '',
+    String requiredDate = '',
+    String priority = RationPriority.normal,
+    String notes = '',
+    String actor = '',
+  }) async {
+    final main = await mainWarehouseName();
+    // المخزن الفرعي يطلب من الرئيسي دائمًا، فيُملأ عنه بدل أن يُترك لاختياره.
+    final supplying = RationKind.isMain(kind)
+        ? ''
+        : (supplyingWarehouse.trim().isEmpty ? main : supplyingWarehouse.trim());
+    final routeError = RationRules.validateRouting(
+      kind: kind,
+      requesting: requestingWarehouse,
+      supplying: supplying,
+      authorityId: authorityId,
+      mainWarehouse: main,
+    );
+    if (routeError != null) {
+      return RationResult(ok: false, error: '✖ $routeError');
+    }
+
+    final dateError = RationRules.validateRequiredDate(date, requiredDate);
+    if (dateError != null) return RationResult(ok: false, error: '✖ $dateError');
+
+    final lineError = RationRules.validateLines([for (final l in lines) l.draft]);
+    if (lineError != null) return RationResult(ok: false, error: '✖ $lineError');
+
+    if (id != null) {
+      final existing = await byId(id);
+      if (existing == null) return const RationResult(ok: false, error: '✖ الطلبية غير موجودة');
+      if (!RationRules.canEdit(existing.order.status)) {
+        return RationResult(
+          ok: false,
+          error: '✖ لا تُعدَّل طلبية ${RationStatus.label(existing.order.status)}',
+        );
+      }
+    }
+
+    final orderId = id ?? Ids.next('rq');
+    final ref = id == null
+        ? await MovementsRepo(db).nextRef('ration_orders', 'ط-')
+        : (await byId(orderId))!.order.refNo;
+
+    await db.transaction(() async {
+      await db.into(db.rationOrders).insertOnConflictUpdate(RationOrdersCompanion.insert(
+            id: orderId,
+            refNo: Value(ref),
+            requestingWarehouse: Value(requestingWarehouse),
+            supplyingWarehouse: Value(supplying),
+            orderKind: Value(kind),
+            authorityId: Value(RationKind.isMain(kind) ? authorityId : ''),
+            authorityName: Value(RationKind.isMain(kind) ? authorityName : ''),
+            date: Value(date),
+            requiredDate: Value(requiredDate),
+            status: const Value(RationStatus.draft),
+            priority: Value(priority),
+            notes: Value(notes),
+            createdBy: Value(actor),
+            updatedAt: Value(id == null ? null : DateTime.now()),
+          ));
+      await (db.delete(db.rationOrderLines)..where((t) => t.orderId.equals(orderId))).go();
+      for (final l in lines) {
+        await db.into(db.rationOrderLines).insert(RationOrderLinesCompanion.insert(
+              id: Ids.next('rql'),
+              orderId: orderId,
+              itemId: Value(l.itemId),
+              itemCode: Value(l.itemCode),
+              itemName: Value(l.itemName),
+              unitName: Value(l.unitName),
+              factor: Value(l.factor),
+              requestedQty: Value(l.requestedQty),
+              approvedQty: Value(l.approvedQty),
+              notes: Value(l.notes),
+            ));
+      }
+    });
+
+    await AuditRepo(db).log(
+      action: id == null ? 'ration.create' : 'ration.update',
+      entityType: 'طلبية إعاشة',
+      summary: '${id == null ? 'إنشاء' : 'تعديل'} الطلبية $ref',
+      details: {'orderId': orderId, 'lines': lines.length},
+      actorEmail: actor,
+    );
+    return RationResult(ok: true, refNo: ref);
+  }
+
+  Future<RationResult> submit(String id, {String actor = ''}) =>
+      _transition(id, 'submit', actor: actor, summary: 'إرسال');
+
+  /// الاعتماد قد يقلّص الكميات: [approved] تربط معرّف السطر بالكمية المعتمدة،
+  /// وما لم يُذكر فيها يُعتمد بكامل المطلوب.
+  Future<RationResult> approve(
+    String id, {
+    Map<String, double> approved = const {},
+    String actor = '',
+    bool exempt = false,
+  }) async {
+    final full = await byId(id);
+    if (full == null) return const RationResult(ok: false, error: '✖ الطلبية غير موجودة');
+    // فصل المهام: من رفع الطلبية لا يعتمدها ([exempt] = مدير أو مالك).
+    final self = MakerChecker.violation(
+        createdBy: full.order.createdBy, actor: actor, exempt: exempt, doc: 'الطلبية ${full.order.refNo}');
+    if (self != null) return RationResult(ok: false, error: '✖ $self');
+    if (!RationRules.canApprove(full.order.status)) {
+      return RationResult(
+        ok: false,
+        error: '✖ لا تُعتمد طلبية ${RationStatus.label(full.order.status)}',
+      );
+    }
+
+    final drafts = [
+      for (final l in full.lines)
+        RationLineDraft(
+          itemId: l.itemId,
+          requestedQty: l.requestedQty,
+          approvedQty: approved[l.id] ?? l.requestedQty,
+        ),
+    ];
+    final error = RationRules.validateApproved(drafts);
+    if (error != null) return RationResult(ok: false, error: '✖ $error');
+
+    await db.transaction(() async {
+      for (final l in full.lines) {
+        await (db.update(db.rationOrderLines)..where((t) => t.id.equals(l.id)))
+            .write(RationOrderLinesCompanion(
+          approvedQty: Value(approved[l.id] ?? l.requestedQty),
+        ));
+      }
+      await (db.update(db.rationOrders)..where((t) => t.id.equals(id))).write(
+        RationOrdersCompanion(
+          status: const Value(RationStatus.approved),
+          approvedBy: Value(actor),
+          updatedAt: Value(DateTime.now()),
+        ),
+      );
+    });
+    await AuditRepo(db).log(
+      action: 'ration.approve',
+      entityType: 'طلبية إعاشة',
+      summary: 'اعتماد الطلبية ${full.order.refNo}',
+      details: {'orderId': id},
+      actorEmail: actor,
+    );
+    return RationResult(ok: true, refNo: full.order.refNo);
+  }
+
+  /// تنفيذ الطلبية: **ربطها بمستندٍ قائم، لا توليدُ حركة**.
+  ///
+  /// كان هذا `receive` فيُنشئ سند استلام في المستودع الطالب بلا أن يُنقص
+  /// المورِّد شيئًا — فيزيد مخزون النظام من العدم كلما حُوِّلت بضاعة بين
+  /// مستودعين، ويبقى الصنف في رصيد الاثنين معًا.
+  ///
+  /// أما الآن فالحركة يصنعها مستندها: سندُ تحويلٍ يخرج من الرئيسي ويدخل
+  /// الفرعي، أو سندُ توريدٍ يأتي من خارج الفرقة. وهنا تُربط الطلبية بمرجعه
+  /// فيُعرف ما وصل مما طُلب.
+  Future<RationResult> fulfill(
+    String id, {
+    required String ref,
+    required String kind,
+    String date = '',
+    String actor = '',
+  }) async {
+    final full = await byId(id);
+    if (full == null) {
+      return const RationResult(ok: false, error: '✖ الطلبية غير موجودة');
+    }
+    if (!RationRules.canFulfill(full.order.status)) {
+      return RationResult(
+        ok: false,
+        error: '✖ لا تُنفَّذ طلبية ${RationStatus.label(full.order.status)} — '
+            'تُعتمد أولًا',
+      );
+    }
+    if (ref.trim().isEmpty) {
+      return const RationResult(ok: false, error: '✖ مرجع المستند مطلوب');
+    }
+    final approved = full.lines.where((l) => l.approvedQty > 0).toList();
+    if (approved.isEmpty) {
+      return const RationResult(
+          ok: false, error: '✖ لا سطر معتمَد بكمية — راجع الاعتماد');
+    }
+
+    final stamp = date.trim().isEmpty
+        ? DateTime.now().toIso8601String().substring(0, 10)
+        : date.trim();
+    await db.transaction(() async {
+      for (final l in full.lines) {
+        await (db.update(db.rationOrderLines)..where((t) => t.id.equals(l.id)))
+            .write(RationOrderLinesCompanion(receivedQty: Value(l.approvedQty)));
+      }
+      await (db.update(db.rationOrders)..where((t) => t.id.equals(id))).write(
+        RationOrdersCompanion(
+          status: const Value(RationStatus.received),
+          receivedBy: Value(actor),
+          fulfillRef: Value(ref.trim()),
+          fulfillKind: Value(kind),
+          fulfillDate: Value(stamp),
+          updatedAt: Value(DateTime.now()),
+        ),
+      );
+    });
+    await AuditRepo(db).log(
+      action: 'ration.fulfill',
+      entityType: 'طلبية إعاشة',
+      summary: 'تنفيذ الطلبية ${full.order.refNo} بـ'
+          '${RationFulfillKind.label(kind)} ${ref.trim()}',
+      details: {
+        'orderId': id,
+        'ref': ref.trim(),
+        'kind': kind,
+        'lines': approved.length,
+      },
+      actorEmail: actor,
+    );
+    return RationResult(ok: true, refNo: full.order.refNo);
+  }
+
+  /// ربط طلبية مخزن فرعي بسند التحويل الذي نفّذها.
+  Future<RationResult> linkTransfer(
+    String id, {
+    required String transferRef,
+    String date = '',
+    String actor = '',
+  }) =>
+      fulfill(id,
+          ref: transferRef,
+          kind: RationFulfillKind.transfer,
+          date: date,
+          actor: actor);
+
+  /// مطابقة طلبية المخزن الرئيسي بسند التوريد الذي جاء بالإعاشة.
+  Future<RationResult> matchReceipt(
+    String id, {
+    required String receiptRef,
+    String date = '',
+    String actor = '',
+  }) =>
+      fulfill(id,
+          ref: receiptRef,
+          kind: RationFulfillKind.receipt,
+          date: date,
+          actor: actor);
+
+  Future<RationResult> reject(String id, {required String reason, String actor = ''}) async {
+    final error = RationRules.validateRejectReason(reason);
+    if (error != null) return RationResult(ok: false, error: '✖ $error');
+    return _transition(
+      id,
+      'reject',
+      actor: actor,
+      summary: 'رفض',
+      extra: RationOrdersCompanion(rejectReason: Value(reason.trim())),
+      risk: AuditRepo.riskHigh,
+    );
+  }
+
+  Future<RationResult> delete(String id, {String actor = ''}) async {
+    final full = await byId(id);
+    if (full == null) return const RationResult(ok: false, error: '✖ الطلبية غير موجودة');
+    if (!RationRules.canDelete(full.order.status)) {
+      return RationResult(
+        ok: false,
+        error: '✖ لا تُحذف طلبية ${RationStatus.label(full.order.status)} — '
+            'أثرها المخزني قائم',
+      );
+    }
+    await db.transaction(() async {
+      await (db.delete(db.rationOrderLines)..where((t) => t.orderId.equals(id))).go();
+      await (db.delete(db.rationOrders)..where((t) => t.id.equals(id))).go();
+    });
+    await AuditRepo(db).log(
+      action: 'ration.delete',
+      entityType: 'طلبية إعاشة',
+      summary: 'حذف الطلبية ${full.order.refNo}',
+      details: {'orderId': id},
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+    return RationResult(ok: true, refNo: full.order.refNo);
+  }
+
+  /// انتقال حالة تحكمه [RationRules.next] — لا حالة تُكتب إلا بإذنه.
+  Future<RationResult> _transition(
+    String id,
+    String action, {
+    required String actor,
+    required String summary,
+    RationOrdersCompanion? extra,
+    String risk = AuditRepo.riskNormal,
+  }) async {
+    final full = await byId(id);
+    if (full == null) return const RationResult(ok: false, error: '✖ الطلبية غير موجودة');
+    final next = RationRules.next(full.order.status, action);
+    if (next == null) {
+      return RationResult(
+        ok: false,
+        error: '✖ لا يصحّ هذا الإجراء على طلبية ${RationStatus.label(full.order.status)}',
+      );
+    }
+    await (db.update(db.rationOrders)..where((t) => t.id.equals(id))).write(
+      (extra ?? const RationOrdersCompanion()).copyWith(
+        status: Value(next),
+        updatedAt: Value(DateTime.now()),
+      ),
+    );
+    await AuditRepo(db).log(
+      action: 'ration.$action',
+      entityType: 'طلبية إعاشة',
+      summary: '$summary الطلبية ${full.order.refNo}',
+      details: {'orderId': id, 'to': next},
+      risk: risk,
+      actorEmail: actor,
+    );
+    return RationResult(ok: true, refNo: full.order.refNo);
+  }
+}
+// ==================== END FILE: lib/data/repos/ration_repo.dart ====================
+
+// ==================== FILE: lib/data/repos/entitlement_account_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../domain/consumption_standard.dart';
+import '../../domain/entitlement_actual.dart';
+import '../../domain/entitlement_scope.dart';
+import '../../domain/meal_plan.dart';
+import '../db/app_database.dart';
+import 'catalog_repo.dart';
+import 'daily_repo.dart';
+import 'meal_plan_repo.dart';
+
+/// حساب الاستحقاق الفعلي لنطاق — نتيجةٌ جاهزة للعرض.
+class ActualAccount {
+  const ActualAccount({
+    required this.scope,
+    required this.rows,
+    required this.personsByDay,
+    required this.days,
+    required this.personDays,
+  });
+
+  final ResolvedScope scope;
+
+  /// صنفًا صنفًا، والأعضاء في مجموعاتهم بوحدتها.
+  final List<ActualRow> rows;
+  final Map<String, double> personsByDay;
+  final int days;
+
+  /// أيام الأفراد التي حُسب عليها المستحق من المقرر.
+  final double personDays;
+
+  int get recordedDays => personsByDay.values.where((v) => v > 0).length;
+
+  double get averageStrength {
+    final r = personsByDay.values.where((v) => v > 0).toList();
+    return r.isEmpty ? 0 : (r.reduce((a, b) => a + b) / r.length).roundToDouble();
+  }
+}
+
+/// مدخلات النطاق والحركات والقوة — مصدرٌ واحد لسجل المعسكر والاستحقاق الفعلي.
+class EntitlementAccountRepo {
+  EntitlementAccountRepo(this.db);
+
+  final AppDatabase db;
+
+  Future<({List<ScopeUnit> units, List<ScopeWarehouse> warehouses})> scopeInputs() async {
+    final catalog = CatalogRepo(db);
+    final units = await catalog.unitsUnsorted();
+    final whs = await db.select(db.warehouses).get();
+    return (
+      units: [
+        for (final u in units)
+          ScopeUnit(id: u.id, name: u.name, parentId: u.parentId, facilityIds: facilityIdsOf(u)),
+      ],
+      warehouses: [
+        for (final w in whs)
+          ScopeWarehouse(name: w.name, isMain: w.isMain, feedsAll: w.feedsAllCamps, campIds: catalog.campsOf(w)),
+      ],
+    );
+  }
+
+  /// حركات المدى: الصرف والتحويل والمرتجع من الوحدات، بحالاتها (النطاق يُسقط غير النشط).
+  ///
+  /// [scope] نطاق مستودعات المستخدم (`null` ⇒ الكل): سطرٌ لا يمسّ مستودعًا من نطاقه لا يُقرأ.
+  Future<List<ScopeMove>> moves(DateSpan span, {List<String>? scope}) async {
+    bool visible(String a, [String b = '']) => scope == null || scope.contains(a) || (b.isNotEmpty && scope.contains(b));
+    final issues = await (db.select(db.issues)..where((t) => t.date.isBetweenValues(span.start, span.end))).get();
+    final transfers = await (db.select(db.transfers)..where((t) => t.date.isBetweenValues(span.start, span.end))).get();
+    final returns = await (db.select(db.returns)
+          ..where((t) => t.date.isBetweenValues(span.start, span.end) & t.type.equals('FROM_UNIT')))
+        .get();
+    return [
+      for (final r in issues)
+        if (visible(r.warehouse))
+          ScopeMove(
+            kind: ScopeMoveKind.issue,
+            itemId: r.itemId,
+            baseQty: r.baseQty,
+            date: r.date,
+            status: r.status,
+            warehouse: r.warehouse,
+            unitId: r.beneficiaryUnitId.isNotEmpty ? r.beneficiaryUnitId : r.unitId,
+            facilityId: r.facilityId,
+          ),
+      for (final r in transfers)
+        if (visible(r.warehouse, r.destWarehouse))
+          ScopeMove(
+            kind: ScopeMoveKind.transfer,
+            itemId: r.itemId,
+            baseQty: r.baseQty,
+            date: r.date,
+            status: r.status,
+            warehouse: r.warehouse,
+            destWarehouse: r.destWarehouse,
+            campId: r.campId,
+          ),
+      for (final r in returns)
+        if (visible(r.warehouse))
+          ScopeMove(
+            kind: ScopeMoveKind.returnIn,
+            itemId: r.itemId,
+            baseQty: r.baseQty,
+            date: r.date,
+            status: r.status,
+            warehouse: r.warehouse,
+            unitId: r.beneficiaryUnitId,
+            party: r.party,
+          ),
+    ];
+  }
+
+  Future<List<ScopeStrength>> strengths(DateSpan span) async {
+    final rows = await (db.select(db.strengths)
+          ..where((t) => t.strengthDate.isBetweenValues(span.start, span.end)))
+        .get();
+    return [
+      for (final s in rows)
+        ScopeStrength(date: s.strengthDate, unitId: s.unitId, campId: s.campId, campMode: s.mode == 'camp', total: s.total),
+    ];
+  }
+
+  /// معيار الاستهلاك: استهلاك الفرد اليومي الفعلي من سجل المطابخ والأفران في آخر
+  /// [days] يومًا حتى [end] (اليوم افتراضيًّا)، بقوة كل مرفقٍ في يوم استهلاكه.
+  Future<ConsumptionResult> consumption({required int days, String end = '', String facilityId = ''}) async {
+    final last = DateTime.tryParse(end) ?? DateTime.now();
+    final first = DateTime(last.year, last.month, last.day - (days <= 0 ? 0 : days - 1));
+    String ymd(DateTime d) =>
+        '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    final daily = DailyRepo(db);
+    final logs = await daily.kitchenLogsBetween(ymd(first), ymd(last), facilityId: facilityId);
+    final calc = await daily.calculator();
+    return ConsumptionStandard.compute(
+      [for (final l in logs) ConsumptionRecord(date: l.date, facilityId: l.facilityId, itemId: l.itemId, baseQty: l.baseQty)],
+      strengthOf: calc.facilityStrengthOn,
+    );
+  }
+
+  /// المستحق مقابل الواصل لنطاق على مدى.
+  ///
+  /// المستحق من نسب المقرر (بأساس [basis]) أو من خطة وجبات بقوة النطاق نفسه؛ والواصل
+  /// من [EntitlementScopes.flows]. وأعضاء مجموعات الاستحقاق يُجمعون في مجموعتهم.
+  Future<ActualAccount> actual({
+    required ScopeKind kind,
+    String id = '',
+    required DateSpan span,
+    String source = EntitlementSource.scale,
+    String planId = '',
+    StrengthBasis basis = StrengthBasis.average,
+    List<String>? scope,
+  }) async {
+    final inputs = await scopeInputs();
+    final resolved = EntitlementScopes.resolve(kind, id, units: inputs.units, warehouses: inputs.warehouses);
+    final persons = EntitlementScopes.personsByDay(resolved, await strengths(span), units: inputs.units);
+    final daily = DailyRepo(db);
+    final groups = await daily.entitlementGroups();
+    final items = await CatalogRepo(db).items();
+    final personDays = basis.personDays(persons, span.days);
+
+    var entitled = <String, double>{};
+    if (source == EntitlementSource.plan) {
+      final full = planId.isEmpty ? null : await MealPlanRepo(db).byId(planId);
+      if (full != null) {
+        final reqs = MealPlanCalc.requirements(
+          entries: full.domainEntries,
+          personsByDay: {for (final e in persons.entries) e.key: e.value.round()},
+          within: span,
+        );
+        entitled = groups.pool({for (final r in reqs) r.itemId: r.baseQty});
+      }
+    } else {
+      final members = groups.memberIds;
+      for (final e in await daily.entitlements()) {
+        if (e.qtyPerPerson <= 0 || members.contains(e.itemId)) continue;
+        final f = e.measureFactor <= 0 ? 1.0 : e.measureFactor;
+        entitled[e.itemId] = e.qtyPerPerson * f / 30.0 * personDays;
+      }
+      for (final g in groups.groups) {
+        if (g.monthlyPerPerson > 0) entitled[g.key] = g.dailyRate * personDays;
+      }
+    }
+
+    final flows = EntitlementScopes.flows(resolved, await moves(span, scope: scope));
+    Map<String, double> field(double Function(ScopeFlow f) pick) =>
+        groups.pool({for (final e in flows.entries) e.key: pick(e.value)});
+    final issued = field((f) => f.issuedDirect);
+    final transferred = field((f) => f.transferredIn);
+    final returned = field((f) => f.returned);
+    final internal = field((f) => f.internalIssued);
+
+    final byId = {for (final i in items) i.id: i};
+    final keys = <String>{...entitled.keys, ...issued.keys, ...transferred.keys, ...returned.keys, ...internal.keys};
+    // الصنف بوحدة تقاريره الافتراضية (الحساب بالأساس ثم يُقسم على معاملها)،
+    // والمجموعة بوحدتها.
+    ({double factor, String unit}) unitOf(String k) {
+      final g = groups.byKey(k);
+      if (g != null) return (factor: 1.0, unit: g.unitName);
+      final it = byId[k];
+      return it == null ? (factor: 1.0, unit: '') : reportUnitOf(it);
+    }
+
+    double r3(double? v, double f) => ((v ?? 0) / f * 1000).round() / 1000;
+    final rows = <ActualRow>[];
+    for (final k in keys) {
+      final u = unitOf(k);
+      final f = u.factor;
+      if (r3(entitled[k], f) == 0 &&
+          r3(issued[k], f) == 0 &&
+          r3(transferred[k], f) == 0 &&
+          r3(returned[k], f) == 0 &&
+          r3(internal[k], f) == 0) {
+        continue;
+      }
+      rows.add(ActualRow(
+        itemId: k,
+        itemName: groups.byKey(k)?.name ?? byId[k]?.name ?? '',
+        unitName: u.unit,
+        entitled: r3(entitled[k], f),
+        issued: r3(issued[k], f),
+        transferred: r3(transferred[k], f),
+        returned: r3(returned[k], f),
+        internal: r3(internal[k], f),
+      ));
+    }
+    rows.sort((a, b) => b.balance.abs().compareTo(a.balance.abs()));
+    return ActualAccount(scope: resolved, rows: rows, personsByDay: persons, days: span.days, personDays: personDays);
+  }
+}
+// ==================== END FILE: lib/data/repos/entitlement_account_repo.dart ====================
+
+// ==================== FILE: lib/features/inventory/ration_order_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/print/document_pdf.dart';
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_empty_state.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../data/repos/movements_repo.dart';
+import '../../data/repos/ration_repo.dart';
+import '../../data/repos/settings_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/line_consolidation.dart';
+import '../../domain/official_rations.dart';
+import '../../domain/ration_order.dart';
+import '../daily/official_ration_dialogs.dart';
+import 'doc_kit.dart';
+import '../../domain/print_forms.dart';
+
+part 'ration_order/ration_approve_sheet.dart';
+
+
+String _num(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+/// طلبيات الإعاشة: فرعٌ يطلب من مستودع مورِّد، ثم تُعتمد وتُستلم.
+///
+/// الاستلام هنا ليس تعليمًا على ورقة: يولّد سند استلام حقيقي في المستودع
+/// الطالب (انظر [RationRepo.receive])، فالرصيد يتحرك كما يتحرك بأي استلام آخر.
+///
+/// **والاعتماد قرارٌ لا تصديق.** المورِّد نادرًا ما يملك كل ما طُلب منه، فله
+/// أن يقلّص الكمية سطرًا سطرًا — وهذا ما يفتحه [_ApproveSheet]. ولأن القرار
+/// لا يصحّ على عمياء، يُعرض معه رصيدُ المورِّد الفعلي لكل صنف.
+class RationOrderScreen extends StatefulWidget {
+  const RationOrderScreen({super.key});
+
+  @override
+  State<RationOrderScreen> createState() => _RationOrderScreenState();
+}
+
+class _LineDraft {
+  _LineDraft({this.itemId = '', double qty = 0, this.unit = '', String notes = ''})
+      : qty = TextEditingController(text: qty > 0 ? '$qty' : ''),
+        notes = TextEditingController(text: notes);
+
+  String itemId;
+  final TextEditingController qty;
+
+  /// وحدة الطلب — فارغةٌ تعني وحدة الأساس (كما كان الحال دومًا قبل أن
+  /// تُختار الوحدة صراحةً): الطلبية طلبٌ لا حركة، فلا تحويل وحداتٍ حقيقي
+  /// يجري عليها، لكن الطالب قد يعرف كميته بوحدةٍ غير الأساس (كرتونًا لا
+  /// كيلو) فيطلب بها مباشرةً بدل أن يحسبها بنفسه.
+  String unit;
+
+  /// ملاحظة السطر — سبب طلبٍ خاص أو ظرفٌ يخصّ هذا الصنف وحده.
+  final TextEditingController notes;
+
+  /// هوية السطر عبر إعادة البناء — بها يبقى متحكّمه وتركيزه لو حُذف سطرٌ
+  /// قبله، بدل أن تُعاد بقية الأسطر من فهارسها الجديدة.
+  final key = UniqueKey();
+
+  void dispose() {
+    qty.dispose();
+    notes.dispose();
+  }
+}
+
+class _RationOrderScreenState extends State<RationOrderScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final RationRepo _repo = RationRepo(_db);
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+
+  List<RationOrder> _orders = const [];
+  List<Warehouse> _warehouses = const [];
+  List<Item> _items = const [];
+  RationOrderFull? _open;
+
+  /// رصيد المستودع المورِّد لكل صنف — يُقرأ كلما تغيّر المورِّد.
+  ///
+  /// بغيره يطلب الفرع ما ليس عند المورِّد، فتُقلَّص الطلبية عند الاعتماد بعد
+  /// أن يكون قد اعتمد عليها في تخطيطه.
+  Map<String, double> _supplyBal = const {};
+  bool _balLoading = false;
+
+  /// دليل الجهات واسم المخزن الرئيسي — بهما يُعرف من يطلب ممّن.
+  List<SupplyAuthority> _authorities = const [];
+  String _mainWh = '';
+
+  String _kind = RationKind.branch;
+  String _authorityId = '';
+
+  final _notes = TextEditingController();
+  final List<_LineDraft> _lines = [];
+
+  String _requesting = '';
+  String _supplying = '';
+  String _date = DateTime.now().toIso8601String().substring(0, 10);
+  String _requiredDate = '';
+  String _priority = RationPriority.normal;
+  String _filterStatus = '';
+  String? _editId;
+  bool _loading = true;
+  bool _busy = false;
+
+  // طلبيات معلّقة داخل الجلسة (زر «طلبية جديدة»)
+  final List<ImdDocTab<Map<String, dynamic>>> _suspended = [];
+  int _tabSeq = 1;
+  int _activeTabId = 0;
+
+  ImdScreenActions? _screenActions;
+
+  @override
+  void initState() {
+    super.initState();
+    _ensureBlank();
+    _render();
+    _screenActions = ImdScreenActions.maybeOf(context)
+      ?..register(
+        onSave: () {
+          if (!_busy) _save();
+        },
+        onNewDoc: _openNewTab,
+        onRefresh: _render,
+      );
+  }
+
+  @override
+  void dispose() {
+    _screenActions?.clear();
+    _notes.dispose();
+    for (final l in _lines) {
+      l.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _render() async {
+    final scope = Perm.of(context).scope;
+    final orders = await _repo.orders(status: _filterStatus, scope: scope);
+    final warehouses = await CatalogRepo(_db).warehouses();
+    final items = await CatalogRepo(_db).items();
+    final authorities = await _repo.authorities(onlyActive: true);
+    final main = await _repo.mainWarehouseName();
+    if (!mounted) return;
+    setState(() {
+      _orders = orders;
+      _warehouses = warehouses;
+      _items = items;
+      _authorities = authorities;
+      _mainWh = main;
+      _loading = false;
+    });
+  }
+
+  /// أرصدة مستودعٍ بعينه — تُستعمل للطالب عند البناء وللمورِّد عند الاعتماد.
+  Future<Map<String, double>> _balancesOf(String warehouse) async {
+    if (warehouse.trim().isEmpty) return const {};
+    return MovementsRepo(_db).balances(warehouse: warehouse);
+  }
+
+  Future<void> _loadSupplyBalances() async {
+    final wh = _supplying;
+    if (wh.isEmpty) {
+      setState(() => _supplyBal = const {});
+      return;
+    }
+    setState(() => _balLoading = true);
+    final bal = await _balancesOf(wh);
+    if (!mounted || _supplying != wh) return;
+    setState(() {
+      _supplyBal = bal;
+      _balLoading = false;
+    });
+  }
+
+  /// سطرٌ فارغ في آخر الجدول دائمًا (كشاشة التحويل): جدول الإدخال لا يختفي،
+  /// والسطر الأخير جاهزٌ للصنف التالي.
+  void _ensureBlank() {
+    if (_lines.isEmpty || _lines.last.itemId.isNotEmpty) _lines.add(_LineDraft());
+  }
+
+  /// يحتسب أصناف الطلبية من معيار الاستحقاق الرسمي لقوةٍ ودورة: الصنف الموجود
+  /// في الطلبية تُحدَّث كميته ووحدته، والجديد يُضاف قبل السطر الفارغ. لا يُحفظ
+  /// شيء — الطلبية تُراجَع ثم تُحفظ كالمعتاد.
+  Future<void> _fromStandard() async {
+    final cfg = await MealDispatchRepo(_db).rationPlanConfig();
+    if (!mounted) return;
+    final req = await askOfficialOrder(context, cfg);
+    if (req == null || !mounted) return;
+    final label = req.source == RationSource.manual ? 'نسب الاستحقاق المحفوظة' : req.source.label;
+    final plan = req.source.isTable
+        ? await _repo.planFromStandard(
+            standard: req.source.standard!,
+            config: req.config,
+            headcount: req.headcount,
+            days: req.days,
+          )
+        : await _repo.planFromRates(
+            consumption: req.source == RationSource.consumption,
+            windowDays: req.config.consumptionDays,
+            headcount: req.headcount,
+            days: req.days,
+            stock: _supplyBal.isEmpty ? null : _supplyBal,
+          );
+    if (!mounted) return;
+    if (plan.lines.isEmpty) {
+      showImdToast(
+          context,
+          req.source.isTable
+              ? '✖ لا صنف مربوطٌ بسطرٍ من $label — اربط المكوّنات القياسية من «نسب الاستحقاق»'
+              : req.source == RationSource.consumption
+                  ? '✖ لا استهلاك مسجَّل في المطابخ والأفران خلال النافذة المختارة (أو لا قوة لها)'
+                  : '✖ لا نسب استحقاق محفوظة — اضبطها من «نسب الاستحقاق»',
+          error: true);
+      return;
+    }
+    final window = req.source == RationSource.consumption
+        ? 'متوسط ${kConsumptionWindows.firstWhere((w) => w.$1 == req.config.consumptionDays).$2}'
+        : req.config.cycle.label;
+    final tag = '$label — $window — ${nf(req.headcount)} فرد';
+    setState(() {
+      _lines.removeWhere((l) {
+        final blank = l.itemId.isEmpty && l.qty.text.trim().isEmpty;
+        if (blank) l.dispose();
+        return blank;
+      });
+      for (final p in plan.lines) {
+        final note = p.carry > 0 ? '$tag — كسرٌ مرحَّل ${nf(p.carry)} (${p.packLabel})' : tag;
+        final existing = _lines.where((l) => l.itemId == p.itemId).firstOrNull;
+        if (existing != null) {
+          existing.unit = p.unitName;
+          imdSetText(existing.qty, '${p.qty}');
+          imdSetText(existing.notes, note);
+        } else {
+          _lines.add(_LineDraft(itemId: p.itemId, qty: p.qty, unit: p.unitName, notes: note));
+        }
+      }
+      _ensureBlank();
+    });
+    final missing = plan.unlinked.length;
+    final short = plan.shortages;
+    showImdToast(
+        context,
+        '${short.isEmpty ? '✔' : '⚠'} احتُسب ${nf(plan.lines.length)} صنفًا من $label'
+        '${missing > 0 ? ' — ${nf(missing)} سطرًا بلا صنفٍ مربوط' : ''}'
+        '${short.isEmpty ? '' : ' — رصيد المورِّد لا يغطي: ${short.join('؛ ')}'} — راجِع ثم احفظ',
+        error: short.isNotEmpty);
+  }
+
+  /// السطور التي أدخل فيها المستخدم شيئًا — الفارغ (بلا صنف ولا كمية) لا
+  /// يدخل التحقق ولا الحفظ، وإلا منع السطرُ الدائم الحفظَ («كل سطر يحتاج صنفًا»).
+  List<_LineDraft> get _filled =>
+      [for (final l in _lines) if (l.itemId.isNotEmpty || l.qty.text.trim().isNotEmpty) l];
+
+  void _resetForm() {
+    for (final l in _lines) {
+      l.dispose();
+    }
+    _lines.clear();
+    _ensureBlank();
+    imdSetText(_notes, '');
+    setState(() {
+      _editId = null;
+      _kind = RationKind.branch;
+      _authorityId = '';
+      _requesting = '';
+      _supplying = '';
+      _supplyBal = const {};
+      _date = DateTime.now().toIso8601String().substring(0, 10);
+      _requiredDate = '';
+      _priority = RationPriority.normal;
+    });
+  }
+
+  /// لقطة بيانات الطلبية الجاري تحريرها — لتعليقها في تبويبٍ جانبي.
+  Map<String, dynamic> _captureDocSnapshot() => {
+        'editId': _editId,
+        'kind': _kind,
+        'authorityId': _authorityId,
+        'requesting': _requesting,
+        'supplying': _supplying,
+        'date': _date,
+        'requiredDate': _requiredDate,
+        'priority': _priority,
+        'notes': _notes.text,
+        'lines': [
+          for (final l in _filled)
+            {'itemId': l.itemId, 'qty': l.qty.text, 'unit': l.unit, 'notes': l.notes.text},
+        ],
+      };
+
+  /// يكتب لقطةً محفوظةً من تبويبٍ معلّق رجوعًا إلى حقول النموذج.
+  void _applySnapshot(Map<String, dynamic> data) {
+    for (final l in _lines) {
+      l.dispose();
+    }
+    setState(() {
+      _editId = data['editId'] as String?;
+      _kind = '${data['kind'] ?? RationKind.branch}';
+      _authorityId = '${data['authorityId'] ?? ''}';
+      _requesting = '${data['requesting'] ?? ''}';
+      _supplying = '${data['supplying'] ?? ''}';
+      _date = '${data['date'] ?? _date}';
+      _requiredDate = '${data['requiredDate'] ?? ''}';
+      _priority = '${data['priority'] ?? RationPriority.normal}';
+      imdSetText(_notes, '${data['notes'] ?? ''}');
+      final savedLines = data['lines'];
+      _lines
+        ..clear()
+        ..addAll(savedLines is List
+            ? [
+                for (final v in savedLines.whereType<Map>())
+                  _LineDraft(
+                    itemId: '${v['itemId'] ?? ''}',
+                    qty: double.tryParse('${v['qty'] ?? ''}') ?? 0,
+                    unit: '${v['unit'] ?? ''}',
+                    notes: '${v['notes'] ?? ''}',
+                  ),
+              ]
+            : <_LineDraft>[]);
+      _ensureBlank();
+    });
+    _loadSupplyBalances();
+  }
+
+  // ─────────────────────── تبويبات الطلبيات المعلّقة ───────────────────────
+  String _activeTabLabel() => _requesting.isNotEmpty ? _requesting : 'طلبية بلا جهة';
+
+  /// زر «طلبية جديدة»: يعلّق الطلبية الحالية في تبويبٍ جانبي ويفتح طلبية فارغة.
+  void _openNewTab() {
+    final snap = _captureDocSnapshot();
+    setState(() {
+      _suspended.add(ImdDocTab<Map<String, dynamic>>(id: _activeTabId, label: _activeTabLabel(), snapshot: snap));
+      _activeTabId = _tabSeq++;
+    });
+    _resetForm();
+  }
+
+  void _switchDocTab(int id) {
+    if (id == _activeTabId) return;
+    final idx = _suspended.indexWhere((t) => t.id == id);
+    if (idx == -1) return;
+    final target = _suspended.removeAt(idx);
+    final current = ImdDocTab<Map<String, dynamic>>(id: _activeTabId, label: _activeTabLabel(), snapshot: _captureDocSnapshot());
+    setState(() {
+      _suspended
+        ..removeWhere((t) => t.id == target.id)
+        ..add(current);
+      _activeTabId = target.id;
+    });
+    _applySnapshot(target.snapshot);
+  }
+
+  void _closeDocTab(int id) => setState(() => _suspended.removeWhere((t) => t.id == id));
+
+  Future<void> _edit(RationOrder o) async {
+    final full = await _repo.byId(o.id);
+    if (full == null || !mounted) return;
+    for (final l in _lines) {
+      l.dispose();
+    }
+    _lines
+      ..clear()
+      ..addAll([
+        for (final l in full.lines)
+          _LineDraft(itemId: l.itemId, qty: l.requestedQty, unit: l.unitName, notes: l.notes),
+      ]);
+    _ensureBlank();
+    imdSetText(_notes, o.notes);
+    setState(() {
+      _editId = o.id;
+      _kind = o.orderKind;
+      _authorityId = o.authorityId;
+      _requesting = o.requestingWarehouse;
+      _supplying = o.supplyingWarehouse;
+      _date = o.date;
+      _requiredDate = o.requiredDate;
+      _priority = o.priority;
+    });
+    await _loadSupplyBalances();
+  }
+
+  Future<void> _save() async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'rationOrders',
+        _editId == null ? PermAction.create : PermAction.edit)) {
+      return;
+    }
+    if (!perm.canWh(_requesting)) {
+      showImdToast(context, Perm.scopeBlock(_requesting), error: true);
+      return;
+    }
+    setState(() => _busy = true);
+    final res = await _repo.save(
+      id: _editId,
+      kind: _kind,
+      authorityId: _authorityId,
+      authorityName: _authorityName,
+      requestingWarehouse: _requesting,
+      supplyingWarehouse: _supplying,
+      date: _date,
+      requiredDate: _requiredDate,
+      priority: _priority,
+      notes: _notes.text.trim(),
+      lines: [for (final l in _filled) _inputOf(l)],
+      actor: context.read<AuthService>().currentUser?.email ?? '',
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showImdToast(context, res.ok ? '✔ حُفظت الطلبية ${res.refNo}' : res.error,
+        error: !res.ok);
+    if (res.ok) {
+      _resetForm();
+      await _render();
+    }
+  }
+
+  String get _authorityName =>
+      _authorities.where((a) => a.id == _authorityId).firstOrNull?.name ?? '';
+
+  /// المخزن الرئيسي يطلب باسمه، والفرعي يطلب من الرئيسي — يُملآن تلقائيًّا
+  /// بدل أن يُتركا لاختيارٍ قد يخطئ المسار.
+  void _applyKind(String kind) {
+    setState(() {
+      _kind = kind;
+      if (RationKind.isMain(kind)) {
+        _requesting = _mainWh;
+        _supplying = '';
+        _supplyBal = const {};
+      } else {
+        _authorityId = '';
+        if (_requesting == _mainWh) _requesting = '';
+        _supplying = _mainWh;
+      }
+    });
+    if (!RationKind.isMain(kind)) _loadSupplyBalances();
+  }
+
+  RationLineInput _inputOf(_LineDraft l) {
+    final item = _items.where((i) => i.id == l.itemId).firstOrNull;
+    // بلا وحدةٍ مختارة: وحدة الأساس بمعامل ١، كما كان الحال دومًا. ووحدةٌ
+    // مختارة تحمل معاملها الفعلي — فالكمية المطلوبة تُفهم بوحدتها لا
+    // بافتراض أنها بالأساس دائمًا.
+    final unitName = l.unit.isNotEmpty ? l.unit : (item?.baseUnit ?? '');
+    final factor = (item != null && l.unit.isNotEmpty) ? _catalog.factorOf(item, l.unit) : 1.0;
+    return RationLineInput(
+      itemId: l.itemId,
+      itemCode: item?.code ?? '',
+      itemName: item?.name ?? '',
+      unitName: unitName,
+      factor: factor,
+      requestedQty: double.tryParse(l.qty.text.trim()) ?? 0,
+      notes: l.notes.text.trim(),
+    );
+  }
+
+  /// ملاحظات المسودة الحيّة — تُعرض قبل الحفظ لا بعد رفضه.
+  List<ImdCheck> _checks() {
+    final out = <ImdCheck>[];
+    final routeError = RationRules.validateRouting(
+      kind: _kind,
+      requesting: _requesting,
+      supplying: _supplying,
+      authorityId: _authorityId,
+      mainWarehouse: _mainWh,
+    );
+    if (routeError != null) out.add(ImdCheck('err', 'مسار الطلبية', routeError));
+
+    final dateError = RationRules.validateRequiredDate(_date, _requiredDate);
+    if (dateError != null) out.add(ImdCheck('err', 'التواريخ', dateError));
+
+    final lineError =
+        RationRules.validateLines([for (final l in _filled) _inputOf(l).draft]);
+    if (lineError != null) out.add(ImdCheck('err', 'سطور الطلبية', lineError));
+
+    // تجاوزُ رصيد المورِّد ليس منعًا: للفرع أن يطلب ما يتوقّع وروده. لكنه
+    // يُقال له الآن لا عند الاعتماد، فيبني تخطيطه على ما سيصله فعلًا.
+    if (RationKind.isMain(_kind)) {
+      out.add(const ImdCheck(
+        'ok',
+        'هذه الطلبية لا تحرّك المخزون',
+        'اعتمادها إشعارٌ للجهة. ويُطابَق ما يصل بسند التوريد لاحقًا من زر '
+            '«مطابقة بتوريد».',
+      ));
+    }
+    if (!RationKind.isMain(_kind) && _supplying.isNotEmpty && !_balLoading) {
+      for (final l in _lines) {
+        if (l.itemId.isEmpty) continue;
+        final want = double.tryParse(l.qty.text.trim()) ?? 0;
+        if (want <= 0) continue;
+        final have = _supplyBal[l.itemId] ?? 0;
+        if (want <= have) continue;
+        final item = _items.where((i) => i.id == l.itemId).firstOrNull;
+        out.add(ImdCheck(
+          'warn',
+          'رصيد المورِّد لا يكفي: ${item?.name ?? l.itemId}',
+          'المطلوب ${nf(want)} والمتاح لدى «$_supplying» ${nf(have)} — '
+              'الطلب مسموح، لكن الاعتماد قد يُقلَّص.',
+        ));
+      }
+    }
+    return out;
+  }
+
+  Future<void> _act(RationOrder o, String action) async {
+    final perm = Perm.of(context);
+    final needed = action == 'approve' || action == 'reject'
+        ? PermAction.approve
+        : PermAction.edit;
+    if (!perm.guard(context, 'rationOrders', needed)) return;
+
+    final actor = context.read<AuthService>().currentUser?.email ?? '';
+    setState(() => _busy = true);
+    RationResult res;
+    switch (action) {
+      case 'submit':
+        res = await _repo.submit(o.id, actor: actor);
+      case 'reject':
+        final reason = await _askReason();
+        if (reason == null) {
+          if (mounted) setState(() => _busy = false);
+          return;
+        }
+        res = await _repo.reject(o.id, reason: reason, actor: actor);
+      case 'delete':
+        if (!mounted) return;
+        if (!await imdConfirm(context, 'حذف الطلبية ${o.refNo}؟',
+            ok: 'حذف', danger: true)) {
+          if (mounted) setState(() => _busy = false);
+          return;
+        }
+        res = await _repo.delete(o.id, actor: actor);
+      default:
+        return;
+    }
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showImdToast(
+      context,
+      res.ok ? '✔ تم الإجراء على ${res.refNo}' : res.error,
+      error: !res.ok,
+    );
+    if (res.ok) {
+      if (_editId == o.id) _resetForm();
+      await _render();
+    }
+  }
+
+  /// الاعتماد: يفتح ورقة الكميات بدل أن يُقرّ المطلوب كله بضغطة.
+  Future<void> _approve(RationOrder o) async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'rationOrders', PermAction.approve)) return;
+
+    setState(() => _busy = true);
+    final full = await _repo.byId(o.id);
+    final available = await _balancesOf(o.supplyingWarehouse);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (full == null) return;
+
+    final decided = await showImdModal<Map<String, double>>(
+      context,
+      title: 'اعتماد الطلبية ${o.refNo}',
+      icon: 'check',
+      maxWidth: 680,
+      builder: (ctx) => _ApproveSheet(full: full, available: available),
+    );
+    if (decided == null || !mounted) return;
+
+    setState(() => _busy = true);
+    final res = await _repo.approve(
+      o.id,
+      approved: decided,
+      actor: context.read<AuthService>().currentUser?.email ?? '',
+      exempt: perm.admin,
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    final cut = decided.entries
+        .where((e) =>
+            e.value <
+            (full.lines.where((l) => l.id == e.key).firstOrNull?.requestedQty ??
+                0))
+        .length;
+    showImdToast(
+      context,
+      res.ok
+          ? (cut == 0
+              ? '✔ اعتُمدت الطلبية ${res.refNo} بكامل المطلوب'
+              : '✔ اعتُمدت الطلبية ${res.refNo} — قُلِّص $cut سطرًا')
+          : res.error,
+      error: !res.ok,
+    );
+    if (res.ok) await _render();
+  }
+
+  /// مطابقة طلبية المخزن الرئيسي بسند التوريد الذي جاء بها.
+  Future<void> _matchReceipt(RationOrder o) async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'rationOrders', PermAction.edit)) return;
+
+    final recent = await MovementsRepo(_db).recentReceipts();
+    if (!mounted) return;
+    // سندات التوريد المتاحة للمطابقة — أحدثها أولًا، بلا تكرار المرجع.
+    final refs = <String, String>{};
+    for (final r in recent) {
+      if (r.refNo.isEmpty) continue;
+      refs.putIfAbsent(r.refNo, () => '${r.refNo} — ${r.date} — ${r.supplier}');
+    }
+
+    var picked = '';
+    final chosen = await showImdModal<String>(
+      context,
+      title: 'مطابقة الطلبية ${o.refNo} بسند توريد',
+      icon: 'link',
+      maxWidth: 520,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setInner) => Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'الطلبية طلبٌ لا حركة. وسند التوريد هو ما أدخل الإعاشة فعلًا — '
+              'بربطهما يُعرف ما وصل مما طُلب.',
+              style: TextStyle(
+                  fontSize: 12.5, color: ctx.imd.muted, height: 1.6),
+            ),
+            const SizedBox(height: 12),
+            ImdLabeled(
+              'سند التوريد *',
+              ImdSelect<String>(
+                items: [
+                  ('', '— اختر —'),
+                  for (final e in refs.entries) (e.key, e.value),
+                ],
+                value: picked,
+                onChanged: (v) => setInner(() => picked = v ?? ''),
+              ),
+            ),
+            if (refs.isEmpty) ...[
+              const SizedBox(height: 8),
+              const ImdEmptyState.noData(
+                title: 'لا توجد سندات توريد بعد',
+                message: 'سجّل الاستلام أولًا',
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: (ctx) => [
+        ImdButton.outline(
+            label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop()),
+        ImdButton(
+          label: 'مطابقة',
+          icon: 'link',
+          onPressed: () => Navigator.of(ctx).pop(picked),
+        ),
+      ],
+    );
+    if (chosen == null || chosen.isEmpty || !mounted) return;
+
+    setState(() => _busy = true);
+    final res = await _repo.matchReceipt(
+      o.id,
+      receiptRef: chosen,
+      actor: context.read<AuthService>().currentUser?.email ?? '',
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showImdToast(context,
+        res.ok ? '✔ طوبقت ${o.refNo} بالسند $chosen' : res.error,
+        error: !res.ok);
+    if (res.ok) await _render();
+  }
+
+  Future<String?> _askReason() async {
+    final ctrl = TextEditingController();
+    final out = await showImdModal<String>(
+      context,
+      title: 'رفض الطلبية',
+      icon: 'alert',
+      maxWidth: 420,
+      builder: (ctx) =>
+          ImdLabeled('سبب الرفض *', ImdFld(controller: ctrl, maxLines: 3)),
+      actions: (ctx) => [
+        ImdButton.outline(
+            label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop()),
+        ImdButton(
+          label: 'رفض',
+          icon: 'x',
+          kind: ImdBtnKind.danger,
+          onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+        ),
+      ],
+    );
+    ctrl.dispose();
+    return out;
+  }
+
+  Future<void> _showLines(RationOrder o) async {
+    final full = await _repo.byId(o.id);
+    if (full == null || !mounted) return;
+    setState(() => _open = full);
+  }
+
+  /// طباعة الطلبية مستندًا — تُحمل بين المستودعين وتُوقَّع.
+  Future<void> _print(RationOrderFull full) async {
+    if (!Perm.of(context).guard(context, 'rationOrders', PermAction.print)) return;
+    final o = full.order;
+    final layout = await SettingsRepo(_db).printLayoutFor(PrintForms.rationOrder);
+    if (!mounted) return;
+    var i = 1;
+    await DocumentPdf.printDoc(
+      layout: layout,
+      doc: PrintDoc(
+        title: 'طلبية إعاشة — ${RationStatus.label(o.status)}',
+        headers: const [
+          'م',
+          'الكود',
+          'اسم الصنف',
+          'الوحدة',
+          'مطلوب',
+          'معتمد',
+          'مستلم',
+        ],
+        columnFlex: const [1, 2, 6, 2, 2, 2, 2],
+        rows: [
+          for (final l in full.lines)
+            [
+              '${i++}',
+              l.itemCode,
+              l.itemName,
+              l.unitName,
+              nf(l.requestedQty),
+              nf(l.approvedQty),
+              nf(l.receivedQty),
+            ],
+        ],
+        leftValues: {'date': o.date, 'refNo': o.refNo},
+        fieldValues: {
+          'warehouse': o.requestingWarehouse,
+          'party': o.supplyingWarehouse,
+          'notes': o.notes,
+        },
+        footerNote: [
+          if (o.requiredDate.isNotEmpty) 'تاريخ الاحتياج: ${o.requiredDate}',
+          if (o.priority == RationPriority.urgent) 'أولوية: عاجل',
+          if (o.receiptRef.isNotEmpty) 'سند الاستلام: ${o.receiptRef}',
+          if (o.rejectReason.isNotEmpty) 'سبب الرفض: ${o.rejectReason}',
+        ].join(' · '),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const ImdPage(children: [
+        ImdPageTitle(title: 'طلبيات الإعاشة', icon: 'clipboard'),
+        ImdLd('⏳ جارٍ التحميل…'),
+      ]);
+    }
+    final perm = Perm.of(context);
+    final can = perm.writable('rationOrders');
+    final counts = {
+      for (final s in RationStatus.all)
+        s: _orders.where((o) => o.status == s).length,
+    };
+    final urgent = _orders
+        .where((o) =>
+            o.priority == RationPriority.urgent &&
+            RationStatus.open.contains(o.status))
+        .length;
+
+    final head = <Widget>[
+      const ImdPageTitle(
+        title: 'طلبيات الإعاشة',
+        icon: 'clipboard',
+        subtitle: 'الطلبية طلبٌ لا حركة: لا تمسّ المخزون. '
+            'وما يحرّكه سندُ التحويل أو التوريد الذي تُربط به بعد الاعتماد',
+      ),
+      if (_suspended.isNotEmpty)
+        ImdDocTabsBar<Map<String, dynamic>>(
+          activeLabel: _activeTabLabel(),
+          suspended: _suspended,
+          onSelect: _switchDocTab,
+          onClose: _closeDocTab,
+        ),
+      ImdGuidePanel(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const ImdWorkflowSteps([
+            'يبني الطالب المسودة: المخزن الرئيسي من جهة، وغيره من المخزن الرئيسي',
+            'يرسلها فتُرفع إلى ركن الإمداد',
+            'يعتمدها ركن الإمداد كاملةً أو مقلَّصة',
+            'الفرعية تُسحب في شاشة التحويل، والرئيسية تُطابَق بسند توريد',
+          ]),
+          ImdKpis(children: [
+            ImdKpi(label: 'إجمالي الطلبيات', value: nf(_orders.length)),
+            ImdKpi(label: 'مسودات', value: nf(counts[RationStatus.draft] ?? 0)),
+            ImdKpi(
+              label: 'بانتظار الاعتماد',
+              value: nf(counts[RationStatus.pending] ?? 0),
+              extra: (counts[RationStatus.pending] ?? 0) == 0
+                  ? null
+                  : const ImdChip('يحتاج إجراء', tone: ImdTone.pend),
+            ),
+            ImdKpi(
+              label: 'معتمدة بانتظار التنفيذ',
+              value: nf(counts[RationStatus.approved] ?? 0),
+              extra: (counts[RationStatus.approved] ?? 0) == 0
+                  ? null
+                  : const ImdChip('تحويل أو توريد', tone: ImdTone.info),
+            ),
+            ImdKpi(
+              label: 'عاجلة مفتوحة',
+              value: nf(urgent),
+              extra:
+                  urgent == 0 ? null : const ImdChip('عاجل', tone: ImdTone.err),
+            ),
+            ImdKpi(label: 'منفَّذة', value: nf(counts[RationStatus.received] ?? 0)),
+          ]),
+        ]),
+      ),
+    ];
+    final after = <Widget>[
+      ImdICard(
+        child: ImdF2(children: [
+          ImdLabeled(
+            'تصفية بالحالة',
+            ImdSelect<String>(
+              items: [
+                ('', 'كل الحالات'),
+                for (final s in RationStatus.all) (s, RationStatus.label(s)),
+              ],
+              value: _filterStatus,
+              onChanged: (v) {
+                setState(() => _filterStatus = v ?? '');
+                _render();
+              },
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            ' ',
+            Wrap(spacing: 10, children: [
+              ImdButton.outline(
+                  label: 'تحديث',
+                  icon: 'refresh',
+                  small: true,
+                  onPressed: _render),
+            ]),
+            size: 11,
+          ),
+        ]),
+      ),
+      ImdPanel(title: 'سجل الطلبيات', icon: 'list', child: _table(can)),
+      if (_open != null) ...[
+        ImdPanel(
+          title: 'سطور الطلبية ${_open!.order.refNo}',
+          icon: 'package',
+          child: _linesTable(_open!),
+        ),
+      ],
+    ];
+    // بلا صلاحية كتابة: لا نموذج ولا شريط إجراءات.
+    if (!can) return ImdPage(children: [...head, ...after]);
+
+    // كسندات العمليات المخزنية: النموذج يمرّ وأزرار الحفظ/الجديد/الطباعة
+    // ملتصقةٌ بالأسفل، والتصفية والسجل بعدها.
+    return ImdStickyPage(
+      sticky: ImdStickyActions(children: [
+        ImdButton.outline(label: 'طلبية جديدة', icon: 'plus-square', small: true, onPressed: _busy ? null : _openNewTab),
+        ImdButton.outline(label: 'طباعة الطلبية', icon: 'printer', small: true, onPressed: _busy ? null : _printCurrent),
+        if (_editId != null)
+          ImdButton.outline(label: 'إلغاء التعديل', icon: 'x', small: true, onPressed: _busy ? null : _resetForm),
+        ImdButton(
+          label: _editId == null ? 'حفظ كمسودة' : 'حفظ التعديل',
+          icon: 'check',
+          busy: _busy,
+          onPressed: _save,
+        ),
+      ]),
+      after: [const SizedBox(height: 14), ...after],
+      children: [
+        ...head,
+        ImdPanel(
+          title: _editId == null ? 'طلبية جديدة' : 'تعديل مسودة',
+          icon: _editId == null ? 'plus-square' : 'edit',
+          child: _form(),
+        ),
+      ],
+    );
+  }
+
+  /// الطباعة من الشريط: الطلبية المحفوظة الجاري تعديلها. الطلبية الجديدة
+  /// لا رقم لها ولا سطور معتمدة بعد، فتُحفظ أولًا.
+  Future<void> _printCurrent() async {
+    final id = _editId;
+    if (id == null) {
+      showImdToast(context, 'ℹ احفظ الطلبية أولًا ثم اطبعها — أو اطبع طلبيةً من السجل');
+      return;
+    }
+    final full = await _repo.byId(id);
+    if (full != null && mounted) await _print(full);
+  }
+
+  Widget _form() {
+    final checks = _checks();
+    return ImdCompact(child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ImdFormGrid(children: [
+          ImdLabeled(
+            'نوع الطلبية *',
+            ImdSelect<String>(
+              items: [for (final k in RationKind.all) (k, RationKind.label(k))],
+              value: _kind,
+              onChanged: (v) => _applyKind(v ?? RationKind.branch),
+            ),
+            size: 11,
+          ),
+          // المخزن الرئيسي يطلب من جهةٍ في تسلسل الفرقة، لا من مستودع: لا
+          // رصيد لها يُنقَص، فاعتمادها إشعارٌ يُطابَق بتوريده لاحقًا.
+          if (RationKind.isMain(_kind)) ...[
+            ImdLabeled(
+              'الجهة المطلوب منها *',
+              ImdSelect<String>(
+                items: [
+                  ('', '— اختر —'),
+                  for (final a in _authorities)
+                    (a.id, a.title.isEmpty ? a.name : '${a.name} — ${a.title}'),
+                ],
+                value: _authorityId,
+                onChanged: (v) => setState(() => _authorityId = v ?? ''),
+              ),
+              size: 11,
+            ),
+            ImdLabeled(
+              'المستودع الطالب',
+              ImdReadonlyField(
+                  text: _mainWh.isEmpty ? '— لم يُعيَّن مخزن رئيسي —' : _mainWh),
+              size: 11,
+            ),
+          ] else ...[
+            ImdLabeled(
+              'المستودع الطالب *',
+              ImdSelect<String>(
+                items: [
+                  ('', '— اختر —'),
+                  for (final w in _warehouses)
+                    if (w.name != _mainWh && Perm.of(context).canWh(w.name))
+                      (w.name, w.name),
+                ],
+                value: _requesting,
+                onChanged: (v) => setState(() => _requesting = v ?? ''),
+              ),
+              size: 11,
+            ),
+            // المخزن الفرعي يطلب من الرئيسي وحده، فلا خيار يُعرض.
+            ImdLabeled(
+              'المطلوب منه',
+              ImdReadonlyField(
+                  text: _mainWh.isEmpty ? '— لم يُعيَّن مخزن رئيسي —' : _mainWh),
+              size: 11,
+            ),
+          ],
+          ImdLabeled(
+            'تاريخ الطلبية',
+            ImdDateField(
+                value: _date, onChanged: (v) => setState(() => _date = v)),
+            size: 11,
+          ),
+          ImdLabeled(
+            'تاريخ الاحتياج',
+            ImdDateField(
+              value: _requiredDate,
+              onChanged: (v) => setState(() => _requiredDate = v),
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            'الأولوية',
+            ImdSelect<String>(
+              items: [
+                for (final p in RationPriority.all) (p, RationPriority.label(p))
+              ],
+              value: _priority,
+              onChanged: (v) =>
+                  setState(() => _priority = v ?? RationPriority.normal),
+            ),
+            size: 11,
+          ),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          // `Wrap` لا `Row`: على الهاتف يلتفّ التلميح تحت العنوان بدل أن يفيض.
+          Expanded(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('الأصناف المطلوبة',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                if (_supplying.isEmpty)
+                  Text('اختر المورِّد ليظهر رصيده',
+                      style: TextStyle(fontSize: 11.5, color: context.imd.muted))
+                else if (_balLoading)
+                  Text('⏳ يُقرأ رصيد «$_supplying»…',
+                      style: TextStyle(fontSize: 11.5, color: context.imd.muted)),
+                ImdButton.outline(
+                  label: 'احتساب من المعيار',
+                  icon: 'calculator',
+                  small: true,
+                  onPressed: _busy ? null : _fromStandard,
+                ),
+              ],
+            ),
+          ),
+          ImdButton.outline(
+            label: 'إضافة صنف',
+            icon: 'plus-square',
+            small: true,
+            onPressed: () => setState(() => _lines.add(_LineDraft())),
+          ),
+        ]),
+        const SizedBox(height: 8),
+        _linesTableEditor(context),
+        const SizedBox(height: 6),
+        ImdCollapsibleSection(title: 'ملاحظات', child: ImdFld(controller: _notes, maxLines: 2)),
+        if (_filled.isNotEmpty || _requesting.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          ImdValidationBox(title: 'مراجعة الطلبية', items: checks),
+        ],
+      ],
+    ));
+  }
+
+  Widget _table(bool can) => ImdTable(
+        empty: 'لا توجد طلبيات',
+        minWidth: 820,
+        onRowTap: (i) => _showLines(_orders[i]),
+        columns: const [
+          ImdCol('المرجع'),
+          ImdCol('النوع'),
+          ImdCol('من ← إلى'),
+          ImdCol('التاريخ'),
+          ImdCol('الحالة'),
+          ImdCol('المستند المنفِّذ'),
+          ImdCol('', center: true),
+        ],
+        pageSize: 50,
+        rows: [
+          for (final o in _orders)
+            [
+              // Wrap لا Row: الخلية ضيّقة، وسطرٌ لا يلتفّ يفيض على جاره.
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(o.refNo,
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  if (o.priority == RationPriority.urgent)
+                    const ImdChip('عاجل', tone: ImdTone.err),
+                ],
+              ),
+              ImdChip(
+                RationKind.isMain(o.orderKind) ? 'رئيسي ← جهة' : 'فرعي ← رئيسي',
+                tone: RationKind.isMain(o.orderKind)
+                    ? ImdTone.info
+                    : ImdTone.off,
+              ),
+              Text(RationKind.isMain(o.orderKind)
+                  ? '${o.requestingWarehouse} ← ${o.authorityName}'
+                  : '${o.requestingWarehouse} ← ${o.supplyingWarehouse}'),
+              Text(arDay(o.date)),
+              ImdChip(RationStatus.labelOf(o.status, o.orderKind),
+                  tone: _tone(o.status)),
+              // الطلبية لا تحرّك مخزونًا: هذا العمود هو كل صلتها به.
+              o.fulfillRef.isEmpty
+                  ? Text(
+                      o.status == RationStatus.approved
+                          ? (RationKind.isMain(o.orderKind)
+                              ? 'بانتظار التوريد'
+                              : 'بانتظار التحويل')
+                          : '—',
+                      style: TextStyle(color: context.imd.muted, fontSize: 12.5))
+                  : ImdChip(
+                      '${RationFulfillKind.label(o.fulfillKind)}: ${o.fulfillRef}',
+                      tone: ImdTone.code),
+              Wrap(spacing: 6, alignment: WrapAlignment.center, children: [
+                if (RationRules.canEdit(o.status) && can)
+                  ImdIconButton(
+                      icon: 'edit', tooltip: 'تعديل', onPressed: () => _edit(o)),
+                if (RationRules.canSubmit(o.status) && can)
+                  ImdIconButton(
+                      icon: 'upload',
+                      tooltip: 'إرسال',
+                      onPressed: () => _act(o, 'submit')),
+                if (RationRules.canApprove(o.status) && can)
+                  ImdIconButton(
+                      icon: 'check',
+                      tooltip: 'اعتماد بالكميات',
+                      onPressed: () => _approve(o)),
+                // طلبية المخزن الرئيسي تُطابَق بسند توريد. أما الفرعية فلا
+                // زرّ لها هنا: يسحبها أمين المخزن من شاشة التحويل، فيقع
+                // التنفيذ مع الحركة لا قبلها.
+                if (RationRules.canFulfill(o.status) &&
+                    RationKind.isMain(o.orderKind) &&
+                    can)
+                  ImdIconButton(
+                      icon: 'link',
+                      tooltip: 'مطابقة بسند توريد',
+                      onPressed: () => _matchReceipt(o)),
+                if (RationRules.canFulfill(o.status) &&
+                    !RationKind.isMain(o.orderKind))
+                  ImdIconButton(
+                      icon: 'truck',
+                      tooltip: 'تُسحب من شاشة التحويل — اضغط للتفاصيل',
+                      onPressed: () => showImdToast(
+                            context,
+                            'ℹ افتح «التحويل المخزني» من «${o.supplyingWarehouse}» '
+                            'واضغط «سحب من طلبية» لتنفيذ ${o.refNo}',
+                          )),
+                if (RationRules.canReject(o.status) && can)
+                  ImdIconButton(
+                      icon: 'x',
+                      tooltip: 'رفض',
+                      onPressed: () => _act(o, 'reject')),
+                ImdIconButton(
+                    icon: 'printer',
+                    tooltip: 'طباعة',
+                    onPressed: () async {
+                      final full = await _repo.byId(o.id);
+                      if (full != null && mounted) await _print(full);
+                    }),
+                if (RationRules.canDelete(o.status) && can)
+                  ImdIconButton(
+                      icon: 'trash',
+                      tooltip: 'حذف',
+                      onPressed: () => _act(o, 'delete')),
+              ]),
+            ],
+        ],
+      );
+
+  /// وحدة الطلب لصنف السطر — قائمة وحدات صنفه، أو فارغة إن لم يُختر صنفٌ بعد.
+  /// تغييرها يحوّل الكمية بمعامل الوحدتين (كما في بقية السندات): ١١٠٠ كجم
+  /// ⇒ ٢٧٫٥ كيسًا، لا ١١٠٠ كيسًا.
+  Widget _unitFieldFor(_LineDraft l) {
+    final item = _items.where((i) => i.id == l.itemId).firstOrNull;
+    final units = item == null ? const <ItemUnit>[] : _catalog.unitsOf(item);
+    return ImdUnitPicker(
+      units: [for (final u in units) u.name],
+      value: l.unit,
+      onChanged: (v) => setState(() {
+        final next = v;
+        final previous = l.unit;
+        final qty = double.tryParse(l.qty.text.trim()) ?? 0;
+        l.unit = next;
+        if (item != null && qty > 0 && previous.isNotEmpty && next.isNotEmpty && next != previous) {
+          imdSetText(
+            l.qty,
+            _num(convertQty(qty, _catalog.factorOf(item, previous), _catalog.factorOf(item, next))),
+          );
+        }
+      }),
+    );
+  }
+
+  /// محرّر أسطر الطلبية — الجدول الكثيف المشترك نفسه في بقية السندات.
+  ///
+  /// الطلبية طلبٌ لا حركة، فلا إجراء أسطوانة فيها؛ لكن الوحدة تبقى مفيدة:
+  /// الطالب قد يعرف كميته بوحدةٍ غير الأساس (كرتونًا لا كيلو) فيطلب بها
+  /// مباشرةً بدل أن يحسبها بنفسه — بلا وحدةٍ مختارة تبقى الأساس كما كانت
+  /// دومًا. والملاحظة لكل صنفٍ سبب طلبٍ خاص لا يخصّ الطلبية كلّها.
+  Widget _linesTableEditor(BuildContext context) {
+    const cell = ImdEntryTable.cell;
+    return ImdEntryTable(
+      columns: const [
+        ImdCol('الصنف', flex: 3),
+        ImdCol('المتاح', width: 96),
+        ImdCol('الوحدة', width: 112),
+        ImdCol('الكمية', width: 96),
+        ImdCol('ملاحظة', flex: 2),
+        ImdCol('', width: 56),
+      ],
+      rowKeys: [for (final l in _lines) l.key],
+      rows: [
+        for (final l in _lines)
+          [
+            // المنتقي بالبحث لا القائمة المنسدلة: أصناف النظام بالمئات،
+            // والتمرير بينها في كل سطر أبطأ من كتابة حرفين.
+            cell(ImdItemPicker(
+              items: _items,
+              value: l.itemId,
+              onChanged: (v) => setState(() {
+                l.itemId = v;
+                final item = _items.where((i) => i.id == v).firstOrNull;
+                final units = item == null ? const <ItemUnit>[] : _catalog.unitsOf(item);
+                l.unit = units.where((u) => u.isBase).firstOrNull?.name ??
+                    (units.isNotEmpty ? units.first.name : '');
+                _ensureBlank();
+              }),
+            )),
+            cell(ImdEntryBalanceCell(
+              _supplying.isEmpty || l.itemId.isEmpty ? '' : nf(_supplyBal[l.itemId] ?? 0),
+            )),
+            cell(_unitFieldFor(l)),
+            cell(ImdFld(
+              controller: l.qty,
+              number: true,
+              hint: 'الكمية',
+              onChanged: (_) => setState(() {}),
+            )),
+            cell(ImdFld(controller: l.notes, hint: 'ملاحظة على هذا الصنف…')),
+            cell(ImdIconButton(
+              icon: 'trash',
+              tooltip: 'حذف السطر',
+              onPressed: () => setState(() {
+                _lines.remove(l);
+                l.dispose();
+                _ensureBlank();
+              }),
+            )),
+          ],
+      ],
+    );
+  }
+
+  Widget _linesTable(RationOrderFull full) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ImdChipsRow(children: [
+            ImdChip(
+                RationStatus.labelOf(full.order.status, full.order.orderKind),
+                tone: _tone(full.order.status)),
+            if (full.order.fulfillRef.isNotEmpty)
+              ImdChip(
+                  '${RationFulfillKind.label(full.order.fulfillKind)}: '
+                  '${full.order.fulfillRef}',
+                  tone: ImdTone.code),
+            if (full.order.receiptRef.isNotEmpty)
+              ImdChip('سند الاستلام: ${full.order.receiptRef}',
+                  tone: ImdTone.code),
+            if (full.order.rejectReason.isNotEmpty)
+              ImdChip('سبب الرفض: ${full.order.rejectReason}',
+                  tone: ImdTone.err),
+          ]),
+          const SizedBox(height: 8),
+          ImdTable(
+            empty: 'لا سطور',
+            columns: const [
+              ImdCol('الصنف'),
+              ImdCol('الوحدة'),
+              ImdCol('مطلوب', numeric: true),
+              ImdCol('معتمد', numeric: true),
+              ImdCol('مستلم', numeric: true),
+              ImdCol('الفرق', numeric: true),
+            ],
+            pageSize: 50,
+            rows: [
+              for (final l in full.lines)
+                [
+                  Text('${l.itemCode} · ${l.itemName}'),
+                  Text(l.unitName),
+                  Text(nf(l.requestedQty)),
+                  Text(nf(l.approvedQty)),
+                  Text(nf(l.receivedQty)),
+                  // الفرق بين ما طُلب وما اعتُمد: سببُ العجز إن وقع، ودليلٌ
+                  // على أن التقليص كان قرارًا مسجَّلًا لا سهوًا.
+                  if (l.approvedQty < l.requestedQty)
+                    Text('−${nf(l.requestedQty - l.approvedQty)}',
+                        style: TextStyle(color: context.imd.danger))
+                  else
+                    Text('—', style: TextStyle(color: context.imd.muted)),
+                ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(spacing: 10, children: [
+            ImdButton.outline(
+              label: 'طباعة الطلبية',
+              icon: 'printer',
+              small: true,
+              onPressed: () => _print(full),
+            ),
+            ImdButton.outline(
+              label: 'إغلاق',
+              icon: 'x',
+              small: true,
+              onPressed: () => setState(() => _open = null),
+            ),
+          ]),
+        ],
+      );
+
+  static ImdTone _tone(String status) => switch (status) {
+        RationStatus.draft => ImdTone.off,
+        RationStatus.pending => ImdTone.pend,
+        RationStatus.approved => ImdTone.info,
+        RationStatus.received => ImdTone.ok,
+        RationStatus.rejected => ImdTone.err,
+        _ => ImdTone.off,
+      };
+}
+// ==================== END FILE: lib/features/inventory/ration_order_screen.dart ====================
+
+// ==================== FILE: lib/features/inventory/ration_order/ration_approve_sheet.dart ====================
+part of '../ration_order_screen.dart';
+
+/// ورقة الاعتماد: سطرًا سطرًا، بالمطلوب والمتاح والمعتمَد.
+///
+/// كان الاعتماد إقرارًا للمطلوب كلّه بضغطة، مع أن [RationRepo.approve] يقبل
+/// كمياتٍ مقلَّصة و[RationRules.validateApproved] يحرسها. فكانت القدرة موجودة
+/// في الطبقات ولا سبيل إليها من الشاشة.
+class _ApproveSheet extends StatefulWidget {
+  const _ApproveSheet({required this.full, required this.available});
+
+  final RationOrderFull full;
+
+  /// رصيد المستودع المورِّد لكل صنف.
+  final Map<String, double> available;
+
+  @override
+  State<_ApproveSheet> createState() => _ApproveSheetState();
+}
+
+class _ApproveSheetState extends State<_ApproveSheet> {
+  late final Map<String, TextEditingController> _qty = {
+    for (final l in widget.full.lines)
+      l.id: TextEditingController(text: '${l.requestedQty}'),
+  };
+
+  @override
+  void dispose() {
+    for (final c in _qty.values) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  double _valueOf(String lineId) =>
+      double.tryParse((_qty[lineId]?.text ?? '').trim()) ?? 0;
+
+  double _availableFor(RationOrderLine l) => widget.available[l.itemId] ?? 0;
+
+  void _setAll(double Function(RationOrderLine) pick) {
+    setState(() {
+      for (final l in widget.full.lines) {
+        imdSetText(_qty[l.id]!, '${pick(l)}');
+      }
+    });
+  }
+
+  /// أخطاء تمنع الاعتماد — تُحسب من قاعدة المجال نفسها لا من نسخةٍ منها.
+  String? get _error => RationRules.validateApproved([
+        for (final l in widget.full.lines)
+          RationLineDraft(
+            itemId: l.itemId,
+            requestedQty: l.requestedQty,
+            approvedQty: _valueOf(l.id),
+          ),
+      ]);
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.imd;
+    final lines = widget.full.lines;
+    final error = _error;
+    final total = lines.fold<double>(0, (s, l) => s + _valueOf(l.id));
+    final short = lines.where((l) => _valueOf(l.id) > _availableFor(l)).length;
+    final cut = lines.where((l) => _valueOf(l.id) < l.requestedQty).length;
+    final empty = lines.every((l) => _valueOf(l.id) <= 0);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'المورِّد «${widget.full.order.supplyingWarehouse}» — '
+          'الكمية المعتمدة لا تتجاوز المطلوبة، وقد تقلّ عنها.',
+          style: TextStyle(fontSize: 12.5, color: c.muted, height: 1.6),
+        ),
+        const SizedBox(height: 10),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          ImdButton.outline(
+            label: 'اعتماد كامل المطلوب',
+            icon: 'check',
+            small: true,
+            onPressed: () => _setAll((l) => l.requestedQty),
+          ),
+          ImdButton.outline(
+            label: 'تقليص إلى المتاح',
+            icon: 'scale',
+            small: true,
+            onPressed: () => _setAll(
+              (l) => l.requestedQty < _availableFor(l)
+                  ? l.requestedQty
+                  : _availableFor(l),
+            ),
+          ),
+          ImdButton.outline(
+            label: 'تصفير الكل',
+            icon: 'x',
+            small: true,
+            onPressed: () => _setAll((_) => 0),
+          ),
+        ]),
+        const SizedBox(height: 12),
+        Flexible(
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final l in lines) _lineRow(l),
+              ],
+            ),
+          ),
+        ),
+        const Divider(height: 22),
+        Row(children: [
+          Expanded(
+            child: Text(
+              [
+                'الإجمالي المعتمد: ${nf(total)}',
+                if (cut > 0) 'مقلَّص: $cut سطرًا',
+                if (short > 0) 'يتجاوز رصيد المورِّد: $short سطرًا',
+              ].join(' · '),
+              style: TextStyle(
+                fontSize: 12.5,
+                color: short > 0 ? c.danger : c.text2,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ]),
+        if (error != null) ...[
+          const SizedBox(height: 8),
+          Text('✖ $error',
+              style: TextStyle(
+                  fontSize: 12.5, color: c.danger, fontWeight: FontWeight.w600)),
+        ] else if (empty) ...[
+          const SizedBox(height: 8),
+          Text(
+            '✖ كل السطور بصفر — لا شيء يُستلم. اعتمد كميةً أو ارفض الطلبية.',
+            style: TextStyle(
+                fontSize: 12.5, color: c.danger, fontWeight: FontWeight.w600),
+          ),
+        ] else if (short > 0) ...[
+          const SizedBox(height: 8),
+          Text(
+            '⚠ الاعتماد يتجاوز رصيد المورِّد — سيُرفض السند عند الاستلام إن لم '
+            'يصل التوريد قبله.',
+            style: TextStyle(fontSize: 12.5, color: c.warn, height: 1.6),
+          ),
+        ],
+        const SizedBox(height: 14),
+        Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+          ImdButton.outline(
+              label: 'إلغاء', onPressed: () => Navigator.of(context).pop()),
+          const SizedBox(width: 10),
+          ImdButton(
+            label: 'اعتماد',
+            icon: 'check',
+            onPressed: error != null || empty
+                ? null
+                : () => Navigator.of(context).pop({
+                      for (final l in lines) l.id: _valueOf(l.id),
+                    }),
+          ),
+        ]),
+      ],
+    );
+  }
+
+  Widget _lineRow(RationOrderLine l) {
+    final c = context.imd;
+    final have = _availableFor(l);
+    final want = _valueOf(l.id);
+    final over = want > have;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+        Expanded(
+          flex: 5,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('${l.itemCode} · ${l.itemName}',
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+              Text(
+                'مطلوب ${nf(l.requestedQty)} ${l.unitName} · '
+                'متاح ${nf(have)}',
+                style: TextStyle(
+                    fontSize: 11.5, color: over ? c.danger : c.muted),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 10),
+        SizedBox(
+          width: 110,
+          child: ImdFld(
+            controller: _qty[l.id]!,
+            number: true,
+            hint: 'معتمد',
+            onChanged: (_) => setState(() {}),
+          ),
+        ),
+        const SizedBox(width: 6),
+        ImdIconButton(
+          icon: 'scale',
+          tooltip: 'اجعلها المتاح',
+          onPressed: () => setState(() => imdSetText(
+              _qty[l.id]!, '${l.requestedQty < have ? l.requestedQty : have}')),
+        ),
+      ]),
+    );
+  }
+}
+// ==================== END FILE: lib/features/inventory/ration_order/ration_approve_sheet.dart ====================

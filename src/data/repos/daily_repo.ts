@@ -1,7 +1,7 @@
 // MISSING: lib/data/repos/daily_repo.dart (المرحلة 12)
 // بديل صوري أدنى لمستودع التشغيل اليومي والاستحقاقات دون اختراع منطق.
 
-import type { AppDatabase } from '../db/app_database';
+import type { AppDatabase, KitchenLog } from '../db/app_database';
 import { EntitlementGroups } from '../../domain/entitlement_groups';
 import type { StrengthCalculator } from '../../domain/strength';
 
@@ -30,5 +30,14 @@ export class DailyRepo {
   // MISSING: lib/data/repos/daily_repo.dart
   async calculator(): Promise<StrengthCalculator | null> {
     return null;
+  }
+
+  // MISSING: lib/data/repos/daily_repo.dart
+  async kitchenLogsBetween(
+    _start: string,
+    _end: string,
+    _options?: { readonly facilityId?: string },
+  ): Promise<KitchenLog[]> {
+    return [];
   }
 }

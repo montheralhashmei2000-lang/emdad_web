@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { ForecastInput, StockForecasting } from '../../../domain/stock_forecast';
+import {
+  StrengthCalculator,
+  StrengthRecord,
+  UnitNode,
+} from '../../../domain/strength';
 
 describe('stock_forecast_test', () => {
   const today = new Date(2026, 8, 20);
@@ -62,9 +67,47 @@ describe('stock_forecast_test', () => {
       ).toBe(100);
     });
 
-    // MISSING: lib/domain/strength.dart
-    it.skip('القوة الحالية = مجموع المعسكرات في آخر يوم حُصر', () => {
-      // يعتمد على StrengthCalculator (المرحلة 12).
+    it('القوة الحالية = مجموع المعسكرات في آخر يوم حُصر', () => {
+      const calc = new StrengthCalculator({
+        records: [
+          new StrengthRecord({
+            unitId: 'c1',
+            campId: 'c1',
+            date: '2026-09-18',
+            total: 100,
+            mode: 'camp',
+          }),
+          new StrengthRecord({
+            unitId: 'c1',
+            campId: 'c1',
+            date: '2026-09-19',
+            total: 120,
+            mode: 'camp',
+          }),
+          new StrengthRecord({
+            unitId: 'c2',
+            campId: 'c2',
+            date: '2026-09-19',
+            total: 80,
+            mode: 'camp',
+          }),
+          new StrengthRecord({
+            unitId: 'c1',
+            campId: 'c1',
+            date: '2026-09-25',
+            total: 999,
+            mode: 'camp',
+          }),
+        ],
+        units: [
+          new UnitNode({ id: 'c1', isCamp: true }),
+          new UnitNode({ id: 'c2', isCamp: true }),
+        ],
+      });
+      expect(
+        StockForecasting.currentStrength(calc, '2026-09-20'),
+        'يوم المستقبل لا يُحسب',
+      ).toBe(200);
     });
   });
 

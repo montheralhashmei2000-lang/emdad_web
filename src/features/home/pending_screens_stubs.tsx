@@ -41,18 +41,6 @@ export function showSearchModal(_options: {
   showImdToast('// MISSING: lib/features/search/search_modal.dart');
 }
 
-// ═════════ المرحلة 13: الطلبيات ═════════
-
-// MISSING: lib/features/inventory/ration_order_screen.dart
-export function RationOrderScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/inventory/ration_order_screen.dart"
-      screenName="RationOrderScreen"
-    />
-  );
-}
-
 // ═════════ المراحل 14–16: التشغيل اليومي والوجبات ═════════
 
 // MISSING: lib/features/daily/strength_screen.dart

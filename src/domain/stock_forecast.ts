@@ -6,7 +6,6 @@
 ///   الاستحقاقات، ولو لم يُصرف بعد.
 /// يُعتمد الأكبر منهما: التوقّع للتحذير المبكر، والتحذير المتأخر أسوأ من المبكر.
 
-// MISSING: lib/domain/strength.dart
 import { StrengthCalculator } from './strength';
 
 function dartRound(v: number): number {

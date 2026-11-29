@@ -1,0 +1,1290 @@
+// المرحلة 13 — طلبيات الإعاشة والاستحقاقات (المنطق) — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 8
+// فهرس الملفات:
+//   - test/ration_dispenser_test.dart (256 سطر)
+//   - test/entitlement_groups_test.dart (137 سطر)
+//   - test/entitlement_scope_test.dart (85 سطر)
+//   - test/actual_entitlement_test.dart (182 سطر)
+//   - test/consumption_standard_test.dart (158 سطر)
+//   - test/personnel_auto_status_test.dart (178 سطر)
+//   - test/ration_order_unit_notes_test.dart (158 سطر)
+//   - test/entitlement_account_repo_test.dart (108 سطر)
+
+
+// ==================== FILE: test/ration_dispenser_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/entitlement_actual.dart';
+import 'package:imdad/domain/issue_rules.dart';
+import 'package:imdad/domain/ration_dispenser.dart';
+import 'package:imdad/domain/rules_engine.dart';
+import 'package:imdad/domain/strength.dart';
+import 'package:imdad/domain/unit_carry.dart';
+import 'package:imdad/domain/warehouse_limits.dart';
+
+/// محرّك صرف الوجبة، والقرار بثلاث درجات، والحدود بأيام الكفاية، وترحيل الكسور،
+/// ومؤشر الانحراف، وقوة الوجبات.
+void main() {
+  BomItemEntry fish({double stock = 100, double tuna = 100, bool critical = true}) => BomItemEntry(
+        itemId: 'fish',
+        itemName: 'سمك',
+        unit: 'كجم',
+        qtyPerPerson: 0.25,
+        currentStock: stock,
+        isCritical: critical,
+        substituteItemId: 'tuna',
+        substituteItemName: 'تونة',
+        substituteUnit: 'كجم',
+        substituteQtyPerPerson: 0.15,
+        substituteStock: tuna,
+      );
+
+  group('محرّك صرف الوجبة', () {
+    test('الرصيد الكافي يُصرف معياريًا كاملًا', () {
+      final ev = SmartRationDispenserLogic.evaluateMealBom(bomItems: [fish()], headcount: 200);
+      expect(ev.canProceed, isTrue);
+      expect(ev.deductions.single.actualDeducted, 50);
+      expect(ev.deductions.single.newStock, 50);
+    });
+
+    test('الأصل لا يكفي ⇒ البديل كاملًا (سلوك المرجع)', () {
+      final ev = SmartRationDispenserLogic.evaluateMealBom(bomItems: [fish(stock: 10)], headcount: 200);
+      expect(ev.canProceed, isTrue);
+      final d = ev.deductions.single;
+      expect((d.itemId, d.actualDeducted, d.isSubstituted, d.substituteForId), ('tuna', 30, true, 'fish'));
+      expect(d.note, contains('بديل تلقائي'));
+      expect(ev.warnings.single, contains('تم استبدال'));
+    });
+
+    test('بالاستكمال: يُصرف المتاح من الأصل ويُستكمل العجز بالبديل', () {
+      final ev = SmartRationDispenserLogic.evaluateMealBom(
+        bomItems: [fish(stock: 40)],
+        headcount: 200,
+        policy: const DispensePolicy(mixSubstitute: true),
+      );
+      // الحاجة ٥٠ سمكًا: ٤٠ منه والعشرة الباقية (الخُمس) تونةً = ٣٠ × ٠٫٢ = ٦.
+      expect(ev.totalsByItem, {'fish': 40, 'tuna': 6});
+      expect(ev.warnings.single, contains('استُكمل'));
+    });
+
+    test('الحرج بلا بديل يكفي يوقف الوجبة', () {
+      final ev = SmartRationDispenserLogic.evaluateMealBom(bomItems: [fish(stock: 10, tuna: 5)], headcount: 200);
+      expect(ev.canProceed, isFalse);
+      expect(ev.criticalErrors.single, contains('عجز أساسي في (سمك)'));
+    });
+
+    test('التكميلي الناقص يُصرف منه المتاح ولا يوقف الوجبة', () {
+      const cumin = BomItemEntry(
+        itemId: 'cumin',
+        itemName: 'كمون',
+        unit: 'كجم',
+        qtyPerPerson: 0.001,
+        currentStock: 0.05,
+        isCritical: false,
+      );
+      final ev = SmartRationDispenserLogic.evaluateMealBom(bomItems: [cumin], headcount: 200);
+      expect(ev.canProceed, isTrue);
+      expect(ev.deductions.single.actualDeducted, 0.05);
+      expect(ev.deductions.single.kind, DeductionKind.partial);
+      expect(ev.warnings.single, contains('تكميلي غير حرج'));
+    });
+
+    test('رصيدٌ جارٍ: سطران للصنف نفسه لا يُعتمدان على الرصيد مرتين', () {
+      const flour = BomItemEntry(itemId: 'flour', itemName: 'دقيق', unit: 'كجم', qtyPerPerson: 0.15, currentStock: 40);
+      final ev = SmartRationDispenserLogic.evaluateMealBom(bomItems: [flour, flour], headcount: 200);
+      // كلٌّ يحتاج ٣٠ والرصيد ٤٠: الأول يكفي والثاني لا.
+      expect(ev.canProceed, isFalse);
+      expect(ev.totalsByItem['flour'], 30);
+    });
+
+    test('البديل الذي هو مكوّنٌ آخر لا يُصرف من رصيدٍ مستهلَك', () {
+      const tuna = BomItemEntry(itemId: 'tuna', itemName: 'تونة', unit: 'كجم', qtyPerPerson: 0.1, currentStock: 30);
+      final ev = SmartRationDispenserLogic.evaluateMealBom(bomItems: [tuna, fish(stock: 0, tuna: 30)], headcount: 200);
+      // التونة الأولى تأخذ ٢٠ فيبقى ١٠، والبديل يحتاج ٣٠.
+      expect(ev.canProceed, isFalse);
+    });
+
+    test('الهدر يُضاف فوق الحاجة', () {
+      final ev = SmartRationDispenserLogic.evaluateMealBom(bomItems: [fish()], headcount: 200, wastePercentage: 0.1);
+      expect(ev.deductions.single.actualDeducted, 55);
+    });
+
+    test('بلا مكوّنات يُرفض التقييم', () {
+      expect(() => SmartRationDispenserLogic.evaluateMealBom(bomItems: const [], headcount: 10), throwsArgumentError);
+    });
+
+    test('سياسة الصرف تُحفظ وتُقرأ، والقيم المقلوبة تعود إلى الافتراضي', () {
+      const p = DispensePolicy(wastePct: 5, wholePacks: true, supplyDays: 10, criticalDays: 4);
+      final back = DispensePolicy.fromMap(p.toMap());
+      expect((back.wastePct, back.wholePacks, back.supplyDays, back.criticalDays), (5, true, 10, 4));
+      expect(DispensePolicy.fromMap({'supplyDays': 3, 'criticalDays': 5}).supplyDays, 7);
+    });
+  });
+
+  group('العبوات الكاملة وترحيل الكسور', () {
+    test('٣٧ علبة بكرتون ٢٤ ⇒ كرتون ويُرحَّل ١٣، ثم يكتمل كرتونٌ ثانٍ من المرحَّل', () {
+      final first = FractionCarry.settle(need: 37, carryIn: 0, available: 500, packFactor: 24, wholePacks: true);
+      expect((first.issuedBase, first.carryOut, first.packs, first.addedWholeUnit), (24, 13, 1, false));
+      final second = FractionCarry.settle(need: 37, carryIn: 13, available: 500, packFactor: 24, wholePacks: true);
+      expect((second.issuedBase, second.carryOut, second.packs, second.addedWholeUnit), (48, 2, 2, true));
+    });
+
+    test('بلا عبوات يُسوّى المرحَّل كله', () {
+      final s = FractionCarry.settle(need: 10, carryIn: 3, available: 100);
+      expect((s.issuedBase, s.carryOut), (13, 0));
+    });
+
+    test('المحرّك يبلّغ إضافة العبوة من المرحَّل', () {
+      const tuna = BomItemEntry(
+        itemId: 'tuna', itemName: 'تونة', unit: 'علبة', qtyPerPerson: 1, currentStock: 500,
+        carryIn: 13, packFactor: 24, packUnit: 'كرتون',
+      );
+      final ev = SmartRationDispenserLogic.evaluateMealBom(
+          bomItems: [tuna], headcount: 37, policy: const DispensePolicy(wholePacks: true));
+      final d = ev.deductions.single;
+      expect((d.actualDeducted, d.carryOut, d.packs), (48, 2, 2));
+      expect(ev.warnings.single, contains('عبوةٌ كاملة'));
+    });
+
+    test('المرحَّل يسقط بإغلاق الشهر وبالجرد المعتمد', () {
+      expect(FractionCarry.window('2026-10-20'), '2026-10-01');
+      expect(FractionCarry.alive('2026-09-30', '2026-10-02'), isFalse, reason: 'شهرٌ سابق');
+      expect(FractionCarry.window('2026-10-20', lastStocktakeClosed: '2026-10-15'), '2026-10-16');
+      expect(FractionCarry.alive('2026-10-14', '2026-10-20', lastStocktakeClosed: '2026-10-15'), isFalse);
+      expect(FractionCarry.alive('2026-10-17', '2026-10-20', lastStocktakeClosed: '2026-10-15'), isTrue);
+      // جردٌ في شهرٍ سابق لا يغيّر نافذة هذا الشهر.
+      expect(FractionCarry.window('2026-10-20', lastStocktakeClosed: '2026-09-28'), '2026-10-01');
+    });
+  });
+
+  group('القرار بثلاث درجات', () {
+    test('ضمن المقرر والرصيد آمن ⇒ يمر', () {
+      final v = IssueRules.judge(const IssueLineCheck(
+        itemId: 'rice', issuedBase: 40, balanceBefore: 1000, reorderLevel: 300, criticalLevel: 120, entitledBase: 50,
+      ));
+      expect(v.decision, RuleDecision.pass);
+      expect(v.reasons, isEmpty);
+    });
+
+    test('تحت حد إعادة الطلب ⇒ تنبيه بمبرر', () {
+      final v = IssueRules.judge(const IssueLineCheck(
+        itemId: 'rice', issuedBase: 40, balanceBefore: 320, reorderLevel: 300, criticalLevel: 120,
+      ));
+      expect(v.decision, RuleDecision.softWarningRequiresReason);
+    });
+
+    test('تجاوز الاستحقاق تجاوزًا طفيفًا ⇒ تنبيه، وفوق الهامش ⇒ قفل', () {
+      IssueVerdict j(double already) => IssueRules.judge(IssueLineCheck(
+            itemId: 'rice', issuedBase: 30, balanceBefore: 1000, entitledBase: 100, alreadyIssuedBase: already,
+          ));
+      expect(j(70).decision, RuleDecision.pass);
+      expect(j(75).decision, RuleDecision.softWarningRequiresReason);
+      expect(j(90).decision, RuleDecision.hardLockRequiresOwnerSign);
+    });
+
+    test('يمس المخزون الحرج ⇒ قفل بتوقيع الآمر', () {
+      final v = IssueRules.judge(const IssueLineCheck(
+        itemId: 'rice', issuedBase: 40, balanceBefore: 150, reorderLevel: 300, criticalLevel: 120,
+      ));
+      expect(v.decision, RuleDecision.hardLockRequiresOwnerSign);
+      expect(v.reasons.single, contains('الاستراتيجي'));
+    });
+
+    test('الأشدّ يغلب', () {
+      expect(
+        RuleDecision.worst([RuleDecision.pass, RuleDecision.hardLockRequiresOwnerSign, RuleDecision.softWarningRequiresReason]),
+        RuleDecision.hardLockRequiresOwnerSign,
+      );
+    });
+
+    test('قواعد الجهة: warn تنبيه وlock قفل وblock منع، وnotify كما كان', () {
+      final engine = RulesEngine();
+      final r = engine.run(
+        "IF stock('أرز') < 100 THEN warn('الأرز قارب حد الطلب')\n"
+        "IF stock('سكر') < 10 THEN lock('السكر مخزون استراتيجي')\n"
+        "IF qty() > 0 THEN notify('صرف')",
+        {'stockMap': {'أرز': 50, 'سكر': 5}, 'qty': 3},
+      );
+      expect(r.warnings, ['الأرز قارب حد الطلب']);
+      expect(r.locks, ['السكر مخزون استراتيجي']);
+      expect(r.notifications, ['صرف']);
+      expect(r.blocked, isFalse);
+      expect(r.decision, RuleDecision.hardLockRequiresOwnerSign);
+    });
+  });
+
+  group('أيام الكفاية', () {
+    test('الحد الديناميكي = حاجة الفرد × القوة × الأيام، والحرج × ٣', () {
+      // ٠٫٢ كجم أرز للفرد يوميًا × ٥٠٠ فرد.
+      final l = WarehouseLimits.supplyLevels(dailyPerPerson: 0.2, strength: 500, staticMin: 100);
+      expect((l.dailyNeed, l.dynamicMin, l.reorderLevel, l.criticalLevel), (100, 700, 700, 300));
+      expect(l.daysOfCover(450), 4.5);
+    });
+
+    test('الحد المضبوط أرضيةٌ لا يُنزل تحتها', () {
+      final l = WarehouseLimits.supplyLevels(dailyPerPerson: 0.2, strength: 10, staticMin: 100);
+      expect(l.reorderLevel, 100);
+    });
+
+    test('بلا قوة أو حاجة لا حدّ', () {
+      expect(WarehouseLimits.dynamicMin(dailyPerPerson: 0.2, strength: 0), 0);
+      expect(DaysOfSupply.none.daysOfCover(10), isNull);
+    });
+  });
+
+  group('مؤشر الانحراف التمويني', () {
+    VarianceLevel c(double actual) => VarianceIndicator.classify(standard: 100, actual: actual);
+
+    test('±٥٪ أخضر، والنقص حتى ١٥٪ يبقى ضمن المعيار', () {
+      expect(c(104), VarianceLevel.normal);
+      expect(c(96), VarianceLevel.normal);
+      expect(c(86), VarianceLevel.normal);
+    });
+
+    test('نقصٌ فوق ١٥٪ أصفر، وزيادةٌ فوق ٥٪ حمراء', () {
+      expect(c(84), VarianceLevel.underIssued);
+      expect(c(106), VarianceLevel.overIssued);
+    });
+
+    test('صرفٌ بلا معيار تجاوز', () {
+      expect(VarianceIndicator.classify(standard: 0, actual: 3), VarianceLevel.overIssued);
+      expect(VarianceIndicator.classify(standard: 0, actual: 0), VarianceLevel.normal);
+      expect(VarianceIndicator.deviationPct(standard: 200, actual: 230), 15);
+    });
+
+    test('سطر المقارنة يحمل مستواه', () {
+      const row = ActualRow(itemId: 'r', itemName: 'أرز', unitName: 'كجم', entitled: 100, issued: 130, returned: 10);
+      expect(row.variance, VarianceLevel.overIssued);
+      expect(VarianceIndicator.summary([row.variance, VarianceLevel.normal])[VarianceLevel.overIssued], 1);
+    });
+  });
+
+  group('قوة الوجبات', () {
+    test('الوجبة بلا عدد تأخذ قوة اليوم', () {
+      const m = MealHeadcount(dayTotal: 300, dinnerHeadcount: 240);
+      expect((m.forMeal('BREAKFAST'), m.forMeal('LUNCH'), m.forMeal('DINNER')), (300, 300, 240));
+      expect(m.isExplicit('DINNER'), isTrue);
+      expect(MealHeadcount.validate(-1), isNotNull);
+    });
+  });
+}
+// ==================== END FILE: test/ration_dispenser_test.dart ====================
+
+// ==================== FILE: test/entitlement_groups_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/entitlement_groups.dart';
+import 'package:imdad/domain/entitlements.dart';
+
+/// مجموعات الاستحقاق: صنفٌ واحد في التفريدة (بقوليات) يُصرف من عدة أصناف في
+/// المخزن، فيساوي مجموع المصروف منها — بوحدة المجموعة — مستحقَّه.
+void main() {
+  EntitlementGroup legumes({GroupSplit split = GroupSplit.byStock, bool whole = true}) => EntitlementGroup(
+        id: 'leg',
+        name: 'بقوليات',
+        unitName: 'كجم',
+        monthlyPerPerson: 5.4,
+        split: split,
+        wholeUnits: whole,
+        members: const [
+          GroupMember(itemId: 'fava', itemName: 'فول علب ٤٠٠ جم', perBase: 0.4, share: 50),
+          GroupMember(itemId: 'beans', itemName: 'فاصوليا', perBase: 1, share: 30),
+          GroupMember(itemId: 'lentils', itemName: 'عدس', perBase: 1, share: 20),
+        ],
+      );
+  double sum(GroupAllocation a) => a.lines.fold<double>(0, (s, l) => s + l.groupQty);
+  double qty(GroupAllocation a, String id) => a.lines.firstWhere((l) => l.itemId == id).baseQty;
+
+  group('التوزيع', () {
+    test('حسب الرصيد: من كل صنفٍ بنسبة رصيده، والمجموع = المستحق', () {
+      final a = GroupAllocator.allocate(legumes(), 150, stock: {'fava': 500, 'beans': 100, 'lentils': 0});
+      expect(qty(a, 'fava'), 250, reason: '١٠٠ كجم = ٢٥٠ علبة');
+      expect(qty(a, 'beans'), 50);
+      expect(a.lines.any((l) => l.itemId == 'lentils'), isFalse);
+      expect((sum(a), a.shortage), (150, 0));
+    });
+
+    test('نسبٌ ثابتة: ما لا يكفيه رصيده يُكمَّل من الباقين بنسبهم، وبعلبٍ صحيحة', () {
+      final a = GroupAllocator.allocate(legumes(split: GroupSplit.shares), 100,
+          stock: {'fava': 1000, 'beans': 1000, 'lentils': 10});
+      expect(qty(a, 'lentils'), 10, reason: 'رصيده كله');
+      expect(qty(a, 'fava'), 140, reason: '٥٦٫٢٥ كجم ⇒ ١٤٠ علبة صحيحة');
+      expect(qty(a, 'beans'), 34);
+      expect(sum(a), 100);
+    });
+
+    test('بالأولوية: الأول حتى ينفد ثم الذي يليه', () {
+      final a = GroupAllocator.allocate(legumes(split: GroupSplit.priority), 250,
+          stock: {'fava': 500, 'beans': 100, 'lentils': 100});
+      expect((qty(a, 'fava'), qty(a, 'beans')), (500, 50));
+      expect(a.lines.length, 2);
+    });
+
+    test('رصيدٌ لا يكفي: يُصرف المتاح كله ويُذكر النقص', () {
+      final a = GroupAllocator.allocate(legumes(), 400, stock: {'fava': 500, 'beans': 100, 'lentils': 0});
+      expect((a.allocated, a.shortage), (300, 100));
+    });
+
+    test('بلا رصيدٍ معروف: بالتساوي، وبالكسور إن لم تُطلب الوحدات الصحيحة', () {
+      final a = GroupAllocator.allocate(legumes(whole: false), 90);
+      expect(a.lines.map((l) => l.groupQty), [30, 30, 30]);
+      expect(qty(a, 'fava'), 75);
+    });
+
+    test('يُحصر في الأصناف الموجودة في السند', () {
+      final a = GroupAllocator.allocate(legumes(), 60, stock: {'fava': 500, 'beans': 100, 'lentils': 100}, only: {'beans', 'lentils'});
+      expect((qty(a, 'beans'), qty(a, 'lentils')), (30, 30));
+    });
+  });
+
+  group('الاحتساب التلقائي في الصرف والتحويل', () {
+    test('المجموعة تغلب مقرر الصنف العضو، والصنف خارجها بمقرره', () {
+      final r = EntitlementFill.compute(
+        entitlements: const [
+          Entitlement(itemId: 'rice', qtyPerPerson: 4.98, measureUnitName: 'كجم'),
+          Entitlement(itemId: 'fava', qtyPerPerson: 99),
+        ],
+        groups: EntitlementGroups([legumes()]),
+        strength: 100,
+        days: 30,
+        stock: {'fava': 2000, 'beans': 0, 'lentils': 0},
+        exists: (_) => true,
+      );
+      final rice = r.lines.firstWhere((l) => l.itemId == 'rice');
+      expect((rice.qty, rice.unitName), (498, 'كجم'));
+      final fava = r.lines.where((l) => l.itemId == 'fava').single;
+      expect((fava.qty, fava.groupId), (1350, 'leg'), reason: '٥٫٤ × ١٠٠ = ٥٤٠ كجم = ١٣٥٠ علبة');
+      expect(r.shortages, isEmpty);
+    });
+
+    test('النقص يُوصف بالمجموعة', () {
+      final r = EntitlementFill.compute(
+        entitlements: const [],
+        groups: EntitlementGroups([legumes()]),
+        strength: 100,
+        days: 30,
+        stock: {'fava': 100},
+        exists: (_) => true,
+      );
+      expect(r.shortages.single, contains('بقوليات: نقص 500 كجم من 540'));
+    });
+  });
+
+  group('الحسابات والتخزين', () {
+    final gs = EntitlementGroups([legumes()]);
+
+    test('تجميع الأعضاء إلى حساب مجموعتهم بوحدتها', () {
+      final p = gs.pool({'fava': 250, 'beans': 20, 'rice': 7});
+      expect(p, {'grp:leg': 120, 'rice': 7});
+      expect(EntitlementGroups.isGroupKey(gs.accountKeyOf('beans')), isTrue);
+    });
+
+    test('يُحفظ ويُقرأ، والتالف يسقط وحده', () {
+      final r = EntitlementGroups.fromList([...gs.toList(), {'id': '', 'name': 'x'}, 'bad']);
+      expect(r.groups.single.members.length, 3);
+      expect(r.groups.single.split, GroupSplit.byStock);
+      expect(EntitlementGroups.fromList('x').isEmpty, isTrue);
+    });
+
+    test('الصنف في مجموعةٍ واحدة وحدها، والنسب مطلوبة لطريقتها', () {
+      final twice = EntitlementGroups([
+        legumes(),
+        const EntitlementGroup(id: 'g2', name: 'أخرى', unitName: 'كجم', monthlyPerPerson: 1,
+            members: [GroupMember(itemId: 'fava', itemName: 'فول', perBase: 1)]),
+      ]);
+      expect(twice.validate(), contains('في مجموعتين'));
+      const noShares = EntitlementGroup(id: 'g', name: 'بهارات', unitName: 'كجم', monthlyPerPerson: 0.31,
+          split: GroupSplit.shares, members: [GroupMember(itemId: 'a', perBase: 1)]);
+      expect(noShares.validate(), contains('نسب'));
+      expect(gs.validate(), isNull);
+    });
+
+    test('تخمين المعامل من الوحدة واسم الصنف', () {
+      expect(GroupUnitGuess.perBase('كجم', 'علبة', 'فول مدمس ٤٠٠ جم'), 0.4);
+      expect(GroupUnitGuess.perBase('كجم', 'كجم', ''), 1);
+      expect(GroupUnitGuess.perBase('كجم', 'جرام', ''), 0.001);
+      expect(GroupUnitGuess.perBase('لتر', 'علبة', 'حليب 250 مل'), 0.25);
+      expect(GroupUnitGuess.perBase('كجم', 'كرتون', 'بهارات'), isNull);
+    });
+  });
+}
+// ==================== END FILE: test/entitlement_groups_test.dart ====================
+
+// ==================== FILE: test/entitlement_scope_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/entitlement_scope.dart';
+
+/// نطاق الاستحقاق: قوة النطاق وما وصله — بلا عدٍّ مزدوج لمخزن المعسكر، وبلا
+/// مسودةٍ ولا ملغى.
+void main() {
+  const units = [
+    ScopeUnit(id: 'A', name: 'المعسكر أ', facilityIds: ['kA']),
+    ScopeUnit(id: 'A1', name: 'الكتيبة ١', parentId: 'A'),
+    ScopeUnit(id: 'B', name: 'المعسكر ب'),
+  ];
+  const whs = [
+    ScopeWarehouse(name: 'الرئيسي', isMain: true, feedsAll: true),
+    ScopeWarehouse(name: 'مخزن أ', campIds: ['A']),
+    ScopeWarehouse(name: 'مخزن ب', campIds: ['B']),
+  ];
+  const moves = [
+    ScopeMove(kind: ScopeMoveKind.transfer, itemId: 'rice', baseQty: 100, warehouse: 'الرئيسي', destWarehouse: 'مخزن أ', campId: 'A'),
+    ScopeMove(kind: ScopeMoveKind.issue, itemId: 'rice', baseQty: 80, warehouse: 'مخزن أ', unitId: 'A1'),
+    ScopeMove(kind: ScopeMoveKind.issue, itemId: 'rice', baseQty: 20, warehouse: 'الرئيسي', unitId: 'A1'),
+    ScopeMove(kind: ScopeMoveKind.issue, itemId: 'rice', baseQty: 7, warehouse: 'الرئيسي', facilityId: 'kA'),
+    ScopeMove(kind: ScopeMoveKind.returnIn, itemId: 'rice', baseQty: 5, warehouse: 'مخزن أ', unitId: 'A1'),
+    ScopeMove(kind: ScopeMoveKind.returnIn, itemId: 'rice', baseQty: 3, warehouse: 'الرئيسي', unitId: 'A1'),
+    ScopeMove(kind: ScopeMoveKind.transfer, itemId: 'rice', baseQty: 10, warehouse: 'مخزن أ', destWarehouse: 'الرئيسي'),
+    ScopeMove(kind: ScopeMoveKind.issue, itemId: 'rice', baseQty: 50, warehouse: 'الرئيسي', unitId: 'A1', status: 'CANCELLED'),
+    ScopeMove(kind: ScopeMoveKind.transfer, itemId: 'rice', baseQty: 40, warehouse: 'الرئيسي', destWarehouse: 'مخزن ب', campId: 'B'),
+    ScopeMove(kind: ScopeMoveKind.issue, itemId: 'rice', baseQty: 30, warehouse: 'مخزن ب', unitId: 'B'),
+  ];
+  ResolvedScope r(ScopeKind k, String id) => EntitlementScopes.resolve(k, id, units: units, warehouses: whs);
+
+  test('مخزن المعسكر: غير رئيسي ويغذّيه وحده', () {
+    expect(EntitlementScopes.ownStoresOf('A', whs), {'مخزن أ'});
+  });
+
+  test('المعسكر ومخزنه: المحوَّل إليه + المصروف من خارجه − المرتجع إلى خارجه، والداخلي لا يُعدّ', () {
+    final f = EntitlementScopes.flows(r(ScopeKind.camp, 'A'), moves)['rice']!;
+    expect(f.transferredIn, 100);
+    expect(f.issuedDirect, 27, reason: '٢٠ للكتيبة + ٧ للمطبخ من الرئيسي');
+    expect(f.internalIssued, 80, reason: 'صرف مخزن المعسكر لوحدته');
+    expect(f.returned, 13, reason: '٣ إلى الرئيسي + ١٠ محوَّلة منه، لا الخمسة إلى مخزنه');
+    expect(f.delivered, 114);
+  });
+
+  test('الجهة كلها: الصرف للمستفيدين ناقص المرتجع، والتحويل داخلي، والملغى لا يدخل', () {
+    final f = EntitlementScopes.flows(r(ScopeKind.all, ''), moves)['rice']!;
+    expect((f.issuedDirect, f.returned, f.transferredIn), (137, 8, 0));
+  });
+
+  test('الوحدة: صرفها من أي مستودع ناقص مرتجعها', () {
+    final f = EntitlementScopes.flows(r(ScopeKind.unit, 'A1'), moves)['rice']!;
+    expect((f.issuedDirect, f.returned), (100, 8));
+  });
+
+  test('المستودع: ما خرج منه صرفًا وتحويلًا، ناقص المرتجع إليه', () {
+    final f = EntitlementScopes.flows(r(ScopeKind.warehouse, 'مخزن أ'), moves)['rice']!;
+    expect((f.issuedDirect, f.transferredIn, f.returned), (80, 10, 5));
+  });
+
+  group('القوة', () {
+    const rows = [
+      ScopeStrength(date: 'd1', unitId: 'A', campId: 'A', campMode: true, total: 300),
+      ScopeStrength(date: 'd1', unitId: 'A1', campId: 'A', total: 120),
+      ScopeStrength(date: 'd2', unitId: 'A', campId: 'A', campMode: true, total: 310),
+      ScopeStrength(date: 'd1', unitId: 'B', campId: 'B', campMode: true, total: 50),
+    ];
+    Map<String, double> p(ResolvedScope s) => EntitlementScopes.personsByDay(s, rows, units: units);
+
+    test('تفصيل الوحدات يغلب سطر المعسكر في يومه، ولكل معسكرٍ حكمه', () {
+      expect(p(r(ScopeKind.camp, 'A')), {'d1': 120, 'd2': 310});
+      expect(p(r(ScopeKind.all, '')), {'d1': 170, 'd2': 310});
+    });
+
+    test('الوحدة الفرعية سطورها وحدها، والمستودع قوة المعسكرات التي يغذّيها', () {
+      expect(p(r(ScopeKind.unit, 'A1')), {'d1': 120});
+      expect(p(r(ScopeKind.warehouse, 'مخزن ب')), {'d1': 50});
+      expect(p(r(ScopeKind.warehouse, 'الرئيسي')), {'d1': 170, 'd2': 310});
+    });
+
+    test('معرّفٌ مجهول: نطاقٌ فارغ لا الجهة كلها', () {
+      expect(p(r(ScopeKind.camp, 'X')), isEmpty);
+      expect(EntitlementScopes.flows(r(ScopeKind.camp, 'X'), moves), isEmpty);
+    });
+  });
+}
+// ==================== END FILE: test/entitlement_scope_test.dart ====================
+
+// ==================== FILE: test/actual_entitlement_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/date_span.dart';
+import 'package:imdad/domain/entitlement_actual.dart';
+import 'package:imdad/domain/entitlements.dart';
+
+/// حساب الاستحقاق الفعلي: الفترات، وخصم المرتجع، ومصدرا الاستحقاق.
+
+void main() {
+  group('حلّ الفترة', () {
+    test('اليومي يوم واحد', () {
+      expect(PeriodKind.resolve(PeriodKind.daily, '2026-03-15').days, 1);
+    });
+
+    test('الأسبوعي يبدأ السبت لا الاثنين', () {
+      // ٢٠٢٦-٠٣-١٥ يوم أحد. أسبوع العمل هنا سبت–جمعة، فبدؤه بالاثنين يقسم
+      // الأسبوع الميداني على تقريرين.
+      final span = PeriodKind.resolve(PeriodKind.weekly, '2026-03-15');
+      expect(DateTime.parse(span.start).weekday, DateTime.saturday);
+      expect(span.days, 7);
+      expect(span.contains('2026-03-15'), isTrue);
+    });
+
+    test('السبت نفسه يبدأ أسبوعه لا الذي قبله', () {
+      final span = PeriodKind.resolve(PeriodKind.weekly, '2026-03-14');
+      expect(span.start, '2026-03-14');
+    });
+
+    test('الشهري يغطي الشهر كاملًا', () {
+      final span = PeriodKind.resolve(PeriodKind.monthly, '2026-02-15');
+      expect(span.start, '2026-02-01');
+      expect(span.end, '2026-02-28');
+      expect(span.days, 28);
+    });
+
+    test('المخصص يستعمل التاريخين المعطَيين', () {
+      final span = PeriodKind.resolve(
+        PeriodKind.custom,
+        '2026-03-01',
+        customStart: '2026-03-10',
+        customEnd: '2026-03-20',
+      );
+      expect(span.days, 11);
+    });
+  });
+
+  group('المصروف والمرتجع', () {
+    List<ConsumptionMove> moves(List<(String, String, double)> raw, {bool active = true}) => [
+          for (final (id, type, qty) in raw)
+            ConsumptionMove(itemId: id, type: type, baseQty: qty, active: active),
+        ];
+
+    test('المرتجع يُخصم من المصروف', () {
+      // وحدة أخذت ١٠٠ وردّت ٣٠: استهلكت ٧٠ لا ١٠٠. حصرُ الحساب في الصرف يحرمها
+      // من استحقاقها في الشهر التالي.
+      final rows = ActualEntitlement.compute(
+        entitled: const {'i1': 100},
+        moves: moves([('i1', 'OUT', 100), ('i1', 'RETURN_IN', 30)]),
+      );
+      expect(rows.single.consumed, 70);
+      expect(rows.single.balance, 30);
+    });
+
+    test('الوارد والتحويل والافتتاحي ليست استهلاكًا', () {
+      final rows = ActualEntitlement.compute(
+        entitled: const {'i1': 100},
+        moves: moves([
+          ('i1', 'IN', 500),
+          ('i1', 'TRANSFER', 200),
+          ('i1', 'OPENING', 900),
+          ('i1', 'OUT', 40),
+        ]),
+      );
+      expect(rows.single.consumed, 40, reason: 'حُسبت حركة مستودع استهلاكًا');
+    });
+
+    test('السند غير الفعّال لا يدخل الحساب', () {
+      final rows = ActualEntitlement.compute(
+        entitled: const {'i1': 100},
+        moves: moves([('i1', 'OUT', 100)], active: false),
+      );
+      expect(rows.single.consumed, 0, reason: 'حُسبت مسودة أو سند ملغى');
+    });
+
+    test('صنف صُرف بلا استحقاق يُعلَّم', () {
+      final rows = ActualEntitlement.compute(
+        entitled: const {},
+        moves: moves([('i9', 'OUT', 10)]),
+      );
+      expect(rows.single.unentitled, isTrue);
+      expect(rows.single.ratio, 0, reason: 'قسمة على صفر');
+    });
+
+    test('الترتيب بأبعد انحراف لا بأكبر كمية', () {
+      final rows = ActualEntitlement.compute(
+        entitled: const {'كبير': 1000, 'منحرف': 10},
+        moves: moves([('كبير', 'OUT', 995), ('منحرف', 'OUT', 400)]),
+      );
+      expect(rows.first.itemId, 'منحرف');
+    });
+
+    test('الإجماليات تجمع الصافي لا المصروف وحده', () {
+      final rows = ActualEntitlement.compute(
+        entitled: const {'i1': 100, 'i2': 50},
+        moves: moves([
+          ('i1', 'OUT', 80),
+          ('i1', 'RETURN_IN', 10),
+          ('i2', 'OUT', 60),
+        ]),
+      );
+      final t = ActualEntitlement.totals(rows);
+      expect(t.entitled, 150);
+      expect(t.consumed, 130);
+      expect(t.balance, 20);
+    });
+  });
+
+  group('المستحق من نسب المقرر', () {
+    const scale = Entitlement(
+      itemId: 'i1',
+      qtyPerPerson: 30, // ٣٠ كجم شهريًا للفرد ⇒ ١ كجم يوميًا
+      measureFactor: 1,
+    );
+
+    test('المعدل اليومي × متوسط القوة × الأيام', () {
+      final out = ActualEntitlement.fromScale(
+        scales: const [scale],
+        personsByDay: const {'2026-03-01': 100, '2026-03-02': 100},
+        days: 2,
+      );
+      expect(out['i1'], 200);
+    });
+
+    test('اليوم غير المسجّل لا يخفض المتوسط', () {
+      // يومان مسجّلان بقوة ١٠٠ ويوم ثالث بلا تفريدة: المتوسط ١٠٠ لا ٦٦٫٦.
+      // اعتبار اليوم صفرًا يخفض استحقاق الوحدة بسبب إهمال إداري لا بسبب نقص
+      // في قوتها.
+      final out = ActualEntitlement.fromScale(
+        scales: const [scale],
+        personsByDay: const {'2026-03-01': 100, '2026-03-02': 100, '2026-03-03': 0},
+        days: 3,
+      );
+      expect(out['i1'], 300);
+    });
+
+    test('بلا تفريدة إطلاقًا ⇒ صفر لا انهيار', () {
+      final out = ActualEntitlement.fromScale(
+        scales: const [scale],
+        personsByDay: const {},
+        days: 30,
+      );
+      expect(out['i1'], 0);
+    });
+
+    test('وحدة القياس تُحوَّل إلى وحدة الأساس', () {
+      // كيسان شهريًا للفرد، والكيس ٤٠ كجم ⇒ ٨٠ كجم شهريًا.
+      const bags = Entitlement(itemId: 'i2', qtyPerPerson: 2, measureFactor: 40);
+      final out = ActualEntitlement.fromScale(
+        scales: const [bags],
+        personsByDay: const {'2026-03-01': 30},
+        days: 30,
+      );
+      expect(out['i2'], closeTo(80 * 30, 0.01));
+    });
+  });
+
+  group('مدى التواريخ', () {
+    test('المقارنة النصية ترتيبها ترتيب الزمن', () {
+      const span = DateSpan('2026-03-01', '2026-03-31');
+      expect(span.contains('2026-03-15'), isTrue);
+      expect(span.contains('2026-04-01'), isFalse);
+      expect(span.contains('2026-02-28'), isFalse);
+    });
+
+    test('المدى المقلوب صفر أيام ولا يرمي', () {
+      const span = DateSpan('2026-03-10', '2026-03-01');
+      expect(span.days, 0);
+      expect(span.isValid, isFalse);
+      expect(span.dates, isEmpty);
+    });
+  });
+}
+// ==================== END FILE: test/actual_entitlement_test.dart ====================
+
+// ==================== FILE: test/consumption_standard_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/entitlement_account_repo.dart';
+import 'package:imdad/data/repos/ration_repo.dart';
+import 'package:imdad/domain/consumption_standard.dart';
+import 'package:imdad/domain/entitlement_groups.dart';
+import 'package:imdad/domain/group_classifier.dart';
+import 'package:imdad/domain/official_rations.dart';
+
+/// معيار الاستهلاك، ومصادر المقررات الأربعة، وتصنيف الأصناف إلى مجموعات.
+void main() {
+  group('معيار الاستهلاك', () {
+    ConsumptionRecord rec(String d, String f, String item, double q) =>
+        ConsumptionRecord(date: d, facilityId: f, itemId: item, baseQty: q);
+
+    test('استهلاك الفرد = المستهلك ÷ أيام الأفراد، ويُجمع المرفق واليوم مرة واحدة', () {
+      final r = ConsumptionStandard.compute(
+        [
+          rec('2026-10-01', 'k1', 'rice', 100),
+          rec('2026-10-01', 'k1', 'oil', 10),
+          rec('2026-10-02', 'k1', 'rice', 100),
+          rec('2026-10-01', 'k2', 'rice', 50),
+        ],
+        strengthOf: (f, d) => f == 'k1' ? 100 : 50,
+      );
+      // أيام الأفراد: k1 يومان × ١٠٠ + k2 يوم × ٥٠ = ٢٥٠.
+      expect(r.personDays, 250);
+      expect(r.perPersonDaily['rice'], closeTo(250 / 250, 1e-9));
+      expect(r.perPersonDaily['oil'], closeTo(10 / 250, 1e-9));
+      expect((r.recordedDays, r.facilities), (2, 2));
+      expect(r.monthly['rice'], closeTo(30, 1e-9));
+    });
+
+    test('مرفقٌ بلا قوةٍ في يوم استهلاكه يُسقط ولا يُقسم على صفر', () {
+      final r = ConsumptionStandard.compute(
+        [rec('2026-10-01', 'k1', 'rice', 100), rec('2026-10-01', 'k2', 'rice', 999)],
+        strengthOf: (f, d) => f == 'k1' ? 100 : 0,
+      );
+      expect(r.perPersonDaily['rice'], 1);
+      expect(r.missingStrength, 1);
+      final none = ConsumptionStandard.compute([rec('2026-10-01', 'k2', 'rice', 5)], strengthOf: (_, __) => 0);
+      expect((none.isEmpty, none.personDays), (true, 0));
+    });
+
+    test('أعضاء المجموعة يُجمعون بوحدتها، ومقرّرها من استهلاكهم', () {
+      final r = ConsumptionStandard.compute(
+        [rec('2026-10-01', 'k', 'fava', 100), rec('2026-10-01', 'k', 'beans', 10)],
+        strengthOf: (_, __) => 100,
+      );
+      const groups = EntitlementGroups([
+        EntitlementGroup(id: 'g', name: 'بقوليات', unitName: 'كجم', monthlyPerPerson: 5, members: [
+          GroupMember(itemId: 'fava', perBase: 0.4),
+          GroupMember(itemId: 'beans', perBase: 1),
+        ]),
+      ]);
+      final c = r.asEntitlements(groups);
+      expect(c.entitlements, isEmpty, reason: 'الأعضاء لا مقرر فرديًّا لهم');
+      // (١٠٠ × ٠٫٤ + ١٠) ÷ ١٠٠ فرد = ٠٫٥ كجم/يوم ⇒ ١٥ كجم/شهر.
+      expect(c.groups.groups.single.monthlyPerPerson, closeTo(15, 1e-9));
+    });
+  });
+
+  group('مصادر المقررات', () {
+    test('معيار 1 و2 و3 والاستهلاك تُحفظ وتُقرأ، واليدوي الافتراضي', () {
+      expect(const RationPlanConfig().source, RationSource.manual);
+      for (final s in RationSource.values) {
+        final c = const RationPlanConfig().copyWith(source: s, consumptionDays: 7);
+        final back = RationPlanConfig.fromMap(c.toMap());
+        expect(back.source, s, reason: s.name);
+        expect(back.consumptionDays, 7);
+      }
+      final three = const RationPlanConfig().copyWith(source: RationSource.standard3);
+      expect((three.standard, three.variantFor(RationStandard.compact27)), (RationStandard.compact27, RationVariant.alternate));
+      expect(RationStandard.detailed32.label, 'معيار 1');
+      expect(RationSource.consumption.label, 'معيار الاستهلاك');
+    });
+
+    test('نافذةٌ غير معروفة ترجع إلى ٣٠ يومًا', () {
+      expect(RationPlanConfig.fromMap({'consumption': true, 'consumptionDays': 99}).consumptionDays, 30);
+    });
+  });
+
+  group('تصنيف الأصناف إلى مجموعات', () {
+    int n = 0;
+    String id() => 'g${n++}';
+
+    test('البقوليات والبهارات مجموعتان، وصنفٌ وحيد لا يُجمَّع', () {
+      final g = GroupClassifier.propose(const [
+        ClassifierItem(id: '1', name: 'فول مدمس ٤٠٠ جم', baseUnit: 'علبة'),
+        ClassifierItem(id: '2', name: 'فاصوليا بيضاء', baseUnit: 'كجم'),
+        ClassifierItem(id: '3', name: 'عدس أحمر', baseUnit: 'كجم'),
+        ClassifierItem(id: '4', name: 'كمون', baseUnit: 'كجم'),
+        ClassifierItem(id: '5', name: 'كركم', baseUnit: 'كجم'),
+        ClassifierItem(id: '6', name: 'أرز بسمتي', baseUnit: 'كجم'),
+        ClassifierItem(id: '7', name: 'دقيق أبيض', baseUnit: 'كجم'),
+        ClassifierItem(id: '8', name: 'طاولة', baseUnit: 'قطعة', isAsset: true),
+      ], newId: id);
+      final by = {for (final x in g) x.stdCode: x};
+      expect(by.keys, containsAll(['legumes', 'spices']));
+      expect(by['legumes']!.members.map((m) => m.itemId).toSet(), {'1', '2', '3'});
+      expect(by['legumes']!.members.firstWhere((m) => m.itemId == '1').perBase, 0.4, reason: 'علبة ٤٠٠ جم');
+      expect(by['spices']!.members.map((m) => m.itemId).toSet(), {'4', '5'});
+      expect(by.containsKey('rice'), isFalse, reason: 'صنفٌ واحد');
+      expect(by.containsKey('egg'), isFalse, reason: '«أبيض» ليست «بيض»');
+      expect(by['legumes']!.monthlyPerPerson, 5.4);
+    });
+
+    test('ما في مجموعةٍ قائمة لا يدخل أخرى، وسطرٌ له مجموعةٌ لا يُقترح ثانيةً', () {
+      const items = [
+        ClassifierItem(id: '1', name: 'فول', baseUnit: 'كجم'),
+        ClassifierItem(id: '2', name: 'عدس', baseUnit: 'كجم'),
+        ClassifierItem(id: '3', name: 'فاصوليا', baseUnit: 'كجم'),
+      ];
+      expect(GroupClassifier.propose(items, existingCodes: {'legumes'}, newId: id), isEmpty);
+      final g = GroupClassifier.propose(items, taken: {'1'}, newId: id);
+      expect(g.single.members.map((m) => m.itemId).toSet(), {'2', '3'});
+    });
+  });
+
+  group('طلبية من نسب الاستحقاق ومن الاستهلاك', () {
+    late AppDatabase db;
+    setUp(() async {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      await CatalogRepo(db).saveItem(id: 'rice', code: 'R', name: 'أرز', baseUnit: 'كجم');
+      await DailyRepo(db).saveEntitlement(
+          itemId: 'rice', itemName: 'أرز', qtyPerPerson: 3, measureUnitName: 'كجم', measureFactor: 1);
+    });
+    tearDown(() => db.close());
+
+    test('نسب الاستحقاق المحفوظة: المقرر ÷ ٣٠ × القوة × الأيام', () async {
+      final p = await RationRepo(db).planFromRates(consumption: false, headcount: 100, days: 10);
+      expect(p.lines.single.qty, 100, reason: '٣ ÷ ٣٠ × ١٠٠ × ١٠');
+      expect(p.lines.single.unitName, 'كجم');
+    });
+
+    test('معيار الاستهلاك: من سجل المطابخ بقوة المرفق، وبلا سجلٍّ يخرج فارغًا', () async {
+      expect((await RationRepo(db).planFromRates(consumption: true, windowDays: 7, headcount: 100, days: 10)).lines, isEmpty);
+      final today = DateTime.now();
+      final d = '${today.year}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+      await db.into(db.facilities).insert(FacilitiesCompanion.insert(id: 'k1', name: 'مطبخ'));
+      await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+          id: 'u1', name: 'وحدة', type: const Value('unit'), facilityId: const Value('k1')));
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+          id: 's1', unitId: 'u1', strengthDate: d, total: const Value(100)));
+      await db.into(db.kitchenLogs).insert(KitchenLogsCompanion.insert(
+          id: 'l1', facilityId: 'k1', date: d, itemId: const Value('rice'), baseQty: const Value(100)));
+      final c = await EntitlementAccountRepo(db).consumption(days: 7);
+      expect(c.perPersonDaily['rice'], closeTo(1, 1e-9), reason: '١٠٠ كجم ÷ ١٠٠ فرد');
+      final p = await RationRepo(db).planFromRates(consumption: true, windowDays: 7, headcount: 200, days: 5);
+      expect(p.lines.single.qty, closeTo(1000, 1e-6), reason: '١ × ٢٠٠ × ٥');
+    });
+  });
+}
+// ==================== END FILE: test/consumption_standard_test.dart ====================
+
+// ==================== FILE: test/personnel_auto_status_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/print/money_receipt_print.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/linkage_repo.dart';
+import 'package:imdad/domain/personnel_status.dart';
+import 'package:imdad/features/linkages/roster_tables.dart';
+
+/// الحالات الآلية للقوة البشرية، وأعمدة الكشف المختارة، وحقول سند الاستلام المالي.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('القواعد', () {
+    test('مفاتيح القواعد مطابقةٌ لمفاتيح LinkStatus', () {
+      expect(PersonnelRules.present, LinkStatus.present);
+      expect(PersonnelRules.absent, LinkStatus.absent);
+      expect(PersonnelRules.deserter, LinkStatus.deserter);
+    });
+
+    test('ما ينتهي ويُتجاوز: الإجازة والإذن والمهمة والمضافة — لا الغياب ولا الفرار', () {
+      for (final s in [LinkStatus.leave, LinkStatus.permission, LinkStatus.mission, 'مريض مستشفى']) {
+        expect(PersonnelRules.expires(s), isTrue, reason: s);
+      }
+      for (final s in [LinkStatus.present, LinkStatus.absent, LinkStatus.deserter, PersonnelRules.overdueOf(LinkStatus.leave), '']) {
+        expect(PersonnelRules.expires(s), isFalse, reason: s);
+      }
+      expect(LinkStatus.label(PersonnelRules.overdueOf(LinkStatus.leave)), 'متجاوز إجازة');
+      expect(LinkStatus.label(PersonnelRules.overdueOf(LinkStatus.permission)), 'متجاوز إذن');
+      expect(LinkStatus.label(PersonnelRules.overdueOf('مريض مستشفى')), 'متجاوز مريض مستشفى');
+    });
+
+    test('الانتقال يستحق في اليوم التالي للنهاية لا في يومها', () {
+      final today = DateTime(2026, 10, 22);
+      expect(dueTransition(status: LinkStatus.leave, toIso: '2026-10-22', today: today), isNull, reason: 'آخر يوم في الإجازة');
+      final t = dueTransition(status: LinkStatus.leave, toIso: '2026-10-21', today: today)!;
+      expect((t.status, t.fromIso, t.endedIso), ('overdue:leave', '2026-10-22', '2026-10-21'));
+      expect(dueTransition(status: LinkStatus.leave, toIso: '', today: today), isNull, reason: 'مستمرة');
+      expect(dueTransition(status: LinkStatus.leave, toIso: '2026-02-30', today: today), isNull, reason: 'تاريخ مستحيل');
+      expect(dueTransition(status: LinkStatus.absent, toIso: '2026-10-01', today: today), isNull);
+    });
+
+    test('أيام الحالة حتى اليوم', () {
+      final today = DateTime(2026, 10, 22);
+      int days(String s, String from, String to, [int stored = 0]) =>
+          statusDaysAsOf(status: s, fromIso: from, toIso: to, storedDays: stored, today: today);
+      expect(days(LinkStatus.leave, '2026-10-01', '2026-10-10'), 10, reason: 'المقررة شاملةً الطرفين');
+      expect(days(LinkStatus.leave, '2026-10-01', '2026-10-10', 7), 7, reason: 'المعدَّلة يدويًّا');
+      expect(days(LinkStatus.absent, '2026-10-20', ''), 3, reason: 'المفتوحة تزيد كل يوم');
+      expect(days(LinkStatus.present, '2026-10-01', ''), 0);
+      expect(overdueDays(status: 'overdue:leave', fromIso: '2026-10-20', today: today), 3);
+      // عبر تغيير التوقيت الصيفي لا يضيع يوم.
+      expect(daysInclusive(DateTime(2026, 3, 1), DateTime(2026, 4, 30)), 61);
+    });
+  });
+
+  group('المستودع', () {
+    late AppDatabase db;
+    late LinkageRepo repo;
+    setUp(() {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      repo = LinkageRepo(db);
+    });
+    tearDown(() => db.close());
+
+    Future<LinkPerson> person(String id) async => (await repo.personById(id))!;
+
+    test('إجازةٌ انتهت بلا عودة ← «متجاوز إجازة» تلقائيًّا، مرةً واحدة', () async {
+      await repo.insertPerson(const LinkPersonsCompanion(id: Value('p1'), fullName: Value('أحمد')));
+      await repo.insertPerson(const LinkPersonsCompanion(id: Value('p2'), fullName: Value('سالم')));
+      await repo.changeStatus(p: await person('p1'), status: LinkStatus.leave, fromIso: '2026-10-01', toIso: '2026-10-10');
+      await repo.changeStatus(p: await person('p2'), status: LinkStatus.leave, fromIso: '2026-10-01', toIso: '2026-10-30');
+
+      final today = DateTime(2026, 10, 14);
+      expect(await repo.applyAutoStatuses(today: today), 1);
+      final p1 = await person('p1');
+      expect((p1.status, p1.statusFrom, p1.statusTo), ('overdue:leave', '2026-10-11', ''));
+      expect((await person('p2')).status, LinkStatus.leave, reason: 'ما زالت في إجازتها');
+
+      final log = (await repo.statusLog('p1')).firstWhere((l) => l.actor == 'النظام');
+      expect((log.status, log.actor), ('overdue:leave', 'النظام'));
+      expect(log.notes, contains('تلقائي'));
+
+      // التكرار لا يكتب شيئًا، والتنبيه يذكر أيام التأخير.
+      expect(await repo.applyAutoStatuses(today: today), 0);
+      expect((await repo.statusLog('p1')).length, 2);
+      final alerts = await repo.getAlerts();
+      expect(alerts.where((a) => a.personId == 'p1' && a.title.startsWith('متجاوز إجازة')), hasLength(1));
+    });
+
+    test('العودة تعيده «موجودًا» وتحفظ أيام التأخير، والتغيير اليدوي يبقى ممكنًا', () async {
+      await repo.insertPerson(const LinkPersonsCompanion(id: Value('p1'), fullName: Value('أحمد')));
+      await repo.changeStatus(p: await person('p1'), status: LinkStatus.permission, fromIso: '2026-10-01', toIso: '2026-10-02');
+      await repo.applyAutoStatuses(today: DateTime(2026, 10, 4));
+      expect((await person('p1')).status, 'overdue:permission');
+
+      await repo.returnToWork(p: await person('p1'), action: kLinkReturnActions.first, now: DateTime(2026, 10, 5));
+      final p = await person('p1');
+      expect((p.status, p.statusFrom), (LinkStatus.present, '2026-10-05'));
+      final log = (await repo.statusLog('p1')).firstWhere((l) => l.returnAction.isNotEmpty);
+      expect(log.days, 3, reason: 'من 10-03 إلى 10-05');
+      expect(log.notes, contains('تأخر 3 يومًا'));
+
+      // يدويًّا: تمديد الإجازة إلى المستقبل لا يُمسّ.
+      await repo.changeStatus(p: p, status: LinkStatus.leave, fromIso: '2026-10-05', toIso: '2026-12-01');
+      expect(await repo.applyAutoStatuses(today: DateTime(2026, 10, 6)), 0);
+      expect((await person('p1')).status, LinkStatus.leave);
+    });
+
+    test('تاريخ المواصلة/المباشرة يُحرَّر: منه تبدأ «موجود» وإليه تُحسب أيام التأخير', () async {
+      await repo.insertPerson(const LinkPersonsCompanion(id: Value('p2'), fullName: Value('علي')));
+      await repo.changeStatus(p: await person('p2'), status: LinkStatus.permission, fromIso: '2026-10-01', toIso: '2026-10-02');
+      await repo.applyAutoStatuses(today: DateTime(2026, 10, 4));
+
+      // عاد فعلًا يوم 10-04 وسُجِّلت عودته يوم 10-09.
+      await repo.returnToWork(
+        p: await person('p2'),
+        action: kLinkReturnActions.last,
+        now: DateTime(2026, 10, 9),
+        date: '2026-10-04',
+      );
+      final p = await person('p2');
+      expect((p.status, p.statusFrom), (LinkStatus.present, '2026-10-04'));
+      final log = (await repo.statusLog('p2')).firstWhere((l) => l.returnAction.isNotEmpty);
+      expect((log.fromDate, log.days, log.returnAction), ('2026-10-04', 2, kLinkReturnActions.last));
+    });
+  });
+
+  group('أعمدة الكشف', () {
+    test('«م» دائمًا، والبقية بالاختيار وبترتيب الكشف', () {
+      expect(rosterColumns(null), hasLength(rosterHeaders.length));
+      final cols = rosterColumns({'الحالة', 'الاسم', 'غير معروف'});
+      expect([for (final i in cols) rosterHeaders[i]], ['م', 'الاسم', 'الحالة']);
+    });
+
+    test('الجداول تُطبع بالأعمدة المختارة والملخصات كما هي', () {
+      final p = LinkPerson(
+        id: 'p', fullName: 'أحمد', militaryNo: '77', rank: '', phone: '', phone2: '', photoPath: '', subUnit: '', camp: 'أ',
+        section: '', job: '', status: LinkStatus.leave, statusFrom: '2026-10-01', statusTo: '2026-10-10', statusDays: 0, notes: '',
+        createdBy: '', createdAt: DateTime(2026), updatedAt: DateTime(2026),
+      );
+      final secs = buildRosterSections([p], {rosterFullKey, 'sum:camp'}, columns: rosterColumns({'الاسم', 'أيام'}));
+      expect(secs.first.headers, ['م', 'الاسم', 'أيام']);
+      expect(secs.first.rows.single, ['1', 'أحمد', '١٠']);
+      expect(secs.last.headers, ['م', 'البند', 'العدد', 'النسبة']);
+    });
+  });
+
+  group('سند الاستلام المالي', () {
+    test('الحقل المملوء يأخذ قدر تسميته وقيمته معًا', () {
+      final amount = MoneyReceiptPrint.spec('مبلغ مالي رقماً:', MoneyReceiptPrint.figure(4000, 'sar'), 14);
+      final flex = MoneyReceiptPrint.flexOf(amount, blank: false);
+      expect(flex, greaterThanOrEqualTo('مبلغ مالي رقماً:'.length + '4,000.00 ر.س.'.length),
+          reason: 'كان الوزن من القيمة وحدها فتزحف الأرقام على التسمية');
+    });
+
+    test('النموذج الفارغ بتوزيعه كما كان', () {
+      expect(MoneyReceiptPrint.flexOf(MoneyReceiptPrint.spec('استلمت انا/', null, 26), blank: true), 26);
+      expect(MoneyReceiptPrint.flexOf(MoneyReceiptPrint.spec('بصفتي', null, 12), blank: true), 12);
+      expect(MoneyReceiptPrint.fitsOneLine([MoneyReceiptPrint.spec('بتاريخ', null, 14), MoneyReceiptPrint.spec('وذلك مقابل', null, 30)], blank: true), isTrue);
+    });
+
+    test('مبلغٌ كتابته طويلة يُطبع سطرين بدل أن يُضغط', () {
+      final long = MoneyReceiptPrint.words(125340.5, 'sar');
+      expect(
+          MoneyReceiptPrint.fitsOneLine(
+              [MoneyReceiptPrint.spec('مبلغ مالي رقماً:', MoneyReceiptPrint.figure(125340.5, 'sar'), 14), MoneyReceiptPrint.spec('كتابتاً', long, 30)],
+              blank: false),
+          isFalse);
+      expect(
+          MoneyReceiptPrint.fitsOneLine(
+              [MoneyReceiptPrint.spec('استلمت انا/', 'محمد قاسم', 26), MoneyReceiptPrint.spec('بصفتي', 'عامل', 12)],
+              blank: false),
+          isTrue);
+    });
+  });
+}
+// ==================== END FILE: test/personnel_auto_status_test.dart ====================
+
+// ==================== FILE: test/ration_order_unit_notes_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/security/auth_service.dart';
+import 'package:imdad/core/theme/app_theme.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/ration_repo.dart';
+import 'package:imdad/features/inventory/ration_order_screen.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// عمودا الوحدة والملاحظة في طلبية الإعاشة.
+///
+/// كانا معطَّلين أصلًا: الوحدة تُشتقّ دومًا من وحدة الأساس (factor: 1
+/// ثابتًا)، والملاحظة حقلٌ في طبقة البيانات بلا واجهةٍ تملؤه.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late AuthService auth;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    auth = AuthService(db);
+    await auth.createAdmin(username: 'admin', password: 'Test@12345');
+    await auth.login('admin', 'Test@12345');
+    await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+        id: 'wh1', name: 'الرئيسي', isMain: const Value(true)));
+    await db
+        .into(db.warehouses)
+        .insert(WarehousesCompanion.insert(id: 'wh2', name: 'الفرع'));
+    await CatalogRepo(db).saveItem(
+      code: 'X1',
+      name: 'دقيق',
+      baseUnit: 'كجم',
+      units: const [
+        ItemUnit(name: 'كجم', factor: 1, isBase: true),
+        ItemUnit(name: 'كيس', factor: 40),
+      ],
+    );
+  });
+
+  tearDown(() => db.close());
+
+  Widget host(Widget child) => MultiProvider(
+        providers: [
+          Provider<AppDatabase>.value(value: db),
+          Provider<AuthService>.value(value: auth),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          locale: const Locale('ar'),
+          home: Directionality(textDirection: TextDirection.rtl, child: Scaffold(body: child)),
+        ),
+      );
+
+  Future<void> show(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1500, 3000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host(const RationOrderScreen()));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));
+    await tester.pumpAndSettle();
+  }
+
+  /// يضيف سطرًا ويختار فيه الصنف — لا حاجة لاختيار مستودعٍ ولا مورِّد:
+  /// جدول الأسطر يُبنى بلا شرطٍ عليهما.
+  Future<void> addLineWithItem(WidgetTester tester) async {
+    await tester.tap(find.text('إضافة صنف').first);
+    await tester.pumpAndSettle();
+
+    final itemField = find.byType(TextField).first;
+    await tester.tap(itemField);
+    await tester.pump();
+    await tester.enterText(itemField, 'دقيق');
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.tap(find.text('دقيق').last);
+    await tester.pump();
+  }
+
+  testWidgets('اختيار صنفٍ يملأ وحدة الأساس تلقائيًّا في حقل الوحدة', (tester) async {
+    await show(tester);
+    await addLineWithItem(tester);
+
+    // حقل الوحدة (الثاني) يعرض «كجم» فور اختيار الصنف — وحدة الأساس.
+    expect(find.widgetWithText(TextField, 'كجم'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('التبديل إلى وحدةٍ بمعاملٍ مختلف يحوّل الكمية المكتوبة', (tester) async {
+    await show(tester);
+    await addLineWithItem(tester);
+
+    final qtyField = find.byType(TextField).at(2);
+    await tester.enterText(qtyField, '80');
+    await tester.pump();
+
+    // التبديل إلى «كيس» (معاملها ٤٠ مقابل ١ لكجم): ٨٠ كجم ⇒ ٢ كيس.
+    final unitField = find.byType(TextField).at(1);
+    await tester.tap(unitField);
+    await tester.pump();
+    await tester.tap(find.text('كيس'));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('2'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('حقل الملاحظة موجودٌ لكل سطر ويقبل الكتابة', (tester) async {
+    await show(tester);
+    await addLineWithItem(tester);
+
+    final notesField = find.byType(TextField).at(3);
+    await tester.enterText(notesField, 'يُفضَّل التسليم صباحًا');
+    // المنتقي يؤجّل إغلاق قائمته 150ms بعد فقد التركيز (هنا: تركيز حقل
+    // الملاحظة يسحبه من حقل الصنف)، فيُستنزف مؤقّته وإلا انتهى الاختبار
+    // ومؤقّتٌ معلّق.
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('يُفضَّل التسليم صباحًا'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('الوحدة والمعامل والملاحظة تُحفظ وتُقرأ كما أُدخلت (طبقة البيانات)',
+      () async {
+    final repo = RationRepo(db);
+    final item = (await CatalogRepo(db).items()).single;
+    await repo.save(
+      requestingWarehouse: 'الفرع',
+      supplyingWarehouse: 'الرئيسي',
+      date: '2026-01-01',
+      lines: [
+        RationLineInput(
+          itemId: item.id,
+          itemCode: item.code,
+          itemName: item.name,
+          unitName: 'كيس',
+          factor: 40,
+          requestedQty: 2,
+          notes: 'يُفضَّل التسليم صباحًا',
+        ),
+      ],
+    );
+    final saved = (await repo.orders()).single;
+    final full = await repo.byId(saved.id);
+    final line = full!.lines.single;
+
+    expect(line.unitName, 'كيس');
+    expect(line.factor, 40);
+    expect(line.requestedQty, 2);
+    expect(line.notes, 'يُفضَّل التسليم صباحًا');
+  });
+}
+// ==================== END FILE: test/ration_order_unit_notes_test.dart ====================
+
+// ==================== FILE: test/entitlement_account_repo_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/camp_ledger_repo.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/entitlement_account_repo.dart';
+import 'package:imdad/domain/date_span.dart';
+import 'package:imdad/domain/entitlement_actual.dart';
+import 'package:imdad/domain/entitlement_groups.dart';
+import 'package:imdad/domain/entitlement_scope.dart';
+
+/// مجموعات الاستحقاق ونطاق المعسكر ومخزنه في سجل المعسكر والاستحقاق الفعلي:
+/// القاعدة نفسها في التقريرين، بلا عدٍّ مزدوج ولا مسودة.
+void main() {
+  late AppDatabase db;
+  const span = DateSpan('2026-10-01', '2026-10-31');
+
+  setUp(() async {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    final catalog = CatalogRepo(db);
+    await catalog.saveItem(id: 'fava', code: 'F1', name: 'فول علب ٤٠٠ جم', baseUnit: 'علبة');
+    await catalog.saveItem(id: 'beans', code: 'B1', name: 'فاصوليا', baseUnit: 'كجم');
+    await catalog.saveItem(id: 'rice', code: 'R1', name: 'أرز', baseUnit: 'كجم');
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+        id: 'A', name: 'المعسكر أ', type: const Value('camp'), isCamp: const Value(true)));
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+        id: 'A1', name: 'الكتيبة ١', type: const Value('unit'), parentId: const Value('A')));
+    await db.into(db.warehouses).insert(WarehousesCompanion.insert(id: 'w1', name: 'الرئيسي', isMain: const Value(true)));
+    await db.into(db.warehouses).insert(WarehousesCompanion.insert(
+        id: 'w2', name: 'مخزن أ', feedsAllCamps: const Value(false), campIds: const Value('["A"]')));
+    for (final d in ['2026-10-01', '2026-10-02']) {
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+          id: 'st$d', unitId: 'A1', campId: const Value('A'), strengthDate: d, total: const Value(100)));
+    }
+    await DailyRepo(db).saveEntitlement(
+        itemId: 'rice', itemName: 'أرز', qtyPerPerson: 3, measureUnitName: 'كجم', measureFactor: 1);
+    // للفول مقررٌ فردي قديم — المجموعة تغلبه.
+    await DailyRepo(db).saveEntitlement(
+        itemId: 'fava', itemName: 'فول', qtyPerPerson: 99, measureUnitName: 'علبة', measureFactor: 1);
+    expect(
+      await DailyRepo(db).saveEntitlementGroups(const EntitlementGroups([
+        EntitlementGroup(id: 'leg', name: 'بقوليات', unitName: 'كجم', monthlyPerPerson: 6, members: [
+          GroupMember(itemId: 'fava', itemName: 'فول', perBase: 0.4),
+          GroupMember(itemId: 'beans', itemName: 'فاصوليا', perBase: 1),
+        ]),
+      ])),
+      isNull,
+    );
+    // تحويلٌ إلى مخزن المعسكر ثم صرفه لوحدته — يُعدّ مرةً واحدة.
+    await db.into(db.transfers).insert(TransfersCompanion.insert(
+        id: 't1', date: const Value('2026-10-01'), warehouse: const Value('الرئيسي'), destWarehouse: const Value('مخزن أ'),
+        campId: const Value('A'), itemId: const Value('fava'), baseQty: const Value(100), status: const Value('RECEIVED')));
+    await db.into(db.issues).insert(IssuesCompanion.insert(
+        id: 'i1', date: const Value('2026-10-02'), warehouse: const Value('مخزن أ'), unitId: const Value('A1'),
+        itemId: const Value('fava'), baseQty: const Value(80)));
+    await db.into(db.issues).insert(IssuesCompanion.insert(
+        id: 'i2', date: const Value('2026-10-02'), warehouse: const Value('الرئيسي'), unitId: const Value('A1'),
+        itemId: const Value('beans'), baseQty: const Value(10)));
+    await db.into(db.issues).insert(IssuesCompanion.insert(
+        id: 'i3', date: const Value('2026-10-02'), warehouse: const Value('الرئيسي'), unitId: const Value('A1'),
+        itemId: const Value('rice'), baseQty: const Value(500), status: const Value('DRAFT')));
+  });
+  tearDown(() => db.close());
+
+  test('الاستحقاق الفعلي للمعسكر ومخزنه: المجموعة سطرٌ بوحدتها، والداخلي لا يُعدّ', () async {
+    final acc = await EntitlementAccountRepo(db)
+        .actual(kind: ScopeKind.camp, id: 'A', span: span, basis: StrengthBasis.recorded);
+    final leg = acc.rows.firstWhere((r) => r.itemId == 'grp:leg');
+    expect(leg.entitled, 40, reason: '٦ ÷ ٣٠ × ٢٠٠ فرد·يوم');
+    expect((leg.transferred, leg.issued, leg.consumed), (40, 10, 50), reason: '١٠٠ علبة × ٠٫٤ + ١٠ كجم');
+    expect(leg.internal, 32, reason: '٨٠ علبة من مخزن المعسكر — تظهر ولا تُعدّ');
+    expect(acc.rows.any((r) => r.itemId == 'fava'), isFalse, reason: 'العضو في مجموعته');
+    final rice = acc.rows.firstWhere((r) => r.itemId == 'rice');
+    expect((rice.entitled, rice.consumed), (20, 0), reason: 'المسودة لا تدخل');
+    expect(acc.scope.ownWarehouses, {'مخزن أ'});
+  });
+
+  test('الوحدة: قوتها وصرفها من أي مستودع', () async {
+    final acc = await EntitlementAccountRepo(db)
+        .actual(kind: ScopeKind.unit, id: 'A1', span: span, basis: StrengthBasis.recorded);
+    final leg = acc.rows.firstWhere((r) => r.itemId == 'grp:leg');
+    expect((leg.entitled, leg.issued, leg.transferred), (40, 42, 0), reason: '٨٠ × ٠٫٤ + ١٠');
+  });
+
+  test('سجل المعسكر بالقاعدة نفسها: سطر المجموعة، ولا سطر للعضو', () async {
+    final repo = CampLedgerRepo(db);
+    await repo.rebuild(year: 2026, month: 10);
+    final rows = await repo.ledgers(year: 2026, month: 10);
+    final leg = rows.firstWhere((r) => r.ledger.itemId == 'grp:leg');
+    expect((leg.ledger.unitName, leg.ledger.entitlementTotal), ('كجم', 40));
+    expect((leg.ledger.transferredIn, leg.ledger.issuedDirect), (40, 10));
+    expect(leg.amounts.entitlementBalance, -10, reason: 'وصله ٥٠ ومستحقه ٤٠');
+    expect(rows.any((r) => r.ledger.itemId == 'fava'), isFalse);
+    final rice = rows.firstWhere((r) => r.ledger.itemId == 'rice');
+    expect(rice.ledger.issuedDirect, 0, reason: 'المسودة لا تدخل السجل');
+  });
+
+  test('سطرٌ مفتوح لصنفٍ صار عضوًا في مجموعة يُحذف عند إعادة البناء', () async {
+    await db.into(db.campLedgers).insert(CampLedgersCompanion.insert(
+        id: 'old', campId: 'A', itemId: 'fava', year: 2026, month: 10, entitlementTotal: const Value(5)));
+    await CampLedgerRepo(db).rebuild(year: 2026, month: 10);
+    final rows = await CampLedgerRepo(db).ledgers(year: 2026, month: 10);
+    expect(rows.any((r) => r.ledger.id == 'old'), isFalse);
+  });
+}
+// ==================== END FILE: test/entitlement_account_repo_test.dart ====================

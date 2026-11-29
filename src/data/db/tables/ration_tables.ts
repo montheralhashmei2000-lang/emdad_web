@@ -110,33 +110,45 @@ export class RationOrdersTable extends DriftTable<RationOrder> {
   }
 }
 
-export const RationOrdersCompanion = {
-  insert(data: {
-    id: CompanionInput<string>;
-    refNo?: CompanionInput<string>;
-    requestingWarehouse?: CompanionInput<string>;
-    supplyingWarehouse?: CompanionInput<string>;
-    date?: CompanionInput<string>;
-    requiredDate?: CompanionInput<string>;
-    status?: CompanionInput<string>;
-    priority?: CompanionInput<string>;
-    notes?: CompanionInput<string>;
-    rejectReason?: CompanionInput<string>;
-    createdBy?: CompanionInput<string>;
-    approvedBy?: CompanionInput<string>;
-    receivedBy?: CompanionInput<string>;
-    receiptRef?: CompanionInput<string>;
-    orderKind?: CompanionInput<string>;
-    authorityId?: CompanionInput<string>;
-    authorityName?: CompanionInput<string>;
-    fulfillRef?: CompanionInput<string>;
-    fulfillKind?: CompanionInput<string>;
-    fulfillDate?: CompanionInput<string>;
-    createdAt?: CompanionInput<Date>;
-    updatedAt?: CompanionInput<Date | null>;
-  }) {
-    return data;
-  },
+export interface RationOrdersCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  refNo?: CompanionInput<string>;
+  requestingWarehouse?: CompanionInput<string>;
+  supplyingWarehouse?: CompanionInput<string>;
+  date?: CompanionInput<string>;
+  requiredDate?: CompanionInput<string>;
+  status?: CompanionInput<string>;
+  priority?: CompanionInput<string>;
+  notes?: CompanionInput<string>;
+  rejectReason?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  approvedBy?: CompanionInput<string>;
+  receivedBy?: CompanionInput<string>;
+  receiptRef?: CompanionInput<string>;
+  orderKind?: CompanionInput<string>;
+  authorityId?: CompanionInput<string>;
+  authorityName?: CompanionInput<string>;
+  fulfillRef?: CompanionInput<string>;
+  fulfillKind?: CompanionInput<string>;
+  fulfillDate?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+  updatedAt?: CompanionInput<Date | null>;
+}
+
+export interface RationOrdersCompanionInsert extends RationOrdersCompanionFields {
+  id: CompanionInput<string>;
+}
+
+export function RationOrdersCompanion(
+  data: RationOrdersCompanionFields = {},
+): RationOrdersCompanionFields {
+  return data;
+}
+
+RationOrdersCompanion.insert = function insert(
+  data: RationOrdersCompanionInsert,
+): RationOrdersCompanionInsert {
+  return data;
 };
 
 export interface RationOrderLine extends Record<string, unknown> {
@@ -172,6 +184,37 @@ export class RationOrderLinesTable extends DriftTable<RationOrderLine> {
     return [this.id];
   }
 }
+
+export interface RationOrderLinesCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  orderId?: CompanionInput<string>;
+  itemId?: CompanionInput<string>;
+  itemCode?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  factor?: CompanionInput<number>;
+  requestedQty?: CompanionInput<number>;
+  approvedQty?: CompanionInput<number>;
+  receivedQty?: CompanionInput<number>;
+  notes?: CompanionInput<string>;
+}
+
+export interface RationOrderLinesCompanionInsert extends RationOrderLinesCompanionFields {
+  id: CompanionInput<string>;
+  orderId: CompanionInput<string>;
+}
+
+export function RationOrderLinesCompanion(
+  data: RationOrderLinesCompanionFields = {},
+): RationOrderLinesCompanionFields {
+  return data;
+}
+
+RationOrderLinesCompanion.insert = function insert(
+  data: RationOrderLinesCompanionInsert,
+): RationOrderLinesCompanionInsert {
+  return data;
+};
 
 /// v10: سجل حساب المعسكر — شهرٌ واحد لمعسكر واحد وصنف واحد.
 export interface CampLedger extends Record<string, unknown> {
@@ -228,6 +271,50 @@ export class CampLedgersTable extends DriftTable<CampLedger> {
     return [this.id];
   }
 }
+
+export interface CampLedgersCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  campId?: CompanionInput<string>;
+  campName?: CompanionInput<string>;
+  itemId?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  year?: CompanionInput<number>;
+  month?: CompanionInput<number>;
+  openingEntitled?: CompanionInput<number>;
+  openingStock?: CompanionInput<number>;
+  entitlementTotal?: CompanionInput<number>;
+  transferredIn?: CompanionInput<number>;
+  issuedDirect?: CompanionInput<number>;
+  returnedQty?: CompanionInput<number>;
+  consumedKitchen?: CompanionInput<number>;
+  strengthSum?: CompanionInput<number>;
+  strengthDays?: CompanionInput<number>;
+  status?: CompanionInput<string>;
+  closedBy?: CompanionInput<string>;
+  closedAt?: CompanionInput<Date | null>;
+  updatedAt?: CompanionInput<Date>;
+}
+
+export interface CampLedgersCompanionInsert extends CampLedgersCompanionFields {
+  id: CompanionInput<string>;
+  campId: CompanionInput<string>;
+  itemId: CompanionInput<string>;
+  year: CompanionInput<number>;
+  month: CompanionInput<number>;
+}
+
+export function CampLedgersCompanion(
+  data: CampLedgersCompanionFields = {},
+): CampLedgersCompanionFields {
+  return data;
+}
+
+CampLedgersCompanion.insert = function insert(
+  data: CampLedgersCompanionInsert,
+): CampLedgersCompanionInsert {
+  return data;
+};
 
 /// v16: حدود مخزون الصنف في **مستودع**.
 export interface WarehouseStockLimit extends Record<string, unknown> {

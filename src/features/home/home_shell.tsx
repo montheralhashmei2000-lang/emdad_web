@@ -73,7 +73,6 @@ import {
   MealDispatchScreen,
   MealPlanScreen,
   PersonnelStrengthScreen,
-  RationOrderScreen,
   RatiosScreen,
   ReportsCenterScreen,
   SettingsScreen,
@@ -91,6 +90,7 @@ import { DestructionScreen } from '../inventory/destruction_screen';
 import { IssueScreen } from '../inventory/issue_screen';
 import { OpeningScreen } from '../inventory/opening_screen';
 import { PendingScreen } from '../inventory/pending_screen';
+import { RationOrderScreen } from '../inventory/ration_order_screen';
 import { ReceiveScreen } from '../inventory/receive_screen';
 import { ReturnsScreen } from '../inventory/returns_screen';
 import { TransferScreen } from '../inventory/transfer_screen';

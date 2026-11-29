@@ -304,6 +304,13 @@ export class GeneratedColumn<T = unknown> {
     return new ExprNode(`"${this.name}" >= ?`, [toSqlParam(val, this.type)]);
   }
 
+  isBetweenValues(lower: T, upper: T): WhereNode {
+    return new ExprNode(`"${this.name}" BETWEEN ? AND ?`, [
+      toSqlParam(lower, this.type),
+      toSqlParam(upper, this.type),
+    ]);
+  }
+
   isNull(): WhereNode {
     return new ExprNode(`"${this.name}" IS NULL`);
   }
