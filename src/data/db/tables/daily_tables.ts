@@ -326,6 +326,44 @@ export class MealPlanEntriesTable extends DriftTable<MealPlanEntry> {
   }
 }
 
+export interface MealPlanEntriesCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  planId?: CompanionInput<string>;
+  entryDate?: CompanionInput<string>;
+  mealType?: CompanionInput<string>;
+  itemId?: CompanionInput<string>;
+  itemCode?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  factor?: CompanionInput<number>;
+  qtyPerPerson?: CompanionInput<number>;
+  notes?: CompanionInput<string>;
+  isCritical?: CompanionInput<boolean>;
+  substituteItemId?: CompanionInput<string>;
+  substituteItemName?: CompanionInput<string>;
+  substituteUnitName?: CompanionInput<string>;
+  substituteFactor?: CompanionInput<number>;
+  substituteQtyPerPerson?: CompanionInput<number>;
+  stdKey?: CompanionInput<string>;
+}
+
+export interface MealPlanEntriesCompanionInsert extends MealPlanEntriesCompanionFields {
+  id: CompanionInput<string>;
+  planId: CompanionInput<string>;
+}
+
+export function MealPlanEntriesCompanion(
+  data: MealPlanEntriesCompanionFields = {},
+): MealPlanEntriesCompanionFields {
+  return data;
+}
+
+MealPlanEntriesCompanion.insert = function insert(
+  data: MealPlanEntriesCompanionInsert,
+): MealPlanEntriesCompanionInsert {
+  return data;
+};
+
 /// v28: قوة الوجبة في مطبخ/فرن ليوم
 export interface MealHeadcountRow extends Record<string, unknown> {
   readonly id: string;

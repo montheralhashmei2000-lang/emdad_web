@@ -33,4 +33,7 @@ export class PrintForms {
 
   // MISSING: lib/domain/print_forms.dart
   static readonly strength = 'strength';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly mealPlan = 'mealPlan';
 }

@@ -1,6 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AppDatabase } from '../../data/db/app_database';
+import { NativeDatabase } from '../../data/db/sqlite_driver';
+import { MealPlanRepo } from '../../data/repos/meal_plan_repo';
 import { StandardScale } from '../entitlements';
 import {
+  DateSpan,
+  MealEntry,
+  MealPlanType,
+  MealPrintScope,
+  MealType,
   StandardMealPlan,
   StandardRations,
   StdOverrides,
@@ -8,7 +16,7 @@ import {
   StdPlanKind,
   StdTemplate,
   StdTune,
-} from '../standard_rations';
+} from '../meal_plan';
 
 function expectCloseTo(
   actual: number,
@@ -174,6 +182,16 @@ describe('standard_tune_test', () => {
   });
 
   describe('حفظ التعديل', () => {
+    let db: AppDatabase;
+
+    beforeEach(() => {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+    });
+
+    afterEach(async () => {
+      await db.close();
+    });
+
     // MISSING: lib/data/repos/meal_dispatch_repo.dart
     it.skip('يُحفظ ويُقرأ ويُدقَّق، وإعادة الافتراضي تمحوه', () => {});
 
@@ -183,21 +201,89 @@ describe('standard_tune_test', () => {
     // MISSING: lib/data/repos/daily_repo.dart
     it.skip('نسب الاستحقاق: كميةٌ سالبة ومعاملٌ صفري يُصحَّحان', () => {});
 
-    // MISSING: lib/data/repos/meal_plan_repo.dart
-    it.skip('الخطة الخاصة بالمرفق تغلب الخطة العامة المتداخلة', () => {});
+    it('الخطة الخاصة بالمرفق تغلب الخطة العامة المتداخلة', async () => {
+      const plans = new MealPlanRepo(db);
+      const general = await plans.savePlan({
+        name: 'عامة',
+        planType: MealPlanType.custom,
+        span: new DateSpan('2026-10-01', '2026-10-31'),
+      });
+      const own = await plans.savePlan({
+        name: 'خاصة',
+        planType: MealPlanType.custom,
+        span: new DateSpan('2026-10-01', '2026-10-31'),
+        facilityId: 'k1',
+        facilityName: 'مطبخ',
+      });
+      for (const id of [general.planId, own.planId]) {
+        await plans.addEntry({
+          planId: id,
+          entryDate: '2026-10-10',
+          mealType: MealType.lunch,
+          itemId: 'x',
+          itemCode: 'X',
+          itemName: 'صنف',
+          unitName: 'كجم',
+          factor: 1,
+          qtyPerPerson: 0.1,
+          isCritical: true,
+        });
+        expect((await plans.activate(id)).ok).toBe(true);
+      }
+      expect(
+        (await plans.activeOn('2026-10-10', { facilityId: 'k1' }))!.plan.id,
+      ).toBe(own.planId);
+      expect(
+        (await plans.activeOn('2026-10-10', { facilityId: 'k2' }))!.plan.id,
+      ).toBe(general.planId);
+    });
   });
 
   describe('نطاقات الطباعة', () => {
-    // MISSING: lib/domain/meal_plan.dart (MealPrintScope, MealEntry)
-    it.skip('وجبة واحدة', () => {});
+    const e = (date: string, meal: string): MealEntry =>
+      new MealEntry({
+        entryDate: date,
+        mealType: meal,
+        itemId: 'i',
+        qtyPerPerson: 1,
+      });
+    const all = [
+      e('2026-10-12', MealType.dinner),
+      e('2026-10-10', MealType.lunch),
+      e('2026-10-10', MealType.breakfast),
+      e('2026-10-11', MealType.lunch),
+      e('2026-10-18', MealType.lunch),
+    ];
 
-    // MISSING: lib/domain/meal_plan.dart (MealPrintScope, MealEntry)
-    it.skip('يوم واحد مرتّبًا بالوجبة', () => {});
+    it('وجبة واحدة', () => {
+      const r = MealPrintScope.meal.pick(all, {
+        date: '2026-10-10',
+        meal: MealType.lunch,
+      });
+      expect(r).toHaveLength(1);
+      expect(r[0].mealType).toBe(MealType.lunch);
+    });
 
-    // MISSING: lib/domain/meal_plan.dart (MealPrintScope, MealEntry)
-    it.skip('أسبوع: سبعة أيام من التاريخ ولا يتجاوزها', () => {});
+    it('يوم واحد مرتّبًا بالوجبة', () => {
+      const r = MealPrintScope.day.pick(all, { date: '2026-10-10' });
+      expect(r.map((x) => x.mealType)).toEqual([
+        MealType.breakfast,
+        MealType.lunch,
+      ]);
+    });
 
-    // MISSING: lib/domain/meal_plan.dart (MealPrintScope, MealEntry)
-    it.skip('الخطة كلها', () => {});
+    it('أسبوع: سبعة أيام من التاريخ ولا يتجاوزها', () => {
+      const r = MealPrintScope.week.pick(all, { date: '2026-10-10' });
+      expect(r.map((x) => x.entryDate)).toEqual([
+        '2026-10-10',
+        '2026-10-10',
+        '2026-10-11',
+        '2026-10-12',
+      ]);
+    });
+
+    it('الخطة كلها', () => {
+      expect(MealPrintScope.plan.pick(all)).toHaveLength(5);
+    });
   });
 });

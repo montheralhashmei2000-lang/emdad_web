@@ -209,6 +209,13 @@
 | `lib/features/daily/official_ration_dialogs.dart` | `src/features/daily/official_ration_dialogs.tsx` |
 | `lib/features/daily/strength_screen.dart` | `src/features/daily/strength_screen.tsx` |
 | `lib/features/daily/ration_variance_view.dart` | `src/features/daily/ration_variance_view.tsx` |
+| `lib/domain/meal_plan.dart` | `src/domain/meal_plan.ts` |
+| `lib/domain/meal_dishes.dart` | `src/domain/meal_dishes.ts` |
+| `lib/data/repos/meal_plan_repo.dart` | `src/data/repos/meal_plan_repo.ts` |
+| `lib/features/daily/meal_plan_print.dart` | `src/features/daily/meal_plan_print.tsx` |
+| `lib/features/daily/meal_plan_dialogs.dart` | `src/features/daily/meal_plan_dialogs.tsx` |
+| `lib/features/daily/meal_dishes_view.dart` | `src/features/daily/meal_dishes_view.tsx` |
+| `lib/features/daily/meal_plan_screen.dart` | `src/features/daily/meal_plan_screen.tsx` |
 
 ## ملاحظات التحويل والمنصة
 - `iso_date.ts` و`date_span.ts`: السنوات `0–99` عولجت عبر `setFullYear(y, mo - 1, d)` لمنع تحويلها تلقائياً في JS إلى `1900–1999`.
@@ -360,6 +367,16 @@
 - **المرحلة 14 — الخطوة ٣ (اختبارات المرحلة 14 وتفعيل الحالات الأربع المؤجلة)**:
   - تحويل جميع ملفات اختبارات المرحلة 14 الخمسة (75 حالة: 59 فعّالة + 16 مؤجَّلة بـ`it.skip` ووسم `// MISSING`): `official_rations.test.ts` (32/32)، `official_rations_repo.test.ts` (0 فعّالة + 3 مؤجَّلة)، `standard_rations.test.ts` (11 فعّالة + 3 مؤجَّلة)، `standard_tune.test.ts` (9 فعّالة + 8 مؤجَّلة)، و`supply_guide.test.ts` (7 فعّالة + 2 مؤجَّلة).
   - تفعيل الحالات الأربع المؤجَّلة في `src/domain/__tests__/consumption_standard.test.ts` («مصادر المقررات» ×2 و«تصنيف الأصناف إلى مجموعات» ×2) ليصبح الملف 7 فعّالة و2 مؤجَّلتين (لـ`daily_repo.dart`).
+- **المرحلة 15 — الدفعة ١ (تحديث جدول اليومية والبديل الأدنى للطباعة + استبدال بدائل خطط الوجبات الثلاثة)**:
+  - تحديث `src/data/db/tables/daily_tables.ts`: إضافة `MealPlanEntriesCompanion` (دالة تحديث + `.insert(...)` بنفس بنية `MealPlansCompanion` و`StrengthsCompanion`) وإعادة تصديره تلقائياً عبر `src/data/db/app_database.ts`.
+  - تحديث البديل الأدنى `src/domain/print_forms.ts`: إضافة الثابت `static readonly mealPlan = 'mealPlan'` موسوماً بـ`// MISSING: lib/domain/print_forms.dart`.
+  - استبدال البدائل المؤقتة الثلاثة بالتنفيذ الكامل: `src/domain/meal_plan.ts` (إعادة تصدير `DateSpan` وجميع رموز `standard_rations.ts` بما فيها المرادف `StandardIngredient`، وتنفيذ `MealType` بنص `'الفطور'` الحرفي و`MealPlanType` و`MealPlanStatus` و`MealPlanRules` و`MealEntry` و`MealRequirement` مع المرادف `MealPlanRequirement` و`MealPlanDiff` و`MealPlanCalc` و`StdCatalogItem` و`GeneratedEntry` و`GeneratedPlan` و`StandardPlanBuilder` و`MealPrintScope`)، و`src/domain/meal_dishes.ts` (`MealDish` و`DishMealSet` و`DishMenu` و`DishPlanResult` و`DishRate` و`DishPlanEngine`)، و`src/data/repos/meal_plan_repo.ts` (`MealPlanFull` و`MealPlanResult` و`GeneratedPlanResult` و`MealPlanRepo` شاملاً القراءة والكتابة وتضييق المدى والنسخ والاستنساخ والتنشيط والأرشفة والحذف وحساب القوة اليومية وتوليد القياسي وتطبيق القوالب وخطط الأطباق الأساسية).
+- **المرحلة 15 — الدفعة ٢ (شاشات وعروض وطباعة وحوارات خطة الوجبات وتفعيل القشرة)**:
+  - تحويل ملفات واجهة خطط الوجبات الأربعة كاملةً: `src/features/daily/meal_plan_print.tsx` (الربط بالبدائل الدنيا القائمة `document_pdf.ts` و`print_format.ts` و`PrintForms.mealPlan`)، و`src/features/daily/meal_plan_dialogs.tsx`، و`src/features/daily/meal_dishes_view.tsx`، و`src/features/daily/meal_plan_screen.tsx` (بخاصية `embedded = false` افتراضياً)، مع ربط `ImdScreenActions` و`ImdPageDirty` وتمرير `tooltip` صريح لكل `ImdIconButton` وحماية `Perm`/`AccessControl` واتجاه RTL والنصوص العربية حرفياً.
+  - تفعيل `MealPlanScreen` الحقيقية في `src/features/home/home_shell.tsx` وحذف بديل `MealPlanScreen` فقط من `src/features/home/pending_screens_stubs.tsx` مع الإبقاء التام على بدائل المراحل 16–27.
+- **المرحلة 15 — الخطوة ٣ (اختبارات المرحلة 15 وتفعيل الحالات الـ 11 المؤجلة من المرحلة 14)**:
+  - تحويل جميع ملفات اختبارات المرحلة 15 الثلاثة (45 حالة: 43 فعّالة + 2 مؤجَّلتان): `src/data/repos/__tests__/meal_plan.test.ts` (20 فعّالة | 1 مؤجَّلة بـ`// NOT-PORTED: lib/data/sync/sync_marks.dart`)، `src/data/repos/__tests__/meal_dishes.test.ts` (12 فعّالة | 1 مؤجَّلة بـ`// MISSING: lib/data/repos/daily_repo.dart`)، و`src/domain/__tests__/meal_templates.test.ts` (11 فعّالة | 0 مؤجَّلة).
+  - تفعيل الحالات الـ 11 المؤجَّلة من المرحلة 14: `standard_rations.test.ts` (+3 ← 14/14)، و`standard_tune.test.ts` (+5 ← 14 فعّالة | 3 مؤجَّلة)، و`supply_guide.test.ts` (+2 ← 9/9)، و`official_rations_repo.test.ts` (+1 ← 1 فعّالة | 2 مؤجَّلتان).
 
 ## ملفات الاختبارات المحوَّلة (المرحلة 1)
 
@@ -513,10 +530,18 @@
 | ملف الاختبار (Dart) | ملف Vitest المقابل | النتيجة الفعلية |
 |---|---|---|
 | `test/official_rations_test.dart` | `src/domain/__tests__/official_rations.test.ts` | 32 ناجحة \| 0 مؤجَّلة |
-| `test/official_rations_repo_test.dart` | `src/data/repos/__tests__/official_rations_repo.test.ts` | 0 ناجحة \| 3 مؤجَّلة |
-| `test/standard_rations_test.dart` | `src/domain/__tests__/standard_rations.test.ts` | 11 ناجحة \| 3 مؤجَّلة |
-| `test/standard_tune_test.dart` | `src/domain/__tests__/standard_tune.test.ts` | 9 ناجحة \| 8 مؤجَّلة |
-| `test/supply_guide_test.dart` | `src/domain/__tests__/supply_guide.test.ts` | 7 ناجحة \| 2 مؤجَّلة |
+| `test/official_rations_repo_test.dart` | `src/data/repos/__tests__/official_rations_repo.test.ts` | 1 ناجحة \| 2 مؤجَّلة *(فُعِّلت حالة في المرحلة 15)* |
+| `test/standard_rations_test.dart` | `src/domain/__tests__/standard_rations.test.ts` | 14 ناجحة \| 0 مؤجَّلة *(فُعِّلت 3 حالات في المرحلة 15)* |
+| `test/standard_tune_test.dart` | `src/domain/__tests__/standard_tune.test.ts` | 14 ناجحة \| 3 مؤجَّلة *(فُعِّلت 5 حالات في المرحلة 15)* |
+| `test/supply_guide_test.dart` | `src/domain/__tests__/supply_guide.test.ts` | 9 ناجحة \| 0 مؤجَّلة *(فُعِّلت حالتان في المرحلة 15)* |
+
+## ملفات الاختبارات المحوَّلة (المرحلة 15)
+
+| ملف الاختبار (Dart) | ملف Vitest المقابل | النتيجة الفعلية |
+|---|---|---|
+| `test/meal_plan_test.dart` | `src/data/repos/__tests__/meal_plan.test.ts` | 20 ناجحة \| 1 مؤجَّلة |
+| `test/meal_dishes_test.dart` | `src/data/repos/__tests__/meal_dishes.test.ts` | 12 ناجحة \| 1 مؤجَّلة |
+| `test/meal_templates_test.dart` | `src/domain/__tests__/meal_templates.test.ts` | 11 ناجحة \| 0 مؤجَّلة |
 
 ## ربط مؤجل لمراحل لاحقة
 
@@ -538,29 +563,26 @@
 | `src/data/repos/settings_repo.ts` و`doc_log_view.tsx` | `lib/domain/esign_policy.dart` (`ESignMode.manual`، `ESignPolicy` مع `canSign`/`signable`) | المرحلة 18 | بديل صوري مؤقت `src/domain/esign_policy.ts` موسوم بـ`// MISSING` دون قواعد التوقيع الإلكتروني |
 | `src/data/repos/settings_repo.ts` | `lib/domain/print_layout.dart` (`PrintLayout`, `PrintHeaderFooter`) | المرحلة 18 | بديل صوري مؤقت `src/domain/print_layout.ts` موسوم بـ`// MISSING` دون اختراع تخطيطات طباعة |
 | `src/data/repos/settings_repo.ts` و`issue_form_body_part.tsx` | `lib/domain/voucher_copies.dart` (`VoucherPrintPrefs`، `kAssetIssueLabel`) | المرحلة 18 | بديل صوري مؤقت `src/domain/voucher_copies.ts` موسوم بـ`// MISSING` دون قواعد نسخ السندات أو نص تسمية الأصول |
-| `src/features/home/home_shell.tsx` و`supply_groups.tsx` و`home_shell_topbar.tsx` | شاشات المراحل 15–27 و`NotificationBell` و`showSearchModal` (بعد استبدال شاشات المراحل 7 و8 و10 و11 و12 و13 و14 — بما فيها `RatiosScreen` و`StrengthScreen` — بالملفات الفعلية) | المراحل 15–27 | بدائل صورية مجمّعة في `src/features/home/pending_screens_stubs.tsx` (معتمدة على `src/features/home/missing_screen_stub.tsx`) موسومة بـ`// MISSING` |
+| `src/features/home/home_shell.tsx` و`supply_groups.tsx` و`home_shell_topbar.tsx` | شاشات المراحل 16–27 و`NotificationBell` و`showSearchModal` (بعد استبدال شاشات المراحل 7 و8 و10 و11 و12 و13 و14 و15 — بما فيها `MealPlanScreen` المفعَّلة في `home_shell.tsx` والمحذوف بديلها من `pending_screens_stubs.tsx` — بالملفات الفعلية) | المراحل 16–27 | بدائل صورية مجمّعة في `src/features/home/pending_screens_stubs.tsx` (معتمدة على `src/features/home/missing_screen_stub.tsx`) موسومة بـ`// MISSING` |
 | `src/features/home/home_shell.tsx` | `lib/data/repos/reports_repo.dart` (`ReportId`) | المرحلة 19 | بديل أدنى `src/data/repos/reports_repo.ts` موسوم بـ`// MISSING` يصدّر تعداد `ReportId` فقط |
-| `src/features/home/supply_groups.tsx` و`warehouses_screen.tsx` | `lib/data/repos/camp_ledger_repo.dart` (`CampLedgerRepo`، `SettlementResult`، `mainWarehouse`، `setMainWarehouse`) | المرحلة 15 | بديل أدنى `src/data/repos/camp_ledger_repo.ts` موسوم بـ`// MISSING` (موسَّع بتوقيعَي `mainWarehouse` و`setMainWarehouse` دون منطق) |
+| `src/features/home/supply_groups.tsx` و`warehouses_screen.tsx` | `lib/data/repos/camp_ledger_repo.dart` (`CampLedgerRepo`، `SettlementResult`، `mainWarehouse`، `setMainWarehouse`) | المرحلة 16 | بديل أدنى `src/data/repos/camp_ledger_repo.ts` موسوم بـ`// MISSING` (موسَّع بتوقيعَي `mainWarehouse` و`setMainWarehouse` دون منطق) |
 | `src/App.tsx` | `lib/data/backup/backup_scheduler.dart` (`BackupScheduler`) | المرحلة 16 | بديل أدنى `src/data/backup/backup_scheduler.ts` موسوم بـ`// MISSING` |
 | شاشات الكتالوج والأرصدة الافتتاحية والجرد والنسب والقوة | `lib/data/migration/excel_templates/excel_templates.dart` (`TemplateKind` بما فيها `openingBalances` و`stocktakeCount` و`entitlements` و`strength`) | المرحلة 21 | بديل أدنى `src/data/migration/excel_templates/excel_templates.ts` موسوم بـ`// MISSING` |
 | شاشات الكتالوج والأرصدة الافتتاحية والجرد والنسب والقوة | `lib/features/excel_templates/excel_templates_dialog.dart` (`ExcelTemplatesButton` مع `warehouse?` و`sessionId?` و`campId?` و`date?`) | المرحلة 21 | بديل أدنى `src/features/excel_templates/excel_templates_dialog.tsx` موسوم بـ`// MISSING` |
-| شاشات المراحل 8 و11 و12 و13 و14 (`asset_register_view.tsx`، `opening_screen.tsx`، الجرد، الطلبيات، النسب، القوة، حوارات المقررات) | `lib/domain/print_forms.dart` (`PrintForms.assetRegister`، `assetCustody`، `opening`، `stocktakeSheet`، `stocktakeDiff`، `stocktakeRecord`، `rationOrder`، `officialRationSheet`، `ratios`، `strength`) | المرحلة 18 | بديل أدنى `src/domain/print_forms.ts` موسوم بـ`// MISSING` دون اختراع نماذج طباعة |
+| شاشات المراحل 8 و11 و12 و13 و14 و15 (`asset_register_view.tsx`، `opening_screen.tsx`، الجرد، الطلبيات، النسب، القوة، حوارات المقررات، `meal_plan_print.tsx`) | `lib/domain/print_forms.dart` (`PrintForms.assetRegister`، `assetCustody`، `opening`، `stocktakeSheet`، `stocktakeDiff`، `stocktakeRecord`، `rationOrder`، `officialRationSheet`، `ratios`، `strength`، `mealPlan`) | المرحلة 18 | بديل أدنى `src/domain/print_forms.ts` موسوم بـ`// MISSING` دون اختراع نماذج طباعة |
 | `src/core/print/barcode_labels.tsx` | `lib/core/print/print_preview.dart` (`showPrintPreview`) | المرحلة 18 | بديل أدنى `src/core/print/print_preview.ts` موسوم بـ`// MISSING` دون اختراع عارض PDF |
-| شاشات المراحل 8 و11 و14 (`asset_register_view.tsx`، `opening_screen.tsx`، `ratios_screen.tsx`، `strength_screen.tsx`) | `lib/core/print/document_pdf.dart` (`DocumentPdf.printDoc`، `PrintDoc`، `PrintSection`) | المرحلة 18 | بديل أدنى `src/core/print/document_pdf.ts` موسوم بـ`// MISSING` دون اختراع قالب طباعة |
-| شاشات المراحل 8 و11 و14 (`asset_register_view.tsx`، `opening_screen.tsx`، `ratios_screen.tsx`، `strength_screen.tsx`) | `lib/core/print/print_format.dart` (`printMoney`، `printDate`، `printNum`) | المرحلة 18 | بديل أدنى `src/core/print/print_format.ts` موسوم بـ`// MISSING` دون اختراع قواعد تنسيق |
-| شاشة الصرف (`issue_autosave_part.ts`) ومستودع الطلبيات وشاشتا النسب والقوة | `lib/data/repos/daily_repo.dart` (`DailyRepo`: `entitlements`، `entitlementGroups`، `calculator`، `kitchenLogsBetween`، `saveEntitlement`، `saveEntitlementGroups`، `strengths`، `saveCampStrength`، `deleteCampStrength`، و`DailyEntitlement`/`StrengthEntry`) | المرحلة 15 | بديل صوري أدنى `src/data/repos/daily_repo.ts` موسوم بـ`// MISSING` دون اختراع حسابات تشغيل يومي |
+| شاشات المراحل 8 و11 و14 و15 (`asset_register_view.tsx`، `opening_screen.tsx`، `ratios_screen.tsx`، `strength_screen.tsx`، `meal_plan_print.tsx`) | `lib/core/print/document_pdf.dart` (`DocumentPdf.printDoc`، `PrintDoc`، `PrintSection`) | المرحلة 18 | بديل أدنى `src/core/print/document_pdf.ts` موسوم بـ`// MISSING` دون اختراع قالب طباعة |
+| شاشات المراحل 8 و11 و14 و15 (`asset_register_view.tsx`، `opening_screen.tsx`، `ratios_screen.tsx`، `strength_screen.tsx`، `meal_plan_print.tsx`) | `lib/core/print/print_format.dart` (`printMoney`، `printDate`، `printNum`) | المرحلة 18 | بديل أدنى `src/core/print/print_format.ts` موسوم بـ`// MISSING` دون اختراع قواعد تنسيق |
+| شاشة الصرف (`issue_autosave_part.ts`) ومستودع الطلبيات وشاشات النسب والقوة وخطة الوجبات | `lib/data/repos/daily_repo.dart` (`DailyRepo`: `entitlements`، `entitlementGroups`، `calculator`، `kitchenLogsBetween`، `saveEntitlement`، `saveEntitlementGroups`، `strengths`، `saveCampStrength`، `deleteCampStrength`، و`DailyEntitlement`/`StrengthEntry`) | المرحلة 16 | بديل صوري أدنى `src/data/repos/daily_repo.ts` موسوم بـ`// MISSING` دون اختراع حسابات تشغيل يومي |
 | شاشة الصرف (`issue_submit_part.ts`) و`doc_log_view.tsx` | `lib/domain/voucher_context.dart` (`IssueRecipientKind.unit`، `StoreKind.unknown`) | المرحلة 18 | بديل صوري أدنى `src/domain/voucher_context.ts` موسوم بـ`// MISSING` دون اختراع سياق طباعة |
 | شاشات المراحل 10 و11 و12 (`receive_screen.tsx`، `issue_screen.tsx`، `returns_screen.tsx`، `transfer_screen.tsx`، `doc_log_view.tsx`) | `lib/core/print/voucher_print.dart` (`VoucherKind`، `VoucherLine`، `VoucherData`، `VoucherPrintRequest` مع `multiUnit?` و`meal?`، `VoucherPrint`) | المرحلة 18 | بديل صوري أدنى `src/core/print/voucher_print.ts` موسوم بـ`// MISSING` دون اختراع منطق طباعة أو قواعد أصول |
 | شاشات المراحل 10 و11 و12 (`receive_screen.tsx`، `issue_screen.tsx`، `doc_log_view.tsx`) | `lib/core/print/voucher_print_dialog.dart` (`VoucherPrintOptions`، `askVoucherPrint`) | المرحلة 18 | بديل صوري أدنى `src/core/print/voucher_print_dialog.ts` موسوم بـ`// MISSING` دون اختراع حوار طباعة |
 | شاشة الإتلاف (`destruction_screen.tsx`) | `lib/core/print/destruction_print.dart` (`DestructionPrint.print`، `DestructionPrint.docOf`) | المرحلة 18 | بديل صوري أدنى `src/core/print/destruction_print.ts` موسوم بـ`// MISSING` دون اختراع قالب طباعة |
-| `src/features/documents/doc_log_view.tsx` ومستودع الطلبيات وشاشة النسب وحواراتها | `lib/data/repos/meal_dispatch_repo.dart` (`MealDispatchRepo`: `mealLabelOfIssue`، `standardMap`، `rationPlanConfig`، `saveTemplateTune`، `saveRationPlanConfig`، `saveStandardMap`، `standardOverrides`، `policy`) | المرحلة 16 | بديل صوري أدنى `src/data/repos/meal_dispatch_repo.ts` موسوم بـ`// MISSING` دون اختراع منطق وجبات |
+| `src/features/documents/doc_log_view.tsx` ومستودع الطلبيات وشاشات النسب وخطة الوجبات وحواراتها | `lib/data/repos/meal_dispatch_repo.dart` (`MealDispatchRepo`: `mealLabelOfIssue`، `standardMap`، `rationPlanConfig`، `saveTemplateTune`، `saveRationPlanConfig`، `saveStandardMap`، `standardOverrides`، `policy`) | المرحلة 16 | بديل صوري أدنى `src/data/repos/meal_dispatch_repo.ts` موسوم بـ`// MISSING` دون اختراع منطق وجبات |
 | شاشة الجرد (`stocktake_screen.tsx`) | `lib/features/daily/carry_notice.dart` (`StocktakeCarryNotice`) | المرحلة 16 | بديل صوري أدنى `src/features/daily/carry_notice.tsx` موسوم بـ`// MISSING` دون اختراع منطق ترحيل يومي |
-| `src/domain/entitlements.ts` ومستودع الحسابات وحوارات النسب | `lib/domain/meal_plan.dart` (يعيد تصدير رموز `standard_rations.ts` الحقيقية + بديل أدنى لـ`StandardPlanBuilder`، `MealPlanCalc.requirements`، `MealType.label`، `MealPlanRules.ymd`) | المرحلة 15 | بديل صوري أدنى `src/domain/meal_plan.ts` موسوم بـ`// MISSING` دون اختراع منطق خطة الوجبات |
-| `src/domain/variance_tracker.ts` | `lib/domain/camp_ledger.dart` (`CampLedgerCalc`: `epsilon`، `round`، `averageStrength`) | المرحلة 15 | بديل صوري أدنى `src/domain/camp_ledger.ts` موسوم بـ`// MISSING` دون اختراع منطق سجل المعسكر |
-| مستودع حسابات الاستحقاق (الدفعة ٢ من المرحلة 13) | `lib/data/repos/meal_plan_repo.dart` (`MealPlanRepo.byId`) | المرحلة 15 | بديل صوري أدنى `src/data/repos/meal_plan_repo.ts` موسوم بـ`// MISSING` دون اختراع منطق مستودع الخطط |
-| `src/domain/supply_guide.ts` | `lib/domain/meal_dishes.dart` (`MealDish`، `DishMenu.slot`، `baseWeights`، `componentKeys`) | المرحلة 15 | بديل صوري أدنى `src/domain/meal_dishes.ts` موسوم بـ`// MISSING` دون اختراع منطق الأطباق |
+| `src/domain/variance_tracker.ts` | `lib/domain/camp_ledger.dart` (`CampLedgerCalc`: `epsilon`، `round`، `averageStrength`) | المرحلة 16 | بديل صوري أدنى `src/domain/camp_ledger.ts` موسوم بـ`// MISSING` دون اختراع منطق سجل المعسكر |
 | `src/features/daily/ratios_screen.tsx` و`strength_screen.tsx` | `lib/core/export/excel_export.dart` (`ExcelExport.build`) | المرحلة 19 | بديل صوري أدنى `src/core/export/excel_export.ts` موسوم بـ`// MISSING` دون اختراع تصدير Excel |
-| حوارات النسب والمجموعات (`standard_map_dialog.tsx`، `standard_tune_dialog.tsx`، `entitlement_groups_view.tsx`) | `lib/features/daily/owned_controllers.dart` (`OwnedControllers`) | المرحلة 15/16 | بديل صوري أدنى `src/features/daily/owned_controllers.tsx` موسوم بـ`// MISSING` دون اختراع منطق إضافي |
+| حوارات النسب والمجموعات وخطة الوجبات (`standard_map_dialog.tsx`، `standard_tune_dialog.tsx`، `entitlement_groups_view.tsx`، `meal_plan_dialogs.tsx`، `meal_dishes_view.tsx`) | `lib/features/daily/owned_controllers.dart` (`OwnedControllers`) | المرحلة 16 | بديل صوري أدنى `src/features/daily/owned_controllers.tsx` موسوم بـ`// MISSING` دون اختراع منطق إضافي |
 
 ## اختبارات مؤجلة
 
@@ -602,11 +624,8 @@
 | `src/domain/__tests__/personnel_auto_status.test.ts` | `سند الاستلام المالي` (3 حالات) | `lib/core/print/money_receipt_print.dart` | المرحلة 18 |
 | `src/data/repos/__tests__/entitlement_account_repo.test.ts` | الاستحقاق الفعلي للمعسكر ومخزنه، والوحدة: قوتها وصرفها من أي مستودع (حالتان) | `lib/data/repos/daily_repo.dart` | المرحلة 15 |
 | `src/data/repos/__tests__/entitlement_account_repo.test.ts` | سجل المعسكر بالقاعدة نفسها، وحذف السطر المفتوح لصنف صار عضوًا في مجموعة (حالتان) | `lib/data/repos/daily_repo.dart`، `lib/data/repos/camp_ledger_repo.dart` | المرحلة 15 |
-| `src/data/repos/__tests__/official_rations_repo.test.ts` | `الإعداد يُحفظ ويُقرأ ويُدقَّق، ومزامَن`، و`طلبية الإعاشة من المعيار: بوحدة الكرتون متى وُجدت، وما لم يُربط يُذكر` (حالتان) | `lib/data/repos/meal_dispatch_repo.dart` | المرحلة 16 |
-| `src/data/repos/__tests__/official_rations_repo.test.ts` | `الخطة الشهرية المولَّدة محروسةٌ بالسقف: ١٢ عشاء تونة في ثلاثين يومًا` (حالة واحدة) | `lib/data/repos/meal_plan_repo.dart` | المرحلة 15 |
-| `src/domain/__tests__/standard_rations.test.ts` | `StandardPlanBuilder.build` (حالتان: الكمية بوحدة أساس الصنف والبديل القياسي، ومكوّنان بصنفٍ واحد يُدمجان سطرًا واحدًا) و`StandardScale.monthlyBase` (حالة واحدة: المقرر الشهري من الخطة) | `lib/domain/meal_plan.dart` | المرحلة 15 |
-| `src/domain/__tests__/standard_tune.test.ts` | `حفظ التعديل` (حالتان: يُحفظ ويُقرأ ويُدقَّق، ونسبة خارج المدى تُرفض ولا تُحفظ) | `lib/data/repos/meal_dispatch_repo.dart` | المرحلة 16 |
-| `src/domain/__tests__/standard_tune.test.ts` | `نسب الاستحقاق: كميةٌ سالبة ومعاملٌ صفري يُصحَّحان` (حالة واحدة) | `lib/data/repos/daily_repo.dart` | المرحلة 15 |
-| `src/domain/__tests__/standard_tune.test.ts` | `الخطة الخاصة بالمرفق تغلب الخطة العامة المتداخلة` (حالة واحدة) | `lib/data/repos/meal_plan_repo.dart` | المرحلة 15 |
-| `src/domain/__tests__/standard_tune.test.ts` | `نطاقات الطباعة` (4 حالات: وجبة واحدة، يوم واحد مرتّبًا بالوجبة، أسبوع، الخطة كلها) | `lib/domain/meal_plan.dart` | المرحلة 15 |
-| `src/domain/__tests__/supply_guide.test.ts` | `معيار 4 — الأطباق` (حالتان: ستة أطباق والقائمة الأسبوعية والتوابع، والدمج يُبقي أطباق الجهة الأخرى وخانات رمضان) | `lib/domain/meal_dishes.dart` | المرحلة 15 |
+| `src/data/repos/__tests__/official_rations_repo.test.ts` | `الإعداد يُحفظ ويُقرأ ويُدقَّق، ومزامَن`، و`طلبية الإعاشة من المعيار: بوحدة الكرتون متى وُجدت، وما لم يُربط يُذكر` (حالتان متبقيتان بعد تفعيل حالة الخطة الشهرية المحروسة بالسقف في المرحلة 15) | `lib/data/repos/meal_dispatch_repo.dart` | المرحلة 16 |
+| `src/domain/__tests__/standard_tune.test.ts` | `حفظ التعديل` (حالتان متبقيتان بعد تفعيل 5 حالات في المرحلة 15: يُحفظ ويُقرأ ويُدقَّق، ونسبة خارج المدى تُرفض ولا تُحفظ) | `lib/data/repos/meal_dispatch_repo.dart` | المرحلة 16 |
+| `src/domain/__tests__/standard_tune.test.ts` | `نسب الاستحقاق: كميةٌ سالبة ومعاملٌ صفري يُصحَّحان` (حالة واحدة) | `lib/data/repos/daily_repo.dart` | المرحلة 16 |
+| `src/data/repos/__tests__/meal_plan.test.ts` | `جدولا الخطة مسجّلان` (حالة واحدة) — موسومة بـ`// NOT-PORTED` | `lib/data/sync/sync_marks.dart` (`// NOT-PORTED`) | مستبعد عن الويب / المرحلة 16 |
+| `src/data/repos/__tests__/meal_dishes.test.ts` | `توليد أسبوع، ثم تغيير طبق يومٍ يعيد التوزيع والمجموع ثابت` (حالة واحدة) | `lib/data/repos/daily_repo.dart` | المرحلة 16 |

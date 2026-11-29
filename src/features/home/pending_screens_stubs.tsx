@@ -41,17 +41,7 @@ export function showSearchModal(_options: {
   showImdToast('// MISSING: lib/features/search/search_modal.dart');
 }
 
-// ═════════ المراحل 15–16: التشغيل اليومي والوجبات ═════════
-
-// MISSING: lib/features/daily/meal_plan_screen.dart
-export function MealPlanScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/daily/meal_plan_screen.dart"
-      screenName="MealPlanScreen"
-    />
-  );
-}
+// ═════════ المرحلة 16: التشغيل اليومي والوجبات ═════════
 
 // MISSING: lib/features/daily/meal_dispatch_screen.dart
 export function MealDispatchScreen() {

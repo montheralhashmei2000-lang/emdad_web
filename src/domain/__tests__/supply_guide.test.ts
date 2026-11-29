@@ -5,7 +5,9 @@ import {
   GroupMember,
   GroupSplit,
 } from '../entitlement_groups';
+import { DishMenu, MealDish } from '../meal_dishes';
 import { RationPlanConfig, RationSource } from '../official_rations';
+import { StandardRations } from '../standard_rations';
 import { GuideCatalogItem, SupplyGuide } from '../supply_guide';
 
 function expectCloseTo(
@@ -147,11 +149,38 @@ describe('supply_guide_test', () => {
   });
 
   describe('معيار 4 — الأطباق', () => {
-    // MISSING: lib/domain/meal_dishes.dart
-    it.skip('ستة أطباق والقائمة الأسبوعية والتوابع', () => {});
+    it('ستة أطباق والقائمة الأسبوعية والتوابع', () => {
+      const m = plan.menu;
+      expect(m.dishes).toHaveLength(6);
+      expect(m.weekly[DishMenu.slot(0, StandardRations.lunch)]).toEqual([
+        'guide-d3',
+      ]);
+      expect(m.weekly[DishMenu.slot(3, StandardRations.dinner)]).toEqual([
+        'guide-d6',
+      ]);
+      const d2 = m.dish('guide-d2')!;
+      expect(d2.components).toEqual([`grp:${SupplyGuide.legumes}`, 'i38']);
+      // التمر للغداء وحده، والشاي للإفطار والعشاء.
+      expect(m.baseWeights['i39']).toEqual({ [StandardRations.lunch]: 100 });
+      expect(
+        StandardRations.lunch in m.baseWeights[`grp:${SupplyGuide.tea}`]!,
+      ).toBe(false);
+      // البيض والتونة مكوّنات أطباق لا توابع.
+      expect(Array.from(m.componentKeys)).toEqual(
+        expect.arrayContaining(['i38', 'i40', 'i19', 'i43']),
+      );
+    });
 
-    // MISSING: lib/domain/meal_dishes.dart
-    it.skip('الدمج يُبقي أطباق الجهة الأخرى وخانات رمضان', () => {});
+    it('الدمج يُبقي أطباق الجهة الأخرى وخانات رمضان', () => {
+      const current = new DishMenu({
+        dishes: [new MealDish({ id: 'mine', name: 'طبقي' })],
+        weekly: { '0|SUHOOR': ['mine'], '0|LUNCH': ['mine'] },
+      });
+      const merged = SupplyGuide.mergeMenu(current, plan.menu);
+      expect(merged.dish('mine')).not.toBeNull();
+      expect(merged.weekly['0|SUHOOR']).toEqual(['mine']);
+      expect(merged.weekly['0|LUNCH']).toEqual(['guide-d3']);
+    });
   });
 
   it('المصدر «معيار 4» يُحفظ ويُقرأ', () => {

@@ -3,12 +3,15 @@ import { StandardScale } from '../entitlements';
 import {
   StandardMap,
   StandardMealPlan,
+  StandardPlanBuilder,
   StandardRations,
+  StdCatalogItem,
   StdLink,
   StdMeasure,
   StdPlanKind,
+  StdTemplate,
   StdUnitGuess,
-} from '../standard_rations';
+} from '../meal_plan';
 
 function expectCloseTo(
   actual: number,
@@ -170,6 +173,38 @@ describe('standard_rations_test', () => {
   });
 
   describe('الربط بالأصناف والتوليد', () => {
+    const items: Readonly<Record<string, StdCatalogItem>> = {
+      'i-chicken': new StdCatalogItem({
+        id: 'i-chicken',
+        code: 'C1',
+        name: 'دجاج مجمد',
+        baseUnit: 'كجم',
+      }),
+      'i-egg': new StdCatalogItem({
+        id: 'i-egg',
+        code: 'E1',
+        name: 'بيض',
+        baseUnit: 'حبة',
+      }),
+      'i-tri': new StdCatalogItem({
+        id: 'i-tri',
+        code: 'T1',
+        name: 'جبن مثلثات',
+        baseUnit: 'حبة',
+      }),
+      'i-oil': new StdCatalogItem({
+        id: 'i-oil',
+        code: 'O1',
+        name: 'زيت',
+        baseUnit: 'لتر',
+      }),
+      'i-leg': new StdCatalogItem({
+        id: 'i-leg',
+        code: 'L1',
+        name: 'فول وفاصوليا',
+        baseUnit: 'كجم',
+      }),
+    };
     const map = new StandardMap({
       chicken: new StdLink({ itemId: 'i-chicken', perBase: 1000 }),
       egg: new StdLink({ itemId: 'i-egg', perBase: 1 }),
@@ -179,14 +214,77 @@ describe('standard_rations_test', () => {
       beans: new StdLink({ itemId: 'i-leg', perBase: 1000 }),
     });
 
-    // MISSING: lib/domain/meal_plan.dart (StandardPlanBuilder.build)
-    it.skip('الكمية بوحدة أساس الصنف، والبديل القياسي يُكتب في السطر', () => {});
+    it('الكمية بوحدة أساس الصنف، والبديل القياسي يُكتب في السطر', () => {
+      // الأحد ٢٠٢٦-١٠-٢٥: بيضٌ في الإفطار بديله الجبن المثلث.
+      const week = StandardMealPlan.generate(
+        StdPlanKind.weekly,
+        new Date(2026, 9, 24),
+      );
+      const built = StandardPlanBuilder.build({
+        days: week,
+        map,
+        itemOf: (id) => items[id],
+      });
+      const chicken = built.entries.find(
+        (g) => g.entry.itemId === 'i-chicken',
+      )!;
+      expect(chicken.entry.qtyPerPerson).toBe(0.275);
+      expect(chicken.entry.isCritical).toBe(true);
+      const egg = built.entries.find(
+        (g) =>
+          g.entry.itemId === 'i-egg' && g.entry.entryDate === '2026-10-25',
+      )!;
+      expect(egg.entry.qtyPerPerson).toBe(1);
+      expect(egg.entry.isCritical).toBe(false);
+      expect([
+        egg.entry.substituteItemId,
+        egg.entry.substituteQtyPerPerson,
+      ]).toEqual(['i-tri', 1]);
+      expect(built.unlinked.map((u) => u.key)).toContain('rice');
+    });
 
-    // MISSING: lib/domain/meal_plan.dart (StandardPlanBuilder.build)
-    it.skip('مكوّنان بصنفٍ واحد في وجبة يُدمجان سطرًا واحدًا', () => {});
+    it('مكوّنان بصنفٍ واحد في وجبة يُدمجان سطرًا واحدًا', () => {
+      const week = StandardMealPlan.generate(
+        StdPlanKind.weekly,
+        new Date(2026, 9, 24),
+      );
+      const built = StandardPlanBuilder.build({
+        days: week,
+        map,
+        itemOf: (id) => items[id],
+      });
+      const oils = built.entries.filter(
+        (g) =>
+          g.entry.itemId === 'i-oil' && g.entry.entryDate === '2026-10-24',
+      );
+      expect(oils.length, 'سطرٌ لكل وجبة').toBe(3);
+      // سحور السبت في رمضان: فول الإفطار وبقية فاصوليا العشاء بعد الشوربة.
+      const ram = StandardMealPlan.generate(
+        StdPlanKind.weekly,
+        new Date(2026, 9, 24),
+        { template: StdTemplate.ramadan },
+      );
+      const r = StandardPlanBuilder.build({
+        days: ram,
+        map,
+        itemOf: (id) => items[id],
+      });
+      const leg = r.entries.filter(
+        (g) =>
+          g.entry.itemId === 'i-leg' && g.entry.entryDate === '2026-10-24',
+      );
+      expect(leg).toHaveLength(1);
+      expect(leg[0].entry.qtyPerPerson).toBe(0.15);
+      expect(leg[0].stdKey).toBe('fava+beans');
+      // الفول بديله الفاصوليا، وكلاهما الصنف نفسه: لا بديل يُكتب.
+      expect(leg[0].entry.substituteItemId).toBe('');
+    });
 
-    // MISSING: lib/domain/meal_plan.dart (StandardScale.monthlyBase -> StandardPlanBuilder.monthlyScale)
-    it.skip('المقرر الشهري من الخطة يجمع المكوّنين المربوطين بصنف', () => {});
+    it('المقرر الشهري من الخطة يجمع المكوّنين المربوطين بصنف', () => {
+      const scale = StandardScale.monthlyBase(map);
+      expect(scale['i-chicken']).toBe(5.775);
+      expect(scale['i-leg'], '١٨٠ جم × ٣٠').toBe(5.4);
+    });
 
     it('الربط يُحفظ ويُقرأ، ويُسقط المفتاح المجهول والمعامل غير الموجب', () => {
       const round = StandardMap.fromMap({

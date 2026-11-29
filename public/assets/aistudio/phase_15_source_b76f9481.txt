@@ -1,0 +1,4142 @@
+// المرحلة 15 — خطة الوجبات — الشيفرة المصدرية (Dart)
+// عدد الملفات: 7
+// فهرس الملفات:
+//   - lib/domain/meal_plan.dart (580 سطر)
+//   - lib/domain/meal_dishes.dart (375 سطر)
+//   - lib/data/repos/meal_plan_repo.dart (873 سطر)
+//   - lib/features/daily/meal_plan_screen.dart (1089 سطر)
+//   - lib/features/daily/meal_plan_dialogs.dart (421 سطر)
+//   - lib/features/daily/meal_plan_print.dart (159 سطر)
+//   - lib/features/daily/meal_dishes_view.dart (620 سطر)
+
+
+// ==================== FILE: lib/domain/meal_plan.dart ====================
+/// قواعد خطط الوجبات وحساب احتياجها.
+///
+/// **موقعها من نسب الاستحقاق:** النسبة مقرَّر شهري ثابت للفرد من كل صنف، تُجيب
+/// عن «كم يستحق اللواء من الأرز هذا الشهر». والخطة قائمة طعام تُجيب عن «كم
+/// يلزم مطبخ الأحد غدًا». الأولى للمحاسبة، والثانية للتشغيل — ولا تُغني عن
+/// الأخرى (انظر [Entitlement] في `entitlements.dart`).
+library;
+
+import 'date_span.dart';
+import 'entitlement_groups.dart';
+import 'standard_rations.dart';
+
+export 'date_span.dart';
+export 'standard_rations.dart';
+
+class MealType {
+  static const String breakfast = 'BREAKFAST';
+  static const String lunch = 'LUNCH';
+  static const String dinner = 'DINNER';
+  static const String snack = 'SNACK';
+
+  /// وجبتا رمضان: السحور قبل الفجر، والإفطار عند المغرب. خانتان مستقلتان لا
+  /// «فطور» و«عشاء» مُعاد تسميتهما — فلا يختلط سحورٌ بفطورٍ عادي في السجل.
+  static const String suhoor = 'SUHOOR';
+  static const String iftar = 'IFTAR';
+
+  /// بترتيب اليوم لا بترتيب الحروف: الجدول يُقرأ كما يُعاش.
+  static const List<String> all = [suhoor, breakfast, lunch, iftar, dinner, snack];
+
+  /// ما يُصرف عادةً: الثلاث اليومية ووجبتا رمضان (الخفيفة لا تُصرف وحدها).
+  static const List<String> dispensable = [breakfast, lunch, dinner, suhoor, iftar];
+
+  static const Map<String, String> labels = {
+    suhoor: 'السحور',
+    breakfast: 'الفطور',
+    lunch: 'الغداء',
+    iftar: 'إفطار رمضان',
+    dinner: 'العشاء',
+    snack: 'وجبة خفيفة',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+}
+
+class MealPlanType {
+  static const String weekly = 'WEEKLY';
+  static const String biweekly = 'BIWEEKLY';
+  static const String monthly = 'MONTHLY';
+  static const String custom = 'CUSTOM';
+
+  static const List<String> all = [weekly, biweekly, monthly, custom];
+
+  static const Map<String, String> labels = {
+    weekly: 'أسبوعية',
+    biweekly: 'نصف شهرية',
+    monthly: 'شهرية',
+    custom: 'مخصصة',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+}
+
+class MealPlanStatus {
+  static const String draft = 'DRAFT';
+  static const String active = 'ACTIVE';
+  static const String archived = 'ARCHIVED';
+
+  static const List<String> all = [draft, active, archived];
+
+  static const Map<String, String> labels = {
+    draft: 'مسودة',
+    active: 'نشطة',
+    archived: 'مؤرشفة',
+  };
+
+  static String label(String v) => labels[v] ?? v;
+}
+
+class MealPlanRules {
+  const MealPlanRules._();
+
+  /// اختصار لـ[DateSpan.ymd] — أُبقي لأن الشاشات تستدعيه بهذا الاسم.
+  static String ymd(DateTime d) => DateSpan.ymd(d);
+
+  /// اسم اليوم بالعربية — يُحسب من التقويم لا من جدول لغة، فلا يحتاج تهيئة.
+  static const List<String> weekdayNames = [
+    'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت', 'الأحد',
+  ];
+
+  static String weekdayOf(String date) {
+    final d = DateTime.tryParse(date);
+    if (d == null) return '';
+    return weekdayNames[d.weekday - 1];
+  }
+
+  /// نهاية المدى المحسوبة من نوع الخطة وبدايتها.
+  ///
+  /// الشهرية تنتهي بآخر يوم في الشهر لا بعد ثلاثين يومًا: خطة فبراير تنتهي
+  /// بانتهاء فبراير، وإلا امتدت إلى مارس فاختلطت بخطته.
+  static DateSpan spanOf(String planType, String startDate, {String customEnd = ''}) {
+    final start = DateTime.tryParse(startDate);
+    if (start == null) return DateSpan(startDate, customEnd);
+    return switch (planType) {
+      MealPlanType.weekly => DateSpan(startDate, ymd(start.add(const Duration(days: 6)))),
+      MealPlanType.biweekly => DateSpan(startDate, ymd(start.add(const Duration(days: 13)))),
+      MealPlanType.monthly =>
+        DateSpan(startDate, ymd(DateTime(start.year, start.month + 1, 0))),
+      _ => DateSpan(startDate, customEnd.isEmpty ? startDate : customEnd),
+    };
+  }
+
+  // ───────────────────────── التحقق
+
+  static String? validateName(String? value) {
+    final v = (value ?? '').trim();
+    if (v.isEmpty) return 'اسم الخطة مطلوب';
+    if (v.length < 3) return 'اسم الخطة ثلاثة أحرف على الأقل';
+    return null;
+  }
+
+  static String? validateSpan(DateSpan span) {
+    if (span.start.trim().isEmpty) return 'تاريخ البداية مطلوب';
+    if (span.end.trim().isEmpty) return 'تاريخ النهاية مطلوب';
+    if (DateTime.tryParse(span.start) == null || DateTime.tryParse(span.end) == null) {
+      return 'تاريخ غير صالح';
+    }
+    if (span.days <= 0) return 'تاريخ النهاية قبل البداية';
+    if (span.days > 366) return 'مدة الخطة لا تتجاوز سنة';
+    return null;
+  }
+
+  static String? validateQtyPerPerson(String? value) {
+    final v = (value ?? '').trim();
+    if (v.isEmpty) return 'الكمية للفرد مطلوبة';
+    final d = double.tryParse(v);
+    if (d == null) return 'الكمية يجب أن تكون رقمًا';
+    if (d <= 0) return 'الكمية أكبر من صفر';
+    return null;
+  }
+
+  /// البديل: ليس الصنف نفسه، وله كمية موجبة. بلا بديل ⇒ لا خطأ.
+  static String? validateSubstitute({
+    required String itemId,
+    required String substituteItemId,
+    required double substituteQtyPerPerson,
+  }) {
+    if (substituteItemId.isEmpty) return null;
+    if (substituteItemId == itemId) return 'البديل لا يكون الصنف نفسه';
+    if (substituteQtyPerPerson.isNaN || substituteQtyPerPerson <= 0) {
+      return 'كمية البديل للفرد أكبر من صفر';
+    }
+    return null;
+  }
+
+  /// تاريخ المدخل داخل مدى الخطة — وإلا صار في الجدول يومٌ لا يُعرض.
+  static String? validateEntryDate(String date, DateSpan span) {
+    if (date.trim().isEmpty) return 'تاريخ الوجبة مطلوب';
+    if (!span.contains(date)) return 'التاريخ خارج مدى الخطة';
+    return null;
+  }
+}
+
+/// سطر خطة كما تراه الحسابات — بلا ارتباط بجدول.
+///
+/// السطر مكوّنٌ في قائمة مكوّنات الوجبة (BOM): له درجته ([isCritical]) وبديله
+/// القياسي ([substituteItemId] و[substituteQtyPerPerson]). والحقول الجديدة
+/// اختيارية بقيمٍ تُبقي الحساب القديم كما هو: أساسيٌّ بلا بديل.
+class MealEntry {
+  const MealEntry({
+    required this.entryDate,
+    required this.mealType,
+    required this.itemId,
+    required this.qtyPerPerson,
+    this.factor = 1,
+    this.itemName = '',
+    this.unitName = '',
+    this.isCritical = true,
+    this.substituteItemId = '',
+    this.substituteItemName = '',
+    this.substituteUnitName = '',
+    this.substituteFactor = 1,
+    this.substituteQtyPerPerson = 0,
+  });
+
+  final String entryDate;
+  final String mealType;
+  final String itemId;
+  final double qtyPerPerson;
+  final double factor;
+  final String itemName;
+  final String unitName;
+
+  /// أساسيٌّ حرج: نقصه بلا بديل يوقف صرف الوجبة. والتكميلي يُصرف منه المتاح.
+  final bool isCritical;
+
+  /// الصنف البديل وكميته للفرد بوحدته — فارغ/صفر ⇒ لا بديل في السطر نفسه.
+  final String substituteItemId;
+  final String substituteItemName;
+  final String substituteUnitName;
+  final double substituteFactor;
+  final double substituteQtyPerPerson;
+
+  /// الكمية للفرد بوحدة الأساس — عليها يقع الجمع والمقارنة بالمنصرف.
+  double get baseQtyPerPerson => qtyPerPerson * (factor <= 0 ? 1 : factor);
+
+  bool get hasSubstitute => substituteItemId.isNotEmpty && substituteQtyPerPerson > 0;
+
+  /// كمية البديل للفرد بوحدة أساسه.
+  double get substituteBaseQtyPerPerson =>
+      substituteQtyPerPerson * (substituteFactor <= 0 ? 1 : substituteFactor);
+}
+
+/// احتياج صنف واحد من خطة على مدى.
+class MealRequirement {
+  const MealRequirement({
+    required this.itemId,
+    required this.itemName,
+    required this.unitName,
+    required this.baseQty,
+    required this.days,
+  });
+
+  final String itemId;
+  final String itemName;
+  final String unitName;
+
+  /// الإجمالي بوحدة الأساس.
+  final double baseQty;
+
+  /// عدد الأيام التي ظهر فيها الصنف فعلًا.
+  final int days;
+}
+
+class MealPlanCalc {
+  const MealPlanCalc._();
+
+  /// احتياج الخطة من كل صنف: لكل مدخل، الكمية للفرد × قوة ذلك اليوم.
+  ///
+  /// **القوة تُقرأ ليوم المدخل وحده.** استعمال متوسط الفترة يخطئ حين تتبدّل
+  /// القوة — وهي تتبدّل كل يوم في وحدةٍ ميدانية. ويومٌ بلا قوة مسجّلة يُحسب
+  /// صفرًا لا يُقدَّر، فيظهر النقص في التقرير بدل أن يُخفيه تقدير.
+  static List<MealRequirement> requirements({
+    required List<MealEntry> entries,
+    required Map<String, int> personsByDay,
+    DateSpan? within,
+  }) {
+    final totals = <String, double>{};
+    final names = <String, String>{};
+    final units = <String, String>{};
+    final daysSeen = <String, Set<String>>{};
+
+    for (final e in entries) {
+      if (within != null && !within.contains(e.entryDate)) continue;
+      final persons = personsByDay[e.entryDate] ?? 0;
+      final qty = e.baseQtyPerPerson * persons;
+      totals.update(e.itemId, (v) => v + qty, ifAbsent: () => qty);
+      names.putIfAbsent(e.itemId, () => e.itemName);
+      units.putIfAbsent(e.itemId, () => e.unitName);
+      daysSeen.putIfAbsent(e.itemId, () => <String>{}).add(e.entryDate);
+    }
+
+    final out = [
+      for (final id in totals.keys)
+        MealRequirement(
+          itemId: id,
+          itemName: names[id] ?? '',
+          unitName: units[id] ?? '',
+          baseQty: _round3(totals[id]!),
+          days: daysSeen[id]?.length ?? 0,
+        ),
+    ];
+    out.sort((a, b) => b.baseQty.compareTo(a.baseQty));
+    return out;
+  }
+
+  /// فرق صنف واحد بين خطتين.
+  static List<MealPlanDiff> compare({
+    required List<MealEntry> a,
+    required List<MealEntry> b,
+  }) {
+    double sum(List<MealEntry> es, String id) => es
+        .where((e) => e.itemId == id)
+        .fold<double>(0, (s, e) => s + e.baseQtyPerPerson);
+
+    final names = <String, String>{};
+    for (final e in [...a, ...b]) {
+      names.putIfAbsent(e.itemId, () => e.itemName);
+    }
+
+    final out = [
+      for (final id in names.keys)
+        MealPlanDiff(
+          itemId: id,
+          itemName: names[id] ?? '',
+          qtyA: _round3(sum(a, id)),
+          qtyB: _round3(sum(b, id)),
+        ),
+    ];
+    // الأكبر فرقًا أولًا: من يقارن خطتين يبحث عمّا تغيّر لا عمّا ثبت.
+    out.sort((x, y) => y.delta.abs().compareTo(x.delta.abs()));
+    return out;
+  }
+
+  /// المتوقَّع استهلاكه من كل صنف في وجبةٍ واحدة من يوم، لعددٍ من الأفراد —
+  /// بوحدة الأساس. عليه يُقارن سجل الطهي ما طُبخ فعلًا.
+  ///
+  /// **البديل متوقَّعٌ أيضًا:** مطبخٌ طبخ التونة يوم نقص السمك لم يُسرف في
+  /// التونة؛ فالصنف البديل يُتوقَّع بكمية بديله لا بصفر. ولا يُضاف البديل فوق
+  /// صنفٍ مذكورٍ أصلًا في الوجبة: هو مكانُ الأصل لا زيادةٌ عليه.
+  static Map<String, double> mealExpectation({
+    required List<MealEntry> entries,
+    required String date,
+    required String mealType,
+    required double persons,
+  }) {
+    final out = <String, double>{};
+    if (persons <= 0) return out;
+    for (final e in entries) {
+      if (e.entryDate != date || e.mealType != mealType) continue;
+      out.update(e.itemId, (v) => v + e.baseQtyPerPerson * persons,
+          ifAbsent: () => e.baseQtyPerPerson * persons);
+    }
+    for (final e in entries) {
+      if (e.entryDate != date || e.mealType != mealType || !e.hasSubstitute) continue;
+      out.putIfAbsent(e.substituteItemId, () => e.substituteBaseQtyPerPerson * persons);
+    }
+    return {for (final x in out.entries) x.key: _round3(x.value)};
+  }
+
+  /// الحاجة اليومية للفرد من كل صنف في الخطة بوحدة الأساس: مجموع ما للفرد على
+  /// أيام المدى ÷ عدد أيامه. منها تُحسب «أيام الكفاية» للمستودع.
+  static Map<String, double> dailyPerPerson(List<MealEntry> entries, DateSpan span) {
+    final days = span.days;
+    if (days <= 0) return const {};
+    final out = <String, double>{};
+    for (final e in entries) {
+      if (!span.contains(e.entryDate)) continue;
+      out.update(e.itemId, (v) => v + e.baseQtyPerPerson, ifAbsent: () => e.baseQtyPerPerson);
+    }
+    return {for (final x in out.entries) x.key: (x.value / days * 1000000).round() / 1000000};
+  }
+
+  static double _round3(double v) => (v * 1000).round() / 1000;
+}
+
+/// صنفٌ من الكتالوج كما يحتاجه مولّد الخطة القياسية.
+class StdCatalogItem {
+  const StdCatalogItem({
+    required this.id,
+    required this.code,
+    required this.name,
+    required this.baseUnit,
+  });
+
+  final String id;
+  final String code;
+  final String name;
+  final String baseUnit;
+}
+
+/// سطر خطة مولَّد من المعيار، جاهزٌ للحفظ.
+class GeneratedEntry {
+  const GeneratedEntry({required this.entry, required this.itemCode, required this.stdKey});
+
+  final MealEntry entry;
+  final String itemCode;
+
+  /// المكوّن القياسي الذي وُلّد منه السطر (أو مكوّناه إن دُمجا) — أثرٌ يُعرف به مصدره.
+  final String stdKey;
+}
+
+/// نتيجة التوليد: السطور، وما سقط منها لأنه بلا صنف مربوط.
+class GeneratedPlan {
+  const GeneratedPlan({required this.entries, required this.unlinked, required this.days});
+
+  final List<GeneratedEntry> entries;
+
+  /// المكوّنات التي ظهرت في الخطة ولم تُربط بصنف — لم يُولَّد لها سطر.
+  final List<StdIngredient> unlinked;
+  final List<StdPlanDay> days;
+}
+
+class StandardPlanBuilder {
+  const StandardPlanBuilder._();
+
+  /// يحوّل أيام المعيار إلى سطور خطة بأصناف الجهة.
+  ///
+  /// كل سطرٍ بوحدة أساس صنفه (المعامل ١)، وكميته للفرد = كمية المعيار ÷ معامل
+  /// الربط. والبديل القياسي يُكتب في السطر إن رُبط صنفه، بكمية = الأصل × معامل
+  /// البديل. والمكوّنان المربوطان بصنفٍ واحد في وجبةٍ واحدة يُدمجان سطرًا واحدًا
+  /// (حلاوةٌ ومربى رُبطا بصنفٍ واحد مثلًا)، كما يدمج `addEntry` التكرار.
+  ///
+  /// [groups] (2026-10-25): مكوّنٌ رُبط بصنفٍ **عضوٍ في مجموعة استحقاق** يُوزَّع على
+  /// أصناف مجموعته كلها بحصصها في الخطة ([EntitlementGroup.planShares]) — الدقيق
+  /// المربوط بالأبيض يُولَّد أبيضَ ٦٦٪ وأسمرَ ٣٤٪، والبهارات على أصنافها الخمسة عشر.
+  static GeneratedPlan build({
+    required List<StdPlanDay> days,
+    required StandardMap map,
+    required StdCatalogItem? Function(String itemId) itemOf,
+    EntitlementGroups groups = EntitlementGroups.none,
+  }) {
+    final unlinked = <String, StdIngredient>{};
+    final merged = <String, GeneratedEntry>{};
+    for (final day in days) {
+      for (final meal in day.meals.entries) {
+        for (final line in meal.value) {
+          final ing = StandardRations.of(line.key);
+          if (ing == null) continue;
+          final link = map[line.key];
+          final item = link == null ? null : itemOf(link.itemId);
+          if (link == null || item == null) {
+            unlinked[ing.key] = ing;
+            continue;
+          }
+          final qty = link.toBase(line.qty);
+          if (qty <= 0) continue;
+          final group = groups.groupOf(item.id);
+          final linked = group?.memberOf(item.id);
+          if (group != null && linked != null && group.members.length > 1) {
+            // بوحدة المجموعة ثم على أصنافها بحصصها (بلا بديلٍ في السطر: المجموعة بديلُ نفسها).
+            final groupQty = qty * linked.perBase;
+            group.planShares.forEach((memberId, share) {
+              final m = group.memberOf(memberId);
+              final it = itemOf(memberId);
+              if (m == null || it == null || m.perBase <= 0) return;
+              final q = groupQty * share / m.perBase;
+              if (q <= 0) return;
+              final key = '${day.date}|${meal.key}|${it.id}';
+              final prev = merged[key];
+              merged[key] = GeneratedEntry(
+                stdKey: prev == null ? ing.key : '${prev.stdKey}+${ing.key}',
+                itemCode: it.code,
+                entry: MealEntry(
+                  entryDate: day.date,
+                  mealType: meal.key,
+                  itemId: it.id,
+                  itemName: it.name,
+                  unitName: it.baseUnit,
+                  qtyPerPerson: _round6((prev?.entry.qtyPerPerson ?? 0) + q),
+                  isCritical: (prev?.entry.isCritical ?? false) || ing.critical,
+                  substituteItemId: prev?.entry.substituteItemId ?? '',
+                  substituteItemName: prev?.entry.substituteItemName ?? '',
+                  substituteUnitName: prev?.entry.substituteUnitName ?? '',
+                  substituteQtyPerPerson: prev?.entry.substituteQtyPerPerson ?? 0,
+                ),
+              );
+            });
+            continue;
+          }
+          StdCatalogItem? sub;
+          var subQty = 0.0;
+          final subKey = ing.substituteKey;
+          final subLink = subKey == null ? null : map[subKey];
+          if (subLink != null) {
+            final s = itemOf(subLink.itemId);
+            if (s != null && s.id != item.id) {
+              sub = s;
+              subQty = subLink.toBase(line.qty * ing.substituteRatio);
+            }
+          }
+          final key = '${day.date}|${meal.key}|${item.id}';
+          final prev = merged[key]?.entry;
+          final keepPrevSub = prev != null && prev.substituteItemId.isNotEmpty;
+          merged[key] = GeneratedEntry(
+            stdKey: prev == null ? ing.key : '${merged[key]!.stdKey}+${ing.key}',
+            itemCode: item.code,
+            entry: MealEntry(
+              entryDate: day.date,
+              mealType: meal.key,
+              itemId: item.id,
+              itemName: item.name,
+              unitName: item.baseUnit,
+              qtyPerPerson: _round6((prev?.qtyPerPerson ?? 0) + qty),
+              // سطرٌ مدموج حرجٌ إن كان أحد مكوّنَيه حرجًا.
+              isCritical: (prev?.isCritical ?? false) || ing.critical,
+              substituteItemId: keepPrevSub ? prev.substituteItemId : (sub?.id ?? ''),
+              substituteItemName: keepPrevSub ? prev.substituteItemName : (sub?.name ?? ''),
+              substituteUnitName: keepPrevSub ? prev.substituteUnitName : (sub?.baseUnit ?? ''),
+              substituteQtyPerPerson: keepPrevSub
+                  ? _round6(prev.substituteQtyPerPerson + (sub?.id == prev.substituteItemId ? subQty : 0))
+                  : _round6(subQty),
+            ),
+          );
+        }
+      }
+    }
+    return GeneratedPlan(entries: merged.values.toList(), unlinked: unlinked.values.toList(), days: days);
+  }
+
+  /// المقرر الشهري للفرد بوحدة أساس كل صنف، من الخطة الشهرية المرجعية.
+  ///
+  /// مكوّنان مربوطان بصنفٍ واحد يُجمعان فيه.
+  static Map<String, double> monthlyScale(StandardMap map, {StdOverrides overrides = StdOverrides.none}) {
+    final totals = StandardMealPlan.perPersonTotals(StandardMealPlan.referenceMonth(overrides: overrides));
+    final out = <String, double>{};
+    for (final e in totals.entries) {
+      final link = map[e.key];
+      if (link == null) continue;
+      final q = link.toBase(e.value);
+      out.update(link.itemId, (v) => v + q, ifAbsent: () => q);
+    }
+    return {for (final x in out.entries) x.key: (x.value * 1000).round() / 1000};
+  }
+
+  static double _round6(double v) => (v * 1000000).round() / 1000000;
+}
+
+class MealPlanDiff {
+  const MealPlanDiff({
+    required this.itemId,
+    required this.itemName,
+    required this.qtyA,
+    required this.qtyB,
+  });
+
+  final String itemId;
+  final String itemName;
+
+  /// إجمالي الكمية للفرد في الخطة (أ) و(ب) بوحدة الأساس.
+  final double qtyA;
+  final double qtyB;
+
+  double get delta => qtyB - qtyA;
+
+  /// نسبة التغير من (أ) إلى (ب). صنف جديد كليًا ⇒ ١٠٠٪.
+  double get pct {
+    if (qtyA == 0) return qtyB == 0 ? 0 : 100;
+    return delta / qtyA * 100;
+  }
+
+  bool get onlyInA => qtyB == 0 && qtyA > 0;
+  bool get onlyInB => qtyA == 0 && qtyB > 0;
+}
+
+/// نطاق طباعة قائمة الطعام: وجبة، أو يوم، أو أسبوع، أو الخطة كلها.
+enum MealPrintScope {
+  meal('وجبة واحدة'),
+  day('يوم واحد'),
+  week('أسبوع (٧ أيام من تاريخ)'),
+  plan('الخطة كلها');
+
+  const MealPrintScope(this.label);
+
+  final String label;
+
+  /// سطور [all] التي يشملها النطاق، مرتّبةً بالتاريخ ثم الوجبة.
+  ///
+  /// [date] بداية اليوم/الأسبوع، و[meal] للوجبة الواحدة. أسبوعٌ يتجاوز نهاية الخطة
+  /// يُقصّ عندها؛ لا يُطبع يومٌ خارج الخطة.
+  List<MealEntry> pick(List<MealEntry> all, {String date = '', String meal = ''}) {
+    final start = DateTime.tryParse(date);
+    bool inScope(MealEntry e) {
+      switch (this) {
+        case MealPrintScope.plan:
+          return true;
+        case MealPrintScope.meal:
+          return e.entryDate == date && e.mealType == meal;
+        case MealPrintScope.day:
+          return e.entryDate == date;
+        case MealPrintScope.week:
+          if (start == null) return false;
+          final end = DateSpan.ymd(DateTime(start.year, start.month, start.day + 6));
+          return e.entryDate.compareTo(date) >= 0 && e.entryDate.compareTo(end) <= 0;
+      }
+    }
+
+    int mealRank(String t) {
+      final i = MealType.all.indexOf(t);
+      return i < 0 ? MealType.all.length : i;
+    }
+
+    final out = [for (final e in all) if (inScope(e)) e]
+      ..sort((a, b) {
+        final c = a.entryDate.compareTo(b.entryDate);
+        return c != 0 ? c : mealRank(a.mealType).compareTo(mealRank(b.mealType));
+      });
+    return out;
+  }
+}
+// ==================== END FILE: lib/domain/meal_plan.dart ====================
+
+// ==================== FILE: lib/domain/meal_dishes.dart ====================
+/// الأطباق الأساسية والقائمة الأسبوعية — خطة الوجبات من **الطبق الأساسي** لكل وجبة
+/// (قرار المالك 2026-10-25).
+///
+/// يحدّد المستخدم لكل يومٍ ووجبة طبقها الأساسي (عشاء: جبن وحلاوة، صبوح: قشطة، عشاء:
+/// فاصوليا بيضاء…)، والنظام يحسب المكوّنات كلها من **الاستحقاق** نفسه:
+///
+/// • **مكوّن الطبق** (صنفٌ أو مجموعة استحقاق في تعريف طبقٍ ما): مستحقه على مدى الخطة
+///   يُقسَم على مرات تقديمه فيها. قشطة ١٠ حبات للفرد شهريًّا قُدِّمت ٥ مرات ⇒ حبتان في
+///   كل مرة — فمجموع الخطة = الاستحقاق تمامًا، لا يزيد ولا ينقص.
+/// • **التوابع** (كل صنفٍ أو مجموعةٍ لها مقرر وليست مكوّنًا في أي طبق: الخبز والشاي
+///   والسكر والزيت والبهارات…): مقررها اليومي موزَّعٌ على وجبات اليوم بأوزانٍ —
+///   من أساس القالب القياسي إن رُبط الصنف بمكوّنه القياسي، وإلا بالتساوي، وللمستخدم
+///   أن يغيّرها.
+/// • **المجموعة** تُوزَّع على أصنافها بنسبها الثابتة (دقيق أبيض ٦٦٪ وأسمر ٣٤٪)، أو
+///   بالأولوية، وإلا بالتساوي ([EntitlementGroup.planShares]).
+///
+/// منطقٌ خالص يُختبر بلا قاعدة ولا واجهة.
+library;
+
+import 'entitlement_groups.dart';
+import 'meal_plan.dart';
+
+/// طبقٌ أساسي: اسمه، والوجبات التي يصلح لها (فارغة ⇒ كلها)، ومكوّناته (معرّف صنف
+/// أو مفتاح مجموعة `grp:`).
+class MealDish {
+  const MealDish({required this.id, required this.name, this.meals = const [], this.components = const []});
+
+  final String id;
+  final String name;
+  final List<String> meals;
+  final List<String> components;
+
+  bool fits(String meal) => meals.isEmpty || meals.contains(meal);
+
+  MealDish copyWith({String? name, List<String>? meals, List<String>? components}) => MealDish(
+        id: id,
+        name: name ?? this.name,
+        meals: meals ?? this.meals,
+        components: components ?? this.components,
+      );
+
+  Map<String, dynamic> toMap() => {'id': id, 'name': name, 'meals': meals, 'components': components};
+
+  static MealDish? fromMap(Object? m) {
+    if (m is! Map) return null;
+    final id = '${m['id'] ?? ''}'.trim();
+    final name = '${m['name'] ?? ''}'.trim();
+    if (id.isEmpty || name.isEmpty) return null;
+    List<String> list(Object? v) => [if (v is List) for (final x in v) if ('$x'.trim().isNotEmpty) '$x'.trim()];
+    return MealDish(id: id, name: name, meals: list(m['meals']), components: list(m['components']));
+  }
+}
+
+/// مجموعة الوجبات التي تُبنى عليها الخطة.
+enum DishMealSet {
+  standard('ثلاث وجبات (إفطار، غداء، عشاء)', [StandardRations.breakfast, StandardRations.lunch, StandardRations.dinner]),
+  ramadan('رمضان (سحور، إفطار رمضان)', [StandardRations.suhoor, StandardRations.iftar]);
+
+  const DishMealSet(this.label, this.meals);
+
+  final String label;
+  final List<String> meals;
+
+  static DishMealSet byName(Object? v) => values.firstWhere((s) => s.name == v, orElse: () => standard);
+
+  /// أساس كل وجبة في القالب القياسي — منه أوزان التوابع الافتراضية.
+  Map<String, List<StdMealLine>> get bases => switch (this) {
+        standard => const {
+            StandardRations.breakfast: StandardRations.breakfastBase,
+            StandardRations.lunch: StandardRations.lunchBase,
+            StandardRations.dinner: StandardRations.dinnerBase,
+          },
+        ramadan => const {
+            StandardRations.suhoor: StdSeasons.suhoorBase,
+            StandardRations.iftar: StdSeasons.iftarBase,
+          },
+      };
+}
+
+/// إعداد الأطباق المزامَن (`mealDishes`): الأطباق، والقائمة الأسبوعية (`<يوم الدورة
+/// ٠..٦>|<الوجبة>` ⇒ أطباقها، السبت ٠)، وأوزان التوابع التي غيّرها المستخدم.
+class DishMenu {
+  const DishMenu({this.dishes = const [], this.weekly = const {}, this.baseWeights = const {}});
+
+  static const DishMenu empty = DishMenu();
+
+  final List<MealDish> dishes;
+  final Map<String, List<String>> weekly;
+
+  /// المفتاح (صنف أو `grp:`) ⇒ الوجبة ⇒ وزنها — يغلب الافتراضي.
+  final Map<String, Map<String, double>> baseWeights;
+
+  static String slot(int cycleIndex, String meal) => '$cycleIndex|$meal';
+
+  MealDish? dish(String id) {
+    for (final d in dishes) {
+      if (d.id == id) return d;
+    }
+    return null;
+  }
+
+  /// كل مكوّنٍ في أي طبق — وما سواه من المقررات «توابع».
+  Set<String> get componentKeys => {for (final d in dishes) ...d.components};
+
+  DishMenu copyWith({
+    List<MealDish>? dishes,
+    Map<String, List<String>>? weekly,
+    Map<String, Map<String, double>>? baseWeights,
+  }) =>
+      DishMenu(
+        dishes: dishes ?? this.dishes,
+        weekly: weekly ?? this.weekly,
+        baseWeights: baseWeights ?? this.baseWeights,
+      );
+
+  Map<String, dynamic> toMap() => {
+        'dishes': [for (final d in dishes) d.toMap()],
+        'weekly': weekly,
+        'baseWeights': baseWeights,
+      };
+
+  factory DishMenu.fromMap(Map<String, dynamic> m) {
+    final dishes = [
+      if (m['dishes'] is List)
+        for (final x in m['dishes'] as List)
+          if (MealDish.fromMap(x) case final d?) d,
+    ];
+    final ids = {for (final d in dishes) d.id};
+    final weekly = <String, List<String>>{};
+    if (m['weekly'] is Map) {
+      (m['weekly'] as Map).forEach((k, v) {
+        if (v is List) {
+          final list = [for (final x in v) if (ids.contains('$x')) '$x'];
+          if (list.isNotEmpty) weekly['$k'] = list;
+        }
+      });
+    }
+    final weights = <String, Map<String, double>>{};
+    if (m['baseWeights'] is Map) {
+      (m['baseWeights'] as Map).forEach((k, v) {
+        if (v is! Map) return;
+        final w = <String, double>{};
+        v.forEach((meal, x) {
+          final n = x is num ? x.toDouble() : double.tryParse('$x') ?? 0;
+          if (n > 0) w['$meal'] = n;
+        });
+        if (w.isNotEmpty) weights['$k'] = w;
+      });
+    }
+    return DishMenu(dishes: dishes, weekly: weekly, baseWeights: weights);
+  }
+}
+
+/// سطرٌ مولَّد مع تبريره.
+class DishPlanResult {
+  const DishPlanResult({required this.entries, this.unserved = const [], this.notes = const []});
+
+  final List<GeneratedEntry> entries;
+
+  /// مكوّنات أطباقٍ لها مقرر ولم تُقدَّم في الخطة أبدًا — مستحقها لم يُوزَّع.
+  final List<String> unserved;
+
+  /// ملاحظاتٌ للمستخدم (مكوّن طبقٍ بلا مقرر…).
+  final List<String> notes;
+}
+
+/// صنفٌ أو مجموعة كما يحتاجها المحرّك.
+class DishRate {
+  const DishRate({required this.key, required this.name, required this.monthly, this.unit = ''});
+
+  /// معرّف الصنف أو مفتاح المجموعة.
+  final String key;
+  final String name;
+
+  /// المقرر الشهري للفرد (أساس ٣٠ يومًا) بوحدة أساس الصنف أو وحدة المجموعة.
+  final double monthly;
+  final String unit;
+}
+
+class DishPlanEngine {
+  const DishPlanEngine._();
+
+  /// خانات الخطة من القائمة الأسبوعية: لكل يومٍ ووجبة أطباقُ يوم دورته.
+  static Map<String, List<String>> slotsFromWeekly(List<String> dates, List<String> meals, DishMenu menu) {
+    final out = <String, List<String>>{};
+    for (final date in dates) {
+      final d = DateTime.tryParse(date);
+      if (d == null) continue;
+      final idx = StandardRations.cycleIndexOf(d);
+      for (final m in meals) {
+        final ids = menu.weekly[DishMenu.slot(idx, m)] ?? const [];
+        if (ids.isNotEmpty) out[slotKey(date, m)] = List.of(ids);
+      }
+    }
+    return out;
+  }
+
+  static String slotKey(String date, String meal) => '$date|$meal';
+
+  /// أوزان التوابع الافتراضية: من أساس القالب لمكوّنٍ قياسيٍّ مربوطٍ بالمفتاح (أو بأحد
+  /// أصناف مجموعته)، وإلا وجبات المجموعة بالتساوي.
+  static Map<String, double> defaultWeights(String key, DishMealSet set, StandardMap map, EntitlementGroups groups) {
+    final g = groups.byKey(key);
+    final ids = g == null ? {key} : {for (final m in g.members) m.itemId};
+    final w = <String, double>{};
+    for (final e in map.links.entries) {
+      if (!ids.contains(e.value.itemId)) continue;
+      set.bases.forEach((meal, lines) {
+        for (final l in lines) {
+          if (l.key == e.key && l.qty > 0) w.update(meal, (v) => v + l.qty, ifAbsent: () => l.qty);
+        }
+      });
+    }
+    if (w.isNotEmpty) return w;
+    return {for (final m in set.meals) m: 1};
+  }
+
+  /// يبني سطور الخطة.
+  ///
+  /// [rates] المقررات الفعّالة (أصنافٌ ليست في مجموعة، ومجموعات)، و[slots] أطباق كل
+  /// (يومٍ|وجبة). [itemOf] صنف الكتالوج لكتابة اسمه ووحدته.
+  static DishPlanResult build({
+    required List<String> dates,
+    required DishMealSet set,
+    required Map<String, List<String>> slots,
+    required DishMenu menu,
+    required List<DishRate> rates,
+    required EntitlementGroups groups,
+    required StandardMap map,
+    required StdCatalogItem? Function(String itemId) itemOf,
+  }) {
+    final days = dates.length;
+    final byKey = {for (final r in rates) if (r.monthly > 0) r.key: r};
+    final componentKeys = menu.componentKeys;
+    final notes = <String>[];
+
+    // مرات تقديم كل مكوّن في الخطة.
+    final servings = <String, List<(String, String)>>{};
+    for (final date in dates) {
+      for (final meal in set.meals) {
+        final ids = slots[slotKey(date, meal)] ?? const [];
+        final keys = <String>{
+          for (final id in ids) ...?menu.dish(id)?.components,
+        };
+        for (final k in keys) {
+          (servings[k] ??= []).add((date, meal));
+        }
+      }
+    }
+
+    // الكمية للفرد في كل (يوم|وجبة) لكل مفتاح، بوحدته (أساس الصنف أو وحدة المجموعة).
+    final perSlot = <String, Map<String, double>>{};
+    void put(String key, String date, String meal, double q) {
+      if (q <= 0) return;
+      (perSlot[key] ??= {}).update(slotKey(date, meal), (v) => v + q, ifAbsent: () => q);
+    }
+
+    final unserved = <String>[];
+    for (final r in byKey.values) {
+      final total = r.monthly / 30.0 * days;
+      if (componentKeys.contains(r.key)) {
+        final s = servings[r.key] ?? const [];
+        if (s.isEmpty) {
+          unserved.add(r.name);
+          continue;
+        }
+        for (final (date, meal) in s) {
+          put(r.key, date, meal, total / s.length);
+        }
+      } else {
+        final w = menu.baseWeights[r.key] ?? defaultWeights(r.key, set, map, groups);
+        final used = {for (final e in w.entries) if (set.meals.contains(e.key) && e.value > 0) e.key: e.value};
+        final sum = used.values.fold<double>(0, (a, b) => a + b);
+        if (sum <= 0) continue;
+        for (final date in dates) {
+          used.forEach((meal, weight) => put(r.key, date, meal, r.monthly / 30.0 * weight / sum));
+        }
+      }
+    }
+    for (final k in componentKeys) {
+      if (servings.containsKey(k) && !byKey.containsKey(k)) {
+        notes.add('«${_nameOf(k, groups, itemOf)}» في طبقٍ بلا مقرر — لا يُولَّد له سطر');
+      }
+    }
+
+    // المفتاح ⇒ أصنافه: الصنف نفسه، والمجموعة بنسب أصنافها.
+    final merged = <String, GeneratedEntry>{};
+    perSlot.forEach((key, bySlot) {
+      final g = groups.byKey(key);
+      final parts = <(String, double)>[
+        if (g == null)
+          (key, 1.0)
+        else
+          for (final e in g.planShares.entries)
+            if (g.memberOf(e.key) case final m?) (e.key, e.value / m.perBase),
+      ];
+      for (final (itemId, factor) in parts) {
+        final it = itemOf(itemId);
+        if (it == null) continue;
+        bySlot.forEach((slot, q) {
+          final i = slot.indexOf('|');
+          final date = slot.substring(0, i);
+          final meal = slot.substring(i + 1);
+          final k = '$slot|$itemId';
+          final prev = merged[k]?.entry.qtyPerPerson ?? 0;
+          merged[k] = GeneratedEntry(
+            itemCode: it.code,
+            stdKey: 'dish:$key',
+            entry: MealEntry(
+              entryDate: date,
+              mealType: meal,
+              itemId: it.id,
+              itemName: it.name,
+              unitName: it.baseUnit,
+              qtyPerPerson: _r6(prev + q * factor),
+              isCritical: true,
+            ),
+          );
+        });
+      }
+    });
+    final entries = merged.values.where((e) => e.entry.qtyPerPerson > 0).toList()
+      ..sort((a, b) {
+        final d = a.entry.entryDate.compareTo(b.entry.entryDate);
+        if (d != 0) return d;
+        final m = set.meals.indexOf(a.entry.mealType).compareTo(set.meals.indexOf(b.entry.mealType));
+        return m != 0 ? m : a.entry.itemName.compareTo(b.entry.itemName);
+      });
+    return DishPlanResult(entries: entries, unserved: unserved, notes: notes);
+  }
+
+  /// أطباقٌ مقترحة من قالبٍ قياسي: لكل يومٍ ووجبة، ما في وجبة القالب **سوى أساسها**
+  /// طبقٌ واحد بأصنافه المربوطة — ومنها القائمة الأسبوعية. تُراجَع وتُعدَّل بعدها.
+  static DishMenu fromTemplate(DishMealSet set, StandardMap map, EntitlementGroups groups,
+      {String Function(String key)? nameOfKey}) {
+    final dishes = <String, MealDish>{};
+    final weekly = <String, List<String>>{};
+    for (var idx = 0; idx < 7; idx++) {
+      final day = set == DishMealSet.ramadan ? StdSeasons.ramadanDay(idx) : StandardRations.standardDay(idx);
+      for (final meal in set.meals) {
+        final base = {for (final l in set.bases[meal] ?? const <StdMealLine>[]) l.key};
+        final keys = <String>[];
+        for (final l in day[meal] ?? const <StdMealLine>[]) {
+          if (base.contains(l.key)) continue;
+          final link = map[l.key];
+          if (link == null) continue;
+          final g = groups.groupOf(link.itemId);
+          final k = g?.key ?? link.itemId;
+          if (!keys.contains(k)) keys.add(k);
+        }
+        if (keys.isEmpty) continue;
+        keys.sort();
+        final id = 'std-${keys.join('+')}';
+        dishes.putIfAbsent(
+          id,
+          () => MealDish(
+            id: id,
+            name: [for (final k in keys) nameOfKey?.call(k) ?? k].join(' و'),
+            components: keys,
+          ),
+        );
+        final d = dishes[id]!;
+        if (!d.meals.contains(meal)) dishes[id] = d.copyWith(meals: [...d.meals, meal]);
+        weekly[DishMenu.slot(idx, meal)] = [id];
+      }
+    }
+    return DishMenu(dishes: dishes.values.toList(), weekly: weekly);
+  }
+
+  static String _nameOf(String key, EntitlementGroups groups, StdCatalogItem? Function(String) itemOf) =>
+      groups.byKey(key)?.name ?? itemOf(key)?.name ?? key;
+
+  static double _r6(double v) => (v * 1000000).round() / 1000000;
+}
+// ==================== END FILE: lib/domain/meal_dishes.dart ====================
+
+// ==================== FILE: lib/data/repos/meal_plan_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../../domain/entitlement_groups.dart';
+import '../../domain/meal_dishes.dart';
+import '../../domain/meal_plan.dart';
+import '../../domain/official_rations.dart';
+import '../db/app_database.dart';
+import 'audit_repo.dart';
+import 'settings_repo.dart';
+
+/// خطة مع مدخلاتها.
+class MealPlanFull {
+  const MealPlanFull({required this.plan, required this.entries});
+
+  final MealPlan plan;
+  final List<MealPlanEntry> entries;
+
+  DateSpan get span => DateSpan(plan.startDate, plan.endDate);
+
+  List<MealEntry> get domainEntries => [
+        for (final e in entries)
+          MealEntry(
+            entryDate: e.entryDate,
+            mealType: e.mealType,
+            itemId: e.itemId,
+            qtyPerPerson: e.qtyPerPerson,
+            factor: e.factor,
+            itemName: e.itemName,
+            unitName: e.unitName,
+            isCritical: e.isCritical,
+            substituteItemId: e.substituteItemId,
+            substituteItemName: e.substituteItemName,
+            substituteUnitName: e.substituteUnitName,
+            substituteFactor: e.substituteFactor,
+            substituteQtyPerPerson: e.substituteQtyPerPerson,
+          ),
+      ];
+}
+
+class MealPlanResult {
+  const MealPlanResult({required this.ok, this.error = '', this.planId = ''});
+
+  final bool ok;
+  final String error;
+  final String planId;
+}
+
+class GeneratedPlanResult {
+  const GeneratedPlanResult(this.result, {this.unlinked = const [], this.lines = 0});
+
+  final MealPlanResult result;
+  final List<StdIngredient> unlinked;
+  final int lines;
+}
+
+/// خطط الوجبات: بناؤها وتنشيطها واستنساخها، وحساب احتياجها من القوة المسجّلة.
+class MealPlanRepo {
+  MealPlanRepo(this.db);
+
+  final AppDatabase db;
+
+  // ───────────────────────── قراءة
+
+  Future<List<MealPlan>> plans({String status = '', List<String>? scope}) async {
+    final q = db.select(db.mealPlans);
+    if (status.isNotEmpty) q.where((t) => t.status.equals(status));
+    if (scope != null) {
+      q.where((t) => t.warehouse.isIn(scope) | t.warehouse.equals(''));
+    }
+    q.orderBy([(t) => OrderingTerm.desc(t.startDate)]);
+    return q.get();
+  }
+
+  Future<MealPlanFull?> byId(String id) async {
+    final rows = await (db.select(db.mealPlans)..where((t) => t.id.equals(id))).get();
+    if (rows.isEmpty) return null;
+    return MealPlanFull(plan: rows.first, entries: await entries(id));
+  }
+
+  Future<List<MealPlanEntry>> entries(String planId) async {
+    final rows = await (db.select(db.mealPlanEntries)
+          ..where((t) => t.planId.equals(planId)))
+        .get();
+    // الترتيب بالتاريخ ثم بترتيب الوجبة في اليوم لا بأبجدية رمزها: الفطور قبل
+    // الغداء قبل العشاء، وترتيب الحروف يضع العشاء أولًا.
+    rows.sort((a, b) {
+      final d = a.entryDate.compareTo(b.entryDate);
+      if (d != 0) return d;
+      return MealType.all.indexOf(a.mealType).compareTo(MealType.all.indexOf(b.mealType));
+    });
+    return rows;
+  }
+
+  /// الخطة النشطة التي تغطي [date] لهذا المرفق — مصدرُ احتياج اليوم.
+  Future<MealPlanFull?> activeOn(String date, {String facilityId = ''}) async {
+    final rows = await (db.select(db.mealPlans)
+          ..where((t) => t.status.equals(MealPlanStatus.active)))
+        .get();
+    // خطةٌ لهذا المرفق بعينه تغلب الخطة العامة (لكل المرافق) المتداخلة معها —
+    // وإلا اختارت الأولى في القاعدة أيُّهما اتفق.
+    MealPlan? general;
+    for (final p in rows) {
+      if (facilityId.isNotEmpty && p.facilityId.isNotEmpty && p.facilityId != facilityId) {
+        continue;
+      }
+      if (!DateSpan(p.startDate, p.endDate).contains(date)) continue;
+      if (facilityId.isNotEmpty && p.facilityId == facilityId) {
+        return MealPlanFull(plan: p, entries: await entries(p.id));
+      }
+      general ??= p;
+    }
+    return general == null ? null : MealPlanFull(plan: general, entries: await entries(general.id));
+  }
+
+  // ───────────────────────── كتابة
+
+  Future<MealPlanResult> savePlan({
+    String? id,
+    required String name,
+    required String planType,
+    required DateSpan span,
+    String facilityId = '',
+    String facilityName = '',
+    String warehouse = '',
+    String notes = '',
+    String actor = '',
+  }) async {
+    for (final error in [
+      MealPlanRules.validateName(name),
+      MealPlanRules.validateSpan(span),
+    ]) {
+      if (error != null) return MealPlanResult(ok: false, error: '✖ $error');
+    }
+
+    final planId = id ?? Ids.next('mpl');
+    final existing = id == null ? null : await byId(id);
+    await db.into(db.mealPlans).insertOnConflictUpdate(MealPlansCompanion.insert(
+          id: planId,
+          name: name.trim(),
+          planType: Value(planType),
+          startDate: Value(span.start),
+          endDate: Value(span.end),
+          status: Value(existing?.plan.status ?? MealPlanStatus.draft),
+          facilityId: Value(facilityId),
+          facilityName: Value(facilityName),
+          warehouse: Value(warehouse),
+          notes: Value(notes),
+          createdBy: Value(existing?.plan.createdBy ?? actor),
+          updatedAt: Value(id == null ? null : DateTime.now()),
+        ));
+
+    // تضييق المدى يترك مدخلات خارجه معلَّقة: تُحذف هنا، وإلا احتُسبت في
+    // الاحتياج وهي في يوم لا تعرضه الشاشة.
+    if (existing != null) {
+      await (db.delete(db.mealPlanEntries)
+            ..where((t) =>
+                t.planId.equals(planId) &
+                (t.entryDate.isSmallerThanValue(span.start) |
+                    t.entryDate.isBiggerThanValue(span.end))))
+          .go();
+    }
+
+    await AuditRepo(db).log(
+      action: id == null ? 'mealplan.create' : 'mealplan.update',
+      entityType: 'خطة وجبات',
+      summary: '${id == null ? 'إنشاء' : 'تعديل'} خطة «${name.trim()}»',
+      details: {'planId': planId, 'from': span.start, 'to': span.end},
+      actorEmail: actor,
+    );
+    return MealPlanResult(ok: true, planId: planId);
+  }
+
+  /// إضافة صنف إلى وجبة يوم. التكرار يُجمَّع في سطر واحد لا يُضاعَف.
+  Future<MealPlanResult> addEntry({
+    required String planId,
+    required String entryDate,
+    required String mealType,
+    required String itemId,
+    required String itemCode,
+    required String itemName,
+    required String unitName,
+    required double factor,
+    required double qtyPerPerson,
+    String notes = '',
+    bool isCritical = true,
+    String substituteItemId = '',
+    String substituteItemName = '',
+    String substituteUnitName = '',
+    double substituteFactor = 1,
+    double substituteQtyPerPerson = 0,
+  }) async {
+    final full = await byId(planId);
+    if (full == null) return const MealPlanResult(ok: false, error: '✖ الخطة غير موجودة');
+    final dateError = MealPlanRules.validateEntryDate(entryDate, full.span);
+    if (dateError != null) return MealPlanResult(ok: false, error: '✖ $dateError');
+    if (qtyPerPerson <= 0) {
+      return const MealPlanResult(ok: false, error: '✖ الكمية للفرد أكبر من صفر');
+    }
+    final subError = MealPlanRules.validateSubstitute(
+      itemId: itemId,
+      substituteItemId: substituteItemId,
+      substituteQtyPerPerson: substituteQtyPerPerson,
+    );
+    if (subError != null) return MealPlanResult(ok: false, error: '✖ $subError');
+    final hasSub = substituteItemId.isNotEmpty;
+
+    final twin = full.entries.where((e) =>
+        e.entryDate == entryDate && e.mealType == mealType && e.itemId == itemId);
+    if (twin.isNotEmpty) {
+      await (db.update(db.mealPlanEntries)..where((t) => t.id.equals(twin.first.id)))
+          .write(MealPlanEntriesCompanion(
+        qtyPerPerson: Value(twin.first.qtyPerPerson + qtyPerPerson),
+        // التكرار يجمع الكمية؛ ودرجةٌ أو بديلٌ جديدان يُكتبان إن ذُكرا.
+        isCritical: Value(isCritical || twin.first.isCritical),
+        substituteItemId: hasSub ? Value(substituteItemId) : const Value.absent(),
+        substituteItemName: hasSub ? Value(substituteItemName) : const Value.absent(),
+        substituteUnitName: hasSub ? Value(substituteUnitName) : const Value.absent(),
+        substituteFactor: hasSub ? Value(substituteFactor) : const Value.absent(),
+        substituteQtyPerPerson: hasSub
+            ? Value(twin.first.substituteItemId == substituteItemId
+                ? twin.first.substituteQtyPerPerson + substituteQtyPerPerson
+                : substituteQtyPerPerson)
+            : const Value.absent(),
+      ));
+      return MealPlanResult(ok: true, planId: planId);
+    }
+
+    await db.into(db.mealPlanEntries).insert(MealPlanEntriesCompanion.insert(
+          id: Ids.next('mpe'),
+          planId: planId,
+          entryDate: Value(entryDate),
+          mealType: Value(mealType),
+          itemId: Value(itemId),
+          itemCode: Value(itemCode),
+          itemName: Value(itemName),
+          unitName: Value(unitName),
+          factor: Value(factor),
+          qtyPerPerson: Value(qtyPerPerson),
+          notes: Value(notes),
+          isCritical: Value(isCritical),
+          substituteItemId: Value(substituteItemId),
+          substituteItemName: Value(hasSub ? substituteItemName : ''),
+          substituteUnitName: Value(hasSub ? substituteUnitName : ''),
+          substituteFactor: Value(hasSub ? substituteFactor : 1),
+          substituteQtyPerPerson: Value(hasSub ? substituteQtyPerPerson : 0),
+        ));
+    return MealPlanResult(ok: true, planId: planId);
+  }
+
+  /// يغيّر درجة سطرٍ وبديله دون كميته — `substituteItemId` فارغ يُزيل البديل.
+  Future<MealPlanResult> updateEntryBom({
+    required String entryId,
+    required bool isCritical,
+    String substituteItemId = '',
+    String substituteItemName = '',
+    String substituteUnitName = '',
+    double substituteFactor = 1,
+    double substituteQtyPerPerson = 0,
+  }) async {
+    final row = await (db.select(db.mealPlanEntries)..where((t) => t.id.equals(entryId))).getSingleOrNull();
+    if (row == null) return const MealPlanResult(ok: false, error: '✖ السطر غير موجود');
+    final err = MealPlanRules.validateSubstitute(
+      itemId: row.itemId,
+      substituteItemId: substituteItemId,
+      substituteQtyPerPerson: substituteQtyPerPerson,
+    );
+    if (err != null) return MealPlanResult(ok: false, error: '✖ $err');
+    final hasSub = substituteItemId.isNotEmpty;
+    await (db.update(db.mealPlanEntries)..where((t) => t.id.equals(entryId))).write(MealPlanEntriesCompanion(
+      isCritical: Value(isCritical),
+      substituteItemId: Value(substituteItemId),
+      substituteItemName: Value(hasSub ? substituteItemName : ''),
+      substituteUnitName: Value(hasSub ? substituteUnitName : ''),
+      substituteFactor: Value(hasSub ? substituteFactor : 1),
+      substituteQtyPerPerson: Value(hasSub ? substituteQtyPerPerson : 0),
+    ));
+    return MealPlanResult(ok: true, planId: row.planId);
+  }
+
+  /// يولّد خطةً قياسية (يومية أو أسبوعية أو شهرية) بأصناف الجهة المربوطة.
+  ///
+  /// تُنشأ **مسودة** بسطورها في معاملةٍ واحدة — فلا تبقى خطةٌ بلا نصف وجباتها —
+  /// ثم تُراجَع وتُنشَّط كأي خطة. المكوّن غير المربوط لا يُولَّد له سطر، ويُعاد
+  /// في [GeneratedPlanResult.unlinked] ليُقال للمستخدم ما سقط.
+  Future<GeneratedPlanResult> generateStandard({
+    required StdPlanKind kind,
+    StdTemplate template = StdTemplate.standard,
+    required String name,
+    required String startDate,
+    required StandardMap map,
+    String facilityId = '',
+    String facilityName = '',
+    String warehouse = '',
+    String actor = '',
+  }) async {
+    final start = DateTime.tryParse(startDate);
+    if (start == null) {
+      return const GeneratedPlanResult(MealPlanResult(ok: false, error: '✖ تاريخ البداية غير صالح'));
+    }
+    // سقف جدول الاستحقاق التفصيلي يحرس الخطط الطويلة (StdCapGuard).
+    final days = StandardMealPlan.generate(kind, start,
+        template: template,
+        overrides: StdOverrides.fromMap(await SettingsRepo(db).read('standardOverrides')),
+        caps: OfficialCapCheck.capsFor(kind.days));
+    final items = {for (final i in await db.select(db.items).get()) i.id: i};
+    final built = StandardPlanBuilder.build(
+      days: days,
+      map: map,
+      groups: await _groups(),
+      itemOf: (id) {
+        final it = items[id];
+        return it == null
+            ? null
+            : StdCatalogItem(id: it.id, code: it.code, name: it.name, baseUnit: it.baseUnit);
+      },
+    );
+    if (built.entries.isEmpty) {
+      return GeneratedPlanResult(
+        const MealPlanResult(ok: false, error: '✖ لا مكوّن مربوطٌ بصنف — اربط المكوّنات القياسية أولًا'),
+        unlinked: built.unlinked,
+      );
+    }
+    final span = DateSpan(days.first.date, days.last.date);
+    late MealPlanResult created;
+    await db.transaction(() async {
+      created = await savePlan(
+        name: name,
+        planType: kind == StdPlanKind.weekly ? MealPlanType.weekly : MealPlanType.custom,
+        span: span,
+        facilityId: facilityId,
+        facilityName: facilityName,
+        warehouse: warehouse,
+        notes: 'مولَّدة من ${template.label} — ${kind.label} (مقترحة، راجِع الكميات قبل التنشيط)',
+        actor: actor,
+      );
+      if (!created.ok) return;
+      for (final g in built.entries) {
+        final e = g.entry;
+        await db.into(db.mealPlanEntries).insert(MealPlanEntriesCompanion.insert(
+              id: Ids.next('mpe'),
+              planId: created.planId,
+              entryDate: Value(e.entryDate),
+              mealType: Value(e.mealType),
+              itemId: Value(e.itemId),
+              itemCode: Value(g.itemCode),
+              itemName: Value(e.itemName),
+              unitName: Value(e.unitName),
+              factor: const Value(1),
+              qtyPerPerson: Value(e.qtyPerPerson),
+              isCritical: Value(e.isCritical),
+              substituteItemId: Value(e.substituteItemId),
+              substituteItemName: Value(e.substituteItemName),
+              substituteUnitName: Value(e.substituteUnitName),
+              substituteFactor: const Value(1),
+              substituteQtyPerPerson: Value(e.substituteQtyPerPerson),
+              stdKey: Value(g.stdKey),
+            ));
+      }
+    });
+    if (created.ok) {
+      await AuditRepo(db).log(
+        action: 'mealplan.generate',
+        entityType: 'خطة وجبات',
+        summary: 'توليد ${template.label} ${kind.label} «${name.trim()}» (${built.entries.length} سطرًا)',
+        details: {
+          'planId': created.planId,
+          'kind': kind.name,
+          'template': template.name,
+          'from': span.start,
+          'to': span.end,
+          'unlinked': [for (final u in built.unlinked) u.key],
+        },
+        actorEmail: actor,
+      );
+    }
+    return GeneratedPlanResult(created, unlinked: built.unlinked, lines: built.entries.length);
+  }
+
+  /// يطبّق قالبًا جاهزًا على خطةٍ قائمة: أيام القالب على مدى الخطة بدورة الأسبوع.
+  ///
+  /// [replace] `true` ⇒ تُحذف وجبات الخطة كلها ثم تُكتب من القالب؛ وإلا تُملأ
+  /// **الأيام الخالية وحدها** فلا يُمسّ يومٌ بُني يدويًّا. الخطة المؤرشفة لا تُعدَّل.
+  /// معاملةٌ واحدة: لا تبقى خطةٌ نصفها من القالب ونصفها محذوف.
+  Future<GeneratedPlanResult> applyTemplate({
+    required String planId,
+    required StdTemplate template,
+    required StandardMap map,
+    bool replace = false,
+    String actor = '',
+  }) async {
+    final full = await byId(planId);
+    if (full == null) {
+      return const GeneratedPlanResult(MealPlanResult(ok: false, error: '✖ الخطة غير موجودة'));
+    }
+    if (full.plan.status == MealPlanStatus.archived) {
+      return const GeneratedPlanResult(MealPlanResult(ok: false, error: '✖ الخطة مؤرشفة — استنسخها ثم طبّق القالب'));
+    }
+    final start = DateTime.tryParse(full.plan.startDate);
+    if (start == null || full.span.days <= 0) {
+      return const GeneratedPlanResult(MealPlanResult(ok: false, error: '✖ مدى الخطة غير صالح'));
+    }
+    final busy = replace ? <String>{} : {for (final e in full.entries) e.entryDate};
+    final days = [
+      for (final d in StandardMealPlan.forSpan(template, start, full.span.days,
+          overrides: StdOverrides.fromMap(await SettingsRepo(db).read('standardOverrides')),
+          caps: OfficialCapCheck.capsFor(full.span.days)))
+        if (!busy.contains(d.date)) d,
+    ];
+    if (days.isEmpty) {
+      return const GeneratedPlanResult(MealPlanResult(ok: false, error: '✖ لا يوم خالٍ في الخطة — اختر «استبدال الوجبات كلها»'));
+    }
+    final items = {for (final i in await db.select(db.items).get()) i.id: i};
+    final built = StandardPlanBuilder.build(
+      days: days,
+      map: map,
+      groups: await _groups(),
+      itemOf: (id) {
+        final it = items[id];
+        return it == null ? null : StdCatalogItem(id: it.id, code: it.code, name: it.name, baseUnit: it.baseUnit);
+      },
+    );
+    if (built.entries.isEmpty) {
+      return GeneratedPlanResult(
+        const MealPlanResult(ok: false, error: '✖ لا مكوّن مربوطٌ بصنف — اربط المكوّنات القياسية أولًا'),
+        unlinked: built.unlinked,
+      );
+    }
+    await db.transaction(() async {
+      if (replace) await (db.delete(db.mealPlanEntries)..where((t) => t.planId.equals(planId))).go();
+      for (final g in built.entries) {
+        final e = g.entry;
+        await db.into(db.mealPlanEntries).insert(MealPlanEntriesCompanion.insert(
+              id: Ids.next('mpe'),
+              planId: planId,
+              entryDate: Value(e.entryDate),
+              mealType: Value(e.mealType),
+              itemId: Value(e.itemId),
+              itemCode: Value(g.itemCode),
+              itemName: Value(e.itemName),
+              unitName: Value(e.unitName),
+              factor: const Value(1),
+              qtyPerPerson: Value(e.qtyPerPerson),
+              isCritical: Value(e.isCritical),
+              substituteItemId: Value(e.substituteItemId),
+              substituteItemName: Value(e.substituteItemName),
+              substituteUnitName: Value(e.substituteUnitName),
+              substituteFactor: const Value(1),
+              substituteQtyPerPerson: Value(e.substituteQtyPerPerson),
+              stdKey: Value(g.stdKey),
+            ));
+      }
+      await (db.update(db.mealPlans)..where((t) => t.id.equals(planId)))
+          .write(MealPlansCompanion(updatedAt: Value(DateTime.now())));
+    });
+    await AuditRepo(db).log(
+      action: 'mealplan.template',
+      entityType: 'خطة وجبات',
+      summary: 'تطبيق ${template.label} على خطة «${full.plan.name}» '
+          '(${replace ? 'استبدال الكل' : 'الأيام الخالية'} — ${built.entries.length} سطرًا)',
+      details: {
+        'planId': planId,
+        'template': template.name,
+        'replace': replace,
+        'days': days.length,
+        'unlinked': [for (final u in built.unlinked) u.key],
+      },
+      risk: replace ? AuditRepo.riskHigh : AuditRepo.riskNormal,
+      actorEmail: actor,
+    );
+    return GeneratedPlanResult(MealPlanResult(ok: true, planId: planId), unlinked: built.unlinked, lines: built.entries.length);
+  }
+
+  // ───────────────────────── الأطباق الأساسية (2026-10-25)
+
+  /// الإعداد المزامَن للأطباق والقائمة الأسبوعية وأوزان التوابع.
+  static const String dishMenuKey = 'mealDishes';
+
+  /// خطط الأطباق: معرّف الخطة ⇒ مجموعة وجباتها وأطباق كل (يوم|وجبة).
+  static const String dishPlansKey = 'dishPlans';
+
+  Future<DishMenu> dishMenu() async => DishMenu.fromMap(await SettingsRepo(db).read(dishMenuKey));
+
+  Future<void> saveDishMenu(DishMenu menu, {String actor = ''}) async {
+    await SettingsRepo(db).write(dishMenuKey, menu.toMap());
+    await AuditRepo(db).log(
+      action: 'mealplan.dishes',
+      entityType: 'أطباق الوجبات',
+      summary: 'حفظ الأطباق الأساسية (${menu.dishes.length}) والقائمة الأسبوعية (${menu.weekly.length} خانة)',
+      actorEmail: actor,
+    );
+  }
+
+  Future<EntitlementGroups> _groups() async => EntitlementGroups.fromList(await SettingsRepo(db).read('entitlementGroups'));
+
+  /// المقررات الفعّالة كما يحتاجها محرّك الأطباق: كل صنفٍ له مقرر وليس في مجموعة
+  /// (بوحدة أساسه)، وكل مجموعةٍ لها مقرر (بوحدتها) — ما يحتسبه الصرف نفسه.
+  Future<List<DishRate>> dishRates() async {
+    final groups = await _groups();
+    final members = groups.memberIds;
+    final items = {for (final i in await db.select(db.items).get()) i.id: i};
+    return [
+      for (final e in await db.select(db.entitlements).get())
+        if (e.qtyPerPerson > 0 && !members.contains(e.itemId) && items.containsKey(e.itemId))
+          DishRate(
+            key: e.itemId,
+            name: items[e.itemId]!.name,
+            monthly: e.qtyPerPerson * (e.measureFactor <= 0 ? 1 : e.measureFactor),
+            unit: items[e.itemId]!.baseUnit,
+          ),
+      for (final g in groups.groups)
+        if (g.monthlyPerPerson > 0) DishRate(key: g.key, name: g.name, monthly: g.monthlyPerPerson, unit: g.unitName),
+    ];
+  }
+
+  /// خطة الأطباق لـ[planId] (مجموعة وجباتها وخاناتها)، أو `null` لخطةٍ لم تُبنَ منها.
+  Future<({DishMealSet set, Map<String, List<String>> slots})?> dishPlan(String planId) async {
+    final raw = (await SettingsRepo(db).read(dishPlansKey))[planId];
+    if (raw is! Map) return null;
+    final slots = <String, List<String>>{};
+    if (raw['slots'] is Map) {
+      (raw['slots'] as Map).forEach((k, v) {
+        if (v is List) slots['$k'] = [for (final x in v) '$x'];
+      });
+    }
+    return (set: DishMealSet.byName(raw['set']), slots: slots);
+  }
+
+  Future<void> _saveDishPlan(String planId, DishMealSet set, Map<String, List<String>> slots) =>
+      SettingsRepo(db).update(dishPlansKey, (m) => m..[planId] = {'set': set.name, 'slots': slots});
+
+  /// يبني سطور خطة الأطباق ويكتبها **بدل** سطورها كلها، في معاملةٍ واحدة.
+  Future<({int lines, DishPlanResult built})> _writeDishPlan(
+      String planId, DateSpan span, DishMealSet set, Map<String, List<String>> slots) async {
+    final items = {for (final i in await db.select(db.items).get()) i.id: i};
+    final built = DishPlanEngine.build(
+      dates: span.dates,
+      set: set,
+      slots: slots,
+      menu: await dishMenu(),
+      rates: await dishRates(),
+      groups: await _groups(),
+      map: StandardMap.fromMap(await SettingsRepo(db).read('standardRationMap')),
+      itemOf: (id) {
+        final it = items[id];
+        return it == null ? null : StdCatalogItem(id: it.id, code: it.code, name: it.name, baseUnit: it.baseUnit);
+      },
+    );
+    await db.transaction(() async {
+      await (db.delete(db.mealPlanEntries)..where((t) => t.planId.equals(planId))).go();
+      for (final g in built.entries) {
+        final e = g.entry;
+        await db.into(db.mealPlanEntries).insert(MealPlanEntriesCompanion.insert(
+              id: Ids.next('mpe'),
+              planId: planId,
+              entryDate: Value(e.entryDate),
+              mealType: Value(e.mealType),
+              itemId: Value(e.itemId),
+              itemCode: Value(g.itemCode),
+              itemName: Value(e.itemName),
+              unitName: Value(e.unitName),
+              factor: const Value(1),
+              qtyPerPerson: Value(e.qtyPerPerson),
+              isCritical: Value(e.isCritical),
+              stdKey: Value(g.stdKey),
+            ));
+      }
+      await _saveDishPlan(planId, set, slots);
+      await (db.update(db.mealPlans)..where((t) => t.id.equals(planId)))
+          .write(MealPlansCompanion(updatedAt: Value(DateTime.now())));
+    });
+    return (lines: built.entries.length, built: built);
+  }
+
+  /// خطةٌ جديدة من القائمة الأسبوعية: كل يومٍ أطباقُ يوم دورته، والكميات من الاستحقاق.
+  Future<({MealPlanResult result, int lines, DishPlanResult? built})> generateFromDishes({
+    required int days,
+    required DishMealSet set,
+    required String name,
+    required String startDate,
+    String facilityId = '',
+    String facilityName = '',
+    String warehouse = '',
+    String actor = '',
+  }) async {
+    final start = DateTime.tryParse(startDate);
+    if (start == null || days <= 0) {
+      return (result: const MealPlanResult(ok: false, error: '✖ تاريخ البداية أو المدة غير صالح'), lines: 0, built: null);
+    }
+    if ((await dishRates()).isEmpty) {
+      return (
+        result: const MealPlanResult(
+            ok: false, error: '✖ لا مقررات فعّالة — اضبط نسب الاستحقاق أو مجموعاتها أولًا (منها تُحسب الكميات)'),
+        lines: 0,
+        built: null,
+      );
+    }
+    final menu = await dishMenu();
+    final span = DateSpan(DateSpan.ymd(start), DateSpan.ymd(DateTime(start.year, start.month, start.day + days - 1)));
+    final slots = DishPlanEngine.slotsFromWeekly(span.dates, set.meals, menu);
+    if (slots.isEmpty) {
+      return (result: const MealPlanResult(ok: false, error: '✖ القائمة الأسبوعية فارغة — اختر أطباق الأيام أولًا'), lines: 0, built: null);
+    }
+    final created = await savePlan(
+      name: name,
+      planType: days == 7 ? MealPlanType.weekly : MealPlanType.custom,
+      span: span,
+      facilityId: facilityId,
+      facilityName: facilityName,
+      warehouse: warehouse,
+      notes: 'من قائمة الأطباق الأسبوعية — ${set.label} (الكميات من الاستحقاق موزَّعًا)',
+      actor: actor,
+    );
+    if (!created.ok) return (result: created, lines: 0, built: null);
+    final w = await _writeDishPlan(created.planId, span, set, slots);
+    await AuditRepo(db).log(
+      action: 'mealplan.generate',
+      entityType: 'خطة وجبات',
+      summary: 'توليد خطة «${name.trim()}» من قائمة الأطباق — ${set.label} (${w.lines} سطرًا)',
+      details: {'planId': created.planId, 'set': set.name, 'from': span.start, 'to': span.end, 'unserved': w.built.unserved},
+      actorEmail: actor,
+    );
+    return (result: created, lines: w.lines, built: w.built);
+  }
+
+  /// يغيّر أطباق (يوم|وجبة) في خطة أطباق ثم يعيد حساب الخطة كلها: مستحق المكوّن
+  /// يُعاد توزيعه على مرات تقديمه الجديدة. الخطة المؤرشفة لا تُعدَّل.
+  Future<({MealPlanResult result, int lines, DishPlanResult? built})> setDishSlot({
+    required String planId,
+    required String date,
+    required String meal,
+    required List<String> dishIds,
+    String actor = '',
+  }) async {
+    final full = await byId(planId);
+    final plan = await dishPlan(planId);
+    if (full == null || plan == null) {
+      return (result: const MealPlanResult(ok: false, error: '✖ ليست خطة أطباق'), lines: 0, built: null);
+    }
+    if (full.plan.status == MealPlanStatus.archived) {
+      return (result: const MealPlanResult(ok: false, error: '✖ الخطة مؤرشفة — استنسخها ثم عدّلها'), lines: 0, built: null);
+    }
+    final slots = {...plan.slots};
+    final key = DishPlanEngine.slotKey(date, meal);
+    if (dishIds.isEmpty) {
+      slots.remove(key);
+    } else {
+      slots[key] = dishIds;
+    }
+    final w = await _writeDishPlan(planId, full.span, plan.set, slots);
+    await AuditRepo(db).log(
+      action: 'mealplan.dish_slot',
+      entityType: 'خطة وجبات',
+      summary: 'تغيير الطبق الأساسي في خطة «${full.plan.name}» — $date ${MealType.label(meal)}',
+      details: {'planId': planId, 'date': date, 'meal': meal, 'dishes': dishIds},
+      actorEmail: actor,
+    );
+    return (result: MealPlanResult(ok: true, planId: planId), lines: w.lines, built: w.built);
+  }
+
+  Future<void> deleteEntry(String entryId) =>
+      (db.delete(db.mealPlanEntries)..where((t) => t.id.equals(entryId))).go();
+
+  /// نسخ وجبات يوم إلى يوم آخر — أكثر ما يُختصر به بناء خطة شهرية.
+  Future<int> copyDay({
+    required String planId,
+    required String from,
+    required String to,
+  }) async {
+    final full = await byId(planId);
+    if (full == null || !full.span.contains(to)) return 0;
+    final source = full.entries.where((e) => e.entryDate == from).toList();
+    if (source.isEmpty) return 0;
+    await db.transaction(() async {
+      await (db.delete(db.mealPlanEntries)
+            ..where((t) => t.planId.equals(planId) & t.entryDate.equals(to)))
+          .go();
+      for (final e in source) {
+        await db.into(db.mealPlanEntries).insert(MealPlanEntriesCompanion.insert(
+              id: Ids.next('mpe'),
+              planId: planId,
+              entryDate: Value(to),
+              mealType: Value(e.mealType),
+              itemId: Value(e.itemId),
+              itemCode: Value(e.itemCode),
+              itemName: Value(e.itemName),
+              unitName: Value(e.unitName),
+              factor: Value(e.factor),
+              qtyPerPerson: Value(e.qtyPerPerson),
+              notes: Value(e.notes),
+              isCritical: Value(e.isCritical),
+              substituteItemId: Value(e.substituteItemId),
+              substituteItemName: Value(e.substituteItemName),
+              substituteUnitName: Value(e.substituteUnitName),
+              substituteFactor: Value(e.substituteFactor),
+              substituteQtyPerPerson: Value(e.substituteQtyPerPerson),
+              stdKey: Value(e.stdKey),
+            ));
+      }
+    });
+    return source.length;
+  }
+
+  /// استنساخ خطة إلى مدى جديد — تُزاح تواريخ المدخلات بفارق البداية.
+  Future<MealPlanResult> duplicate({
+    required String sourceId,
+    required String newName,
+    required String newStart,
+    String actor = '',
+  }) async {
+    final src = await byId(sourceId);
+    if (src == null) return const MealPlanResult(ok: false, error: '✖ الخطة المصدر غير موجودة');
+    final start = DateTime.tryParse(newStart);
+    final oldStart = DateTime.tryParse(src.plan.startDate);
+    if (start == null || oldStart == null) {
+      return const MealPlanResult(ok: false, error: '✖ تاريخ البداية غير صالح');
+    }
+    final shift = start.difference(oldStart).inDays;
+    final span = DateSpan(
+      newStart,
+      MealPlanRules.ymd(DateTime.parse(src.plan.endDate).add(Duration(days: shift))),
+    );
+
+    final created = await savePlan(
+      name: newName,
+      planType: src.plan.planType,
+      span: span,
+      facilityId: src.plan.facilityId,
+      facilityName: src.plan.facilityName,
+      warehouse: src.plan.warehouse,
+      notes: src.plan.notes,
+      actor: actor,
+    );
+    if (!created.ok) return created;
+
+    await db.transaction(() async {
+      for (final e in src.entries) {
+        final shifted = DateTime.parse(e.entryDate).add(Duration(days: shift));
+        await db.into(db.mealPlanEntries).insert(MealPlanEntriesCompanion.insert(
+              id: Ids.next('mpe'),
+              planId: created.planId,
+              entryDate: Value(MealPlanRules.ymd(shifted)),
+              mealType: Value(e.mealType),
+              itemId: Value(e.itemId),
+              itemCode: Value(e.itemCode),
+              itemName: Value(e.itemName),
+              unitName: Value(e.unitName),
+              factor: Value(e.factor),
+              qtyPerPerson: Value(e.qtyPerPerson),
+              notes: Value(e.notes),
+              isCritical: Value(e.isCritical),
+              substituteItemId: Value(e.substituteItemId),
+              substituteItemName: Value(e.substituteItemName),
+              substituteUnitName: Value(e.substituteUnitName),
+              substituteFactor: Value(e.substituteFactor),
+              substituteQtyPerPerson: Value(e.substituteQtyPerPerson),
+              stdKey: Value(e.stdKey),
+            ));
+      }
+    });
+    return created;
+  }
+
+  /// تنشيط خطة. يُرفض إن غطّت خطةٌ نشطة أخرى المدى نفسه على المرفق نفسه.
+  ///
+  /// خطتان نشطتان على مطبخ واحد في يوم واحد تعنيان احتياجين متناقضين لليوم
+  /// نفسه — ولا يعرف أحد أيهما يُطبخ.
+  Future<MealPlanResult> activate(String id, {String actor = ''}) async {
+    final full = await byId(id);
+    if (full == null) return const MealPlanResult(ok: false, error: '✖ الخطة غير موجودة');
+    if (full.entries.isEmpty) {
+      return const MealPlanResult(ok: false, error: '✖ لا تُنشَّط خطة بلا وجبات');
+    }
+    final others = await plans(status: MealPlanStatus.active);
+    for (final p in others) {
+      if (p.id == id) continue;
+      if (p.facilityId != full.plan.facilityId) continue;
+      if (DateSpan(p.startDate, p.endDate).overlaps(full.span)) {
+        return MealPlanResult(
+          ok: false,
+          error: '✖ الخطة «${p.name}» نشطة على المدى نفسه — أرشِفها أولًا',
+        );
+      }
+    }
+    await _setStatus(id, MealPlanStatus.active, actor: actor, verb: 'تنشيط');
+    return MealPlanResult(ok: true, planId: id);
+  }
+
+  Future<void> archive(String id, {String actor = ''}) =>
+      _setStatus(id, MealPlanStatus.archived, actor: actor, verb: 'أرشفة');
+
+  Future<MealPlanResult> delete(String id, {String actor = ''}) async {
+    final full = await byId(id);
+    if (full == null) return const MealPlanResult(ok: false, error: '✖ الخطة غير موجودة');
+    if (full.plan.status == MealPlanStatus.active) {
+      return const MealPlanResult(ok: false, error: '✖ لا تُحذف خطة نشطة — أرشِفها أولًا');
+    }
+    await db.transaction(() async {
+      await (db.delete(db.mealPlanEntries)..where((t) => t.planId.equals(id))).go();
+      await (db.delete(db.mealPlans)..where((t) => t.id.equals(id))).go();
+      // خانات أطباقها (إن كانت خطة أطباق) تُحذف معها.
+      await SettingsRepo(db).update(dishPlansKey, (m) => m..remove(id));
+    });
+    await AuditRepo(db).log(
+      action: 'mealplan.delete',
+      entityType: 'خطة وجبات',
+      summary: 'حذف خطة «${full.plan.name}»',
+      details: {'planId': id},
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+    return MealPlanResult(ok: true, planId: id);
+  }
+
+  Future<void> _setStatus(
+    String id,
+    String status, {
+    required String actor,
+    required String verb,
+  }) async {
+    await (db.update(db.mealPlans)..where((t) => t.id.equals(id))).write(
+      MealPlansCompanion(status: Value(status), updatedAt: Value(DateTime.now())),
+    );
+    await AuditRepo(db).log(
+      action: 'mealplan.$status',
+      entityType: 'خطة وجبات',
+      summary: '$verb خطة الوجبات',
+      details: {'planId': id, 'status': status},
+      actorEmail: actor,
+    );
+  }
+
+  // ───────────────────────── الاحتياج
+
+  /// قوة كل يوم في المدى: مجموع سجلات التفريدة لذلك اليوم.
+  ///
+  /// تُقرأ من `strengths` مباشرة لأن الخطة تحتاج القوة يومًا بيوم، لا إجمالًا
+  /// ولا متوسطًا.
+  Future<Map<String, int>> personsByDay(DateSpan span) async {
+    final rows = await (db.select(db.strengths)
+          ..where((t) =>
+              t.strengthDate.isBiggerOrEqualValue(span.start) &
+              t.strengthDate.isSmallerOrEqualValue(span.end)))
+        .get();
+    final out = <String, int>{};
+    for (final r in rows) {
+      // سطور «المعسكر» تُجمع مع تفصيل وحداته لو أُخذ الاثنان، فيتضاعف العدد.
+      if (r.mode == 'camp') continue;
+      out.update(r.strengthDate, (v) => v + r.total.round(),
+          ifAbsent: () => r.total.round());
+    }
+    if (out.isEmpty) {
+      for (final r in rows) {
+        out.update(r.strengthDate, (v) => v + r.total.round(),
+            ifAbsent: () => r.total.round());
+      }
+    }
+    return out;
+  }
+
+  /// احتياج الخطة كاملةً من القوة المسجّلة فعلًا.
+  Future<List<MealRequirement>> requirements(String planId, {DateSpan? within}) async {
+    final full = await byId(planId);
+    if (full == null) return const [];
+    final persons = await personsByDay(within ?? full.span);
+    return MealPlanCalc.requirements(
+      entries: full.domainEntries,
+      personsByDay: persons,
+      within: within,
+    );
+  }
+}
+// ==================== END FILE: lib/data/repos/meal_plan_repo.dart ====================
+
+// ==================== FILE: lib/features/daily/meal_plan_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/daily_repo.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../data/repos/meal_plan_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/meal_dishes.dart';
+import '../../domain/meal_plan.dart';
+import 'meal_dishes_view.dart';
+import 'meal_plan_dialogs.dart';
+import 'meal_plan_print.dart';
+import 'standard_tune_dialog.dart';
+import 'owned_controllers.dart';
+import 'standard_map_dialog.dart';
+
+/// خطط الوجبات: قائمة الطعام يومًا بيوم، واحتياجها من القوة المسجّلة، ومقارنة
+/// خطتين.
+///
+/// ثلاثة تبويبات في شاشة واحدة لا ثلاث شاشات: بناء الخطة وقراءة احتياجها
+/// ومقارنتها عملٌ واحد يجري في جلسة واحدة، وتفريقه على مسارات يجعل كل انتقال
+/// إعادة تحميل.
+class MealPlanScreen extends StatefulWidget {
+  const MealPlanScreen({super.key, this.embedded = false});
+
+  final bool embedded;
+
+  @override
+  State<MealPlanScreen> createState() => _MealPlanScreenState();
+}
+
+class _MealPlanScreenState extends State<MealPlanScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final MealPlanRepo _repo = MealPlanRepo(_db);
+
+  String _tab = 'plans';
+  List<MealPlan> _plans = const [];
+  List<Item> _items = const [];
+  List<Facility> _facilities = const [];
+  List<Warehouse> _warehouses = const [];
+  Map<String, Entitlement> _ents = const {};
+
+  MealPlanFull? _open;
+
+  /// خطة الأطباق المفتوحة (مجموعة وجباتها وأطباق كل يومٍ ووجبة)، أو `null`.
+  ({DishMealSet set, Map<String, List<String>> slots})? _dishPlan;
+  DishMenu _dishMenu = DishMenu.empty;
+  List<MealRequirement> _needs = const [];
+  Map<String, int> _persons = const {};
+
+  String _compareA = '';
+  String _compareB = '';
+  List<MealPlanDiff> _diffs = const [];
+
+  final _name = TextEditingController();
+  final _notes = TextEditingController();
+  String _planType = MealPlanType.weekly;
+  String _start = MealPlanRules.ymd(DateTime.now());
+  String _customEnd = '';
+  String _facilityId = '';
+  String _warehouse = '';
+  String? _editId;
+
+  String _filterStatus = '';
+  bool _loading = true;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Ctrl+S وF5 وCtrl+P لهذه الصفحة (CLAUDE.md §8 البند 24): تُسجَّل في خانة الصفحة
+    // فلا تعمل إلا وهي الظاهرة.
+    ImdScreenActions.maybeOf(context)?.register(
+      onSave: () {
+        if (mounted) _save();
+      },
+    );
+    _render();
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _notes.dispose();
+    super.dispose();
+  }
+
+  DateSpan get _span =>
+      MealPlanRules.spanOf(_planType, _start, customEnd: _customEnd);
+
+  Future<void> _render() async {
+    final scope = Perm.of(context).scope;
+    final plans = await _repo.plans(status: _filterStatus, scope: scope);
+    final items = await CatalogRepo(_db).items();
+    final facilities = await CatalogRepo(_db).facilities();
+    final warehouses = await CatalogRepo(_db).warehouses();
+    final ents = await DailyRepo(_db).entitlements();
+    if (!mounted) return;
+    setState(() {
+      _plans = plans;
+      _items = items;
+      _facilities = facilities;
+      _warehouses = warehouses;
+      _ents = {for (final e in ents) e.itemId: e};
+      _loading = false;
+    });
+    if (_open != null) await _openPlan(_open!.plan.id);
+  }
+
+  Future<void> _openPlan(String id) async {
+    final full = await _repo.byId(id);
+    if (full == null || !mounted) return;
+    final persons = await _repo.personsByDay(full.span);
+    final dishPlan = await _repo.dishPlan(id);
+    final dishMenu = dishPlan == null ? DishMenu.empty : await _repo.dishMenu();
+    final needs = MealPlanCalc.requirements(
+      entries: full.domainEntries,
+      personsByDay: persons,
+    );
+    if (!mounted) return;
+    setState(() {
+      _open = full;
+      _dishPlan = dishPlan;
+      _dishMenu = dishMenu;
+      _persons = persons;
+      _needs = needs;
+    });
+  }
+
+  void _loadForm(MealPlan? p) {
+    imdSetText(_name, p?.name ?? '');
+    imdSetText(_notes, p?.notes ?? '');
+    setState(() {
+      _editId = p?.id;
+      _planType = p?.planType ?? MealPlanType.weekly;
+      _start = p?.startDate ?? MealPlanRules.ymd(DateTime.now());
+      _customEnd = p?.endDate ?? '';
+      _facilityId = p?.facilityId ?? '';
+      _warehouse = p?.warehouse ?? '';
+    });
+  }
+
+  Future<void> _save() async {
+    final perm = Perm.of(context);
+    if (!perm.guard(context, 'mealPlans',
+        _editId == null ? PermAction.create : PermAction.edit)) {
+      return;
+    }
+    setState(() => _busy = true);
+    final facility = _facilities.where((f) => f.id == _facilityId).firstOrNull;
+    final res = await _repo.savePlan(
+      id: _editId,
+      name: _name.text,
+      planType: _planType,
+      span: _span,
+      facilityId: _facilityId,
+      facilityName: facility?.name ?? '',
+      warehouse: _warehouse,
+      notes: _notes.text.trim(),
+      actor: context.read<AuthService>().currentUser?.email ?? '',
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showImdToast(context, res.ok ? '✔ حُفظت الخطة' : res.error, error: !res.ok);
+    if (res.ok) {
+      _loadForm(null);
+      await _render();
+      await _openPlan(res.planId);
+    }
+  }
+
+  Future<void> _activate(MealPlan p) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.approve)) return;
+    final res = await _repo.activate(
+      p.id,
+      actor: context.read<AuthService>().currentUser?.email ?? '',
+    );
+    if (!mounted) return;
+    showImdToast(context, res.ok ? '✔ نُشّطت الخطة' : res.error, error: !res.ok);
+    await _render();
+  }
+
+  Future<void> _archive(MealPlan p) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.edit)) return;
+    await _repo.archive(p.id, actor: context.read<AuthService>().currentUser?.email ?? '');
+    if (!mounted) return;
+    showImdToast(context, '✔ أُرشفت الخطة');
+    await _render();
+  }
+
+  /// صلاحية الحذف وحدها: [Perm.writable] يصدق بالإضافة أو التعديل، فكان زرُّ
+  /// الحذف يظهر لمن لا يملكه.
+  bool get _canDel => Perm.of(context).canDelete('mealPlans');
+
+  /// حذف سطرٍ من الخطة — محروسٌ كحذف الخطة نفسها.
+  Future<void> _deleteEntry(MealPlanEntry e, String planId) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.delete)) return;
+    try {
+      await _repo.deleteEntry(e.id);
+      await _openPlan(planId);
+    } catch (err) {
+      if (mounted) showImdToast(context, '✖ $err', error: true);
+    }
+  }
+
+  Future<void> _delete(MealPlan p) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.delete)) return;
+    if (!await imdConfirm(context, 'حذف خطة «${p.name}» ووجباتها؟', ok: 'حذف', danger: true)) {
+      return;
+    }
+    if (!mounted) return;
+    final res = await _repo.delete(
+      p.id,
+      actor: context.read<AuthService>().currentUser?.email ?? '',
+    );
+    if (!mounted) return;
+    showImdToast(context, res.ok ? '✔ حُذفت الخطة' : res.error, error: !res.ok);
+    if (res.ok && _open?.plan.id == p.id) setState(() => _open = null);
+    await _render();
+  }
+
+  Future<void> _duplicate(MealPlan p) async {
+    final req = await askDuplicatePlan(context, p);
+    if (req == null || !mounted) return;
+    final res = await _repo.duplicate(sourceId: p.id, newName: req.name, newStart: req.start, actor: _actor);
+    if (!mounted) return;
+    showImdToast(context, res.ok ? '✔ استُنسخت الخطة' : res.error, error: !res.ok);
+    await _render();
+  }
+
+  Future<void> _addEntry(String date) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.edit)) return;
+    var meal = MealType.lunch;
+    var itemId = '';
+    var critical = true;
+    var subId = '';
+    // النصّ يُلتقط عند الكتابة، والمتحكّمات تملكها النافذة (`OwnedControllers`).
+    var qtyText = '';
+    var subQtyText = '';
+    final ok = await showImdModal<bool>(
+      context,
+      title: 'إضافة صنف — ${MealPlanRules.weekdayOf(date)} ${arDigits(date)}',
+      icon: 'utensils',
+      maxWidth: 460,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => Column(mainAxisSize: MainAxisSize.min, children: [
+          ImdLabeled(
+            'الوجبة',
+            ImdSelect<String>(
+              items: [for (final m in MealType.all) (m, MealType.label(m))],
+              value: meal,
+              onChanged: (v) => setS(() => meal = v ?? MealType.lunch),
+            ),
+          ),
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'الصنف',
+            ImdSelect<String>(
+              hint: 'اختر الصنف',
+              items: [for (final i in _items) (i.id, '${i.code} · ${i.name}')],
+              value: itemId.isEmpty ? null : itemId,
+              onChanged: (v) => setS(() {
+                itemId = v ?? '';
+                // درجة الصنف من مقرره إن صُنِّف هناك.
+                critical = _ents[itemId]?.isCritical ?? true;
+              }),
+            ),
+          ),
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'الكمية للفرد الواحد',
+            OwnedControllers(
+              initial: const [''],
+              builder: (_, cs) => ImdFld(controller: cs[0], number: true, onChanged: (v) => qtyText = v),
+            ),
+          ),
+          const SizedBox(height: 10),
+          ImdCheckbox(
+            value: critical,
+            label: 'أساسيٌّ حرج (نقصه بلا بديل يوقف صرف الوجبة)',
+            onChanged: (v) => setS(() => critical = v),
+          ),
+          const SizedBox(height: 10),
+          ImdF2(children: [
+            ImdLabeled(
+              'الصنف البديل (اختياري)',
+              ImdSelect<String>(
+                items: [('', '— بلا بديل —'), for (final i in _items) if (i.id != itemId) (i.id, '${i.code} · ${i.name}')],
+                value: subId,
+                onChanged: (v) => setS(() => subId = v ?? ''),
+              ),
+            ),
+            ImdLabeled(
+              'كمية البديل للفرد',
+              OwnedControllers(
+                initial: const [''],
+                builder: (_, cs) => ImdFld(
+                  controller: cs[0],
+                  number: true,
+                  enabled: subId.isNotEmpty,
+                  onChanged: (v) => subQtyText = v,
+                ),
+              ),
+            ),
+          ]),
+          const SizedBox(height: 10),
+          const ImdNote('الكمية **للفرد الواحد** في هذه الوجبة. الإجمالي يُحسب '
+              'بضربها في قوة الوجبة (أو قوة ذلك اليوم من التفريدة). والبديل يُصرف تلقائيًا '
+              'حين لا يكفي الأصل — وإن لم يُحدَّد هنا فبديل الصنف في «نسب الاستحقاق».'),
+        ]),
+      ),
+      actions: (ctx) => [
+        ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+        ImdButton(label: 'إضافة', icon: 'check', onPressed: () => Navigator.of(ctx).pop(true)),
+      ],
+    );
+    final value = double.tryParse(qtyText.trim()) ?? 0;
+    final subValue = double.tryParse(subQtyText.trim()) ?? 0;
+    if (ok != true || !mounted || _open == null) return;
+    final item = _items.where((i) => i.id == itemId).firstOrNull;
+    if (item == null) {
+      showImdToast(context, '✖ اختر الصنف', error: true);
+      return;
+    }
+    final sub = _items.where((i) => i.id == subId).firstOrNull;
+    final res = await _repo.addEntry(
+      planId: _open!.plan.id,
+      entryDate: date,
+      mealType: meal,
+      itemId: item.id,
+      itemCode: item.code,
+      itemName: item.name,
+      unitName: item.baseUnit,
+      factor: 1,
+      qtyPerPerson: value,
+      isCritical: critical,
+      substituteItemId: sub?.id ?? '',
+      substituteItemName: sub?.name ?? '',
+      substituteUnitName: sub?.baseUnit ?? '',
+      substituteQtyPerPerson: sub == null ? 0 : subValue,
+    );
+    if (!mounted) return;
+    if (!res.ok) showImdToast(context, res.error, error: true);
+    await _openPlan(_open!.plan.id);
+  }
+
+  /// درجة سطرٍ قائم وبديله.
+  Future<void> _editBom(MealPlanEntry e) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.edit)) return;
+    final edit = await showBomEditDialog(context, entry: e, items: _items);
+    if (edit == null || !mounted) return;
+    final sub = edit.substitute;
+    final res = await _repo.updateEntryBom(
+      entryId: e.id,
+      isCritical: edit.isCritical,
+      substituteItemId: sub?.id ?? '',
+      substituteItemName: sub?.name ?? '',
+      substituteUnitName: sub?.baseUnit ?? '',
+      substituteQtyPerPerson: sub == null ? 0 : edit.substituteQty,
+    );
+    if (!mounted) return;
+    if (!res.ok) showImdToast(context, res.error, error: true);
+    if (_open != null) await _openPlan(_open!.plan.id);
+  }
+
+  // ───────────────────────── المعايير القياسية والقوالب الجاهزة
+
+  String get _actor => context.read<AuthService>().currentUser?.email ?? '';
+
+  Future<void> _editStandardMap() async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.edit)) return;
+    final repo = MealDispatchRepo(_db);
+    final current = await repo.standardMap();
+    final groups = await DailyRepo(_db).entitlementGroups();
+    if (!mounted) return;
+    final map = await showStandardMapDialog(context, items: _items, current: current, groups: groups);
+    if (map == null || !mounted) return;
+    await repo.saveStandardMap(map, actor: _actor);
+    if (mounted) showImdToast(context, '✔ حُفظ ربط ${nf(map.linkedCount)} مكوّنًا');
+  }
+
+  /// كميات القوالب الجاهزة: نسبة عامة وتخصيص لكل وجبةٍ ومكوّن.
+  Future<void> _tuneTemplates() async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.edit)) return;
+    await showStandardTuneDialog(context, repo: MealDispatchRepo(_db), actor: _actor);
+  }
+
+  void _templateToast(GeneratedPlanResult res, String done) => showImdToast(
+        context,
+        res.unlinked.isEmpty
+            ? '✔ $done (${nf(res.lines)} سطرًا) — راجِع الكميات قبل التنشيط'
+            : '✔ $done (${nf(res.lines)} سطرًا) — سقط ${nf(res.unlinked.length)} مكوّنًا بلا صنف مربوط',
+      );
+
+  /// خطةٌ جديدة من قالبٍ جاهز (قياسي، رمضان، صيفي، ميدان) — مسودةٌ للمراجعة.
+  Future<void> _generate() async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.create)) return;
+    final req = await showNewFromTemplateDialog(
+      context,
+      db: _db,
+      items: _items,
+      facilities: _facilities,
+      warehouses: _warehouses,
+    );
+    if (req == null || !mounted) return;
+    setState(() => _busy = true);
+    final res = await MealPlanRepo(_db).generateStandard(
+      kind: req.kind,
+      template: req.template,
+      name: req.name,
+      startDate: req.start,
+      map: req.map,
+      facilityId: req.facilityId,
+      facilityName: _facilities.where((f) => f.id == req.facilityId).firstOrNull?.name ?? '',
+      warehouse: req.warehouse,
+      actor: _actor,
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!res.result.ok) return showImdToast(context, res.result.error, error: true);
+    _templateToast(res, 'وُلّدت الخطة مسودةً');
+    await _render();
+    await _openPlan(res.result.planId);
+    if (mounted) setState(() => _tab = 'menu');
+  }
+
+  /// خطةٌ من قائمة الأطباق الأسبوعية — الكميات من الاستحقاق.
+  Future<void> _generateFromDishes() async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.create)) return;
+    final req = await showDishPlanDialog(context, facilities: _facilities, warehouses: _warehouses);
+    if (req == null || !mounted) return;
+    setState(() => _busy = true);
+    final res = await _repo.generateFromDishes(
+      days: req.days,
+      set: req.set,
+      name: req.name,
+      startDate: req.start,
+      facilityId: req.facilityId,
+      facilityName: _facilities.where((f) => f.id == req.facilityId).firstOrNull?.name ?? '',
+      warehouse: req.warehouse,
+      actor: _actor,
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!res.result.ok) return showImdToast(context, res.result.error, error: true);
+    _dishToast(res.built, 'وُلّدت الخطة مسودةً (${nf(res.lines)} سطرًا)');
+    await _render();
+    await _openPlan(res.result.planId);
+    if (mounted) setState(() => _tab = 'menu');
+  }
+
+  void _dishToast(DishPlanResult? b, String done) {
+    final extra = [
+      if (b != null && b.unserved.isNotEmpty) 'لم يُقدَّم في الخطة: ${b.unserved.take(4).join('، ')}',
+      ...?b?.notes.take(2),
+    ];
+    showImdToast(context, extra.isEmpty ? '✔ $done' : '⚠ $done — ${extra.join(' — ')}', error: extra.isNotEmpty);
+  }
+
+  /// تغيير الطبق الأساسي ليومٍ ووجبة في خطة أطباق — يُعاد حساب الخطة كلها.
+  Future<void> _changeDish(MealPlanFull open, String date, String meal) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.edit)) return;
+    final plan = _dishPlan;
+    if (plan == null) return;
+    final picked = await pickDishes(context,
+        title: '${MealPlanRules.weekdayOf(date)} ${arDigits(date)} — ${MealType.label(meal)}',
+        dishes: [for (final d in _dishMenu.dishes) if (d.fits(meal)) d],
+        selected: plan.slots[DishPlanEngine.slotKey(date, meal)] ?? const []);
+    if (picked == null || !mounted) return;
+    setState(() => _busy = true);
+    final res = await _repo.setDishSlot(planId: open.plan.id, date: date, meal: meal, dishIds: picked, actor: _actor);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!res.result.ok) return showImdToast(context, res.result.error, error: true);
+    _dishToast(res.built, 'غُيِّر الطبق وأُعيد حساب الخطة');
+    await _openPlan(open.plan.id);
+  }
+
+  /// تطبيق قالبٍ على الخطة المفتوحة: يملأ أيامها الخالية أو يستبدل وجباتها كلها.
+  Future<void> _applyTemplate(MealPlanFull open) async {
+    if (!Perm.of(context).guard(context, 'mealPlans', PermAction.edit)) return;
+    final req = await showApplyTemplateDialog(
+      context,
+      db: _db,
+      plan: open.plan,
+      items: _items,
+      hasEntries: open.entries.isNotEmpty,
+    );
+    if (req == null || !mounted) return;
+    setState(() => _busy = true);
+    final res = await _repo.applyTemplate(
+      planId: open.plan.id,
+      template: req.template,
+      map: req.map,
+      replace: req.replace,
+      actor: _actor,
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!res.result.ok) return showImdToast(context, res.result.error, error: true);
+    _templateToast(res, 'طُبِّق ${req.template.label}');
+    await _openPlan(open.plan.id);
+  }
+
+  Future<void> _copyDay(String from) async {
+    if (_open == null) return;
+    final to = await askCopyDayTarget(context, from);
+    if (to == null || !mounted || _open == null) return;
+    final n = await _repo.copyDay(planId: _open!.plan.id, from: from, to: to);
+    if (!mounted) return;
+    showImdToast(context, n > 0 ? '✔ نُسخ $n صنفًا' : '✖ لا شيء لينسخ أو اليوم خارج المدى', error: n == 0);
+    await _openPlan(_open!.plan.id);
+  }
+
+  Future<void> _compare() async {
+    if (_compareA.isEmpty || _compareB.isEmpty || _compareA == _compareB) return;
+    setState(() => _busy = true);
+    final a = await _repo.byId(_compareA);
+    final b = await _repo.byId(_compareB);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _diffs = a == null || b == null
+          ? const []
+          : MealPlanCalc.compare(a: a.domainEntries, b: b.domainEntries);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.embedded) {
+      if (_loading) return const ImdLd('⏳ جارٍ تحميل الخطط…');
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        ImdItabs(
+          value: _tab,
+          onChanged: (v) => setState(() => _tab = v),
+          tabs: const [
+            ImdTab('plans', 'الخطط', icon: 'clipboard'),
+            ImdTab('menu', 'قائمة الطعام', icon: 'utensils'),
+            ImdTab('dishes', 'الأطباق الأساسية', icon: 'utensils'),
+            ImdTab('compare', 'مقارنة خطتين', icon: 'scale'),
+          ],
+        ),
+        if (_tab == 'plans') ..._plansTab(),
+        if (_tab == 'menu') ..._menuTab(),
+        if (_tab == 'dishes') MealDishesView(db: _db, writable: Perm.of(context).writable('mealPlans'), actor: _actor),
+        if (_tab == 'compare') ..._compareTab(),
+      ]);
+    }
+    if (_loading) {
+      return const ImdPage(children: [
+        ImdPageTitle(title: 'خطط الوجبات', icon: 'utensils'),
+        ImdLd('⏳ جارٍ التحميل…'),
+      ]);
+    }
+    return ImdPage(children: [
+      const ImdPageTitle(
+        title: 'خطط الوجبات',
+        icon: 'utensils',
+        subtitle: 'قائمة الطعام يومًا بيوم: ما يُطبخ وكم لكل فرد. الاحتياج يُحسب '
+            'من قوة كل يوم المسجّلة في التفريدة',
+      ),
+      ImdItabs(
+        value: _tab,
+        onChanged: (v) => setState(() => _tab = v),
+        tabs: const [
+          ImdTab('plans', 'الخطط', icon: 'clipboard'),
+          ImdTab('menu', 'قائمة الطعام', icon: 'utensils'),
+          ImdTab('dishes', 'الأطباق الأساسية', icon: 'utensils'),
+          ImdTab('compare', 'مقارنة خطتين', icon: 'scale'),
+        ],
+      ),
+      if (_tab == 'plans') ..._plansTab(),
+      if (_tab == 'menu') ..._menuTab(),
+      if (_tab == 'dishes') MealDishesView(db: _db, writable: Perm.of(context).writable('mealPlans'), actor: _actor),
+      if (_tab == 'compare') ..._compareTab(),
+    ]);
+  }
+
+  // ───────────────────────── تبويب الخطط
+
+  List<Widget> _plansTab() {
+    final can = Perm.of(context).writable('mealPlans');
+    return [
+      ImdICard(
+        child: ImdF2(children: [
+          ImdLabeled(
+            'تصفية بالحالة',
+            ImdSelect<String>(
+              items: [
+                ('', 'كل الحالات'),
+                for (final s in MealPlanStatus.all) (s, MealPlanStatus.label(s)),
+              ],
+              value: _filterStatus,
+              onChanged: (v) {
+                setState(() => _filterStatus = v ?? '');
+                _render();
+              },
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            ' ',
+            Wrap(spacing: 10, children: [
+              ImdButton.outline(label: 'تحديث', icon: 'refresh', small: true, onPressed: _render),
+              if (can)
+                ImdButton.outline(
+                  label: 'خطة جديدة',
+                  icon: 'plus-square',
+                  small: true,
+                  onPressed: () => _loadForm(null),
+                ),
+              if (can)
+                ImdButton.outline(
+                  label: 'قالبٌ جاهز',
+                  icon: 'zap',
+                  small: true,
+                  onPressed: _busy ? null : _generate,
+                ),
+              if (can)
+                ImdButton.outline(
+                  label: 'خطة من قائمة الأطباق',
+                  icon: 'utensils',
+                  small: true,
+                  onPressed: _busy ? null : _generateFromDishes,
+                ),
+              if (can)
+                ImdButton.outline(
+                  label: 'ربط المكوّنات القياسية',
+                  icon: 'link',
+                  small: true,
+                  onPressed: _editStandardMap,
+                ),
+              if (can)
+                ImdButton.outline(
+                  label: 'كميات القوالب',
+                  icon: 'edit',
+                  small: true,
+                  onPressed: _tuneTemplates,
+                ),
+            ]),
+            size: 11,
+          ),
+        ]),
+      ),
+      if (can)
+        ImdPanel(
+          title: _editId == null ? 'خطة جديدة' : 'تعديل الخطة',
+          icon: _editId == null ? 'plus-square' : 'edit',
+          child: _planForm(),
+        ),
+      ImdPanel(title: 'الخطط', icon: 'list', child: _plansTable(can)),
+    ];
+  }
+
+  Widget _planForm() {
+    final span = _span;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdF2(children: [
+        ImdLabeled('اسم الخطة *', ImdFld(controller: _name), size: 11),
+        ImdLabeled(
+          'نوع الخطة *',
+          ImdSelect<String>(
+            items: [for (final t in MealPlanType.all) (t, MealPlanType.label(t))],
+            value: _planType,
+            onChanged: (v) => setState(() => _planType = v ?? MealPlanType.weekly),
+          ),
+          size: 11,
+        ),
+        ImdLabeled(
+          'تاريخ البداية *',
+          ImdDateField(value: _start, onChanged: (v) => setState(() => _start = v)),
+          size: 11,
+        ),
+        ImdLabeled(
+          _planType == MealPlanType.custom ? 'تاريخ النهاية *' : 'تاريخ النهاية (يُحسب)',
+          ImdDateField(
+            value: span.end,
+            enabled: _planType == MealPlanType.custom,
+            onChanged: (v) => setState(() => _customEnd = v),
+          ),
+          size: 11,
+        ),
+        ImdLabeled(
+          'المطبخ / الفرن',
+          ImdSelect<String>(
+            items: [('', '— الوحدة كلها —'), for (final f in _facilities) (f.id, f.name)],
+            value: _facilityId,
+            onChanged: (v) => setState(() => _facilityId = v ?? ''),
+          ),
+          size: 11,
+        ),
+        ImdLabeled(
+          'المستودع المصروف منه',
+          ImdSelect<String>(
+            items: [
+              ('', '— بلا تحديد —'),
+              for (final w in _warehouses)
+                if (Perm.of(context).canWh(w.name)) (w.name, w.name),
+            ],
+            value: _warehouse,
+            onChanged: (v) => setState(() => _warehouse = v ?? ''),
+          ),
+          size: 11,
+        ),
+      ]),
+      const SizedBox(height: 10),
+      ImdLabeled('ملاحظات', ImdFld(controller: _notes, maxLines: 2)),
+      const SizedBox(height: 10),
+      ImdChipsRow(children: [
+        ImdChip('المدة: ${nf(span.days)} يوم', tone: ImdTone.info),
+        ImdChip('${arDigits(span.start)} ← ${arDigits(span.end)}', tone: ImdTone.code),
+      ]),
+      const SizedBox(height: 12),
+      Wrap(spacing: 10, runSpacing: 10, children: [
+        ImdButton(
+          label: _editId == null ? 'إنشاء الخطة' : 'حفظ التعديل',
+          icon: 'check',
+          busy: _busy,
+          onPressed: _save,
+        ),
+        if (_editId != null)
+          ImdButton.outline(label: 'إلغاء', icon: 'x', onPressed: () => _loadForm(null)),
+      ]),
+    ]);
+  }
+
+  Widget _plansTable(bool can) => ImdTable(
+        empty: 'لا توجد خطط وجبات',
+        minWidth: 720,
+        onRowTap: (i) {
+          _openPlan(_plans[i].id);
+          setState(() => _tab = 'menu');
+        },
+        columns: const [
+          ImdCol('الخطة'),
+          ImdCol('النوع'),
+          ImdCol('المدى'),
+          ImdCol('المطبخ'),
+          ImdCol('الحالة'),
+          ImdCol('', center: true),
+        ],
+        pageSize: 50,
+        rows: [
+          for (final p in _plans)
+            [
+              Text(p.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+              Text(MealPlanType.label(p.planType)),
+              Text('${arDay(p.startDate)} ← ${arDay(p.endDate)}'),
+              Text(p.facilityName.isEmpty ? 'الوحدة كلها' : p.facilityName),
+              ImdChip(MealPlanStatus.label(p.status), tone: _tone(p.status)),
+              Wrap(spacing: 6, alignment: WrapAlignment.center, children: [
+                ImdIconButton(
+                  icon: 'utensils',
+                  tooltip: 'قائمة الطعام',
+                  onPressed: () {
+                    _openPlan(p.id);
+                    setState(() => _tab = 'menu');
+                  },
+                ),
+                if (can)
+                  ImdIconButton(icon: 'edit', tooltip: 'تعديل', onPressed: () => _loadForm(p)),
+                if (can)
+                  ImdIconButton(
+                      icon: 'copy', tooltip: 'استنساخ', onPressed: () => _duplicate(p)),
+                if (can && p.status != MealPlanStatus.active)
+                  ImdIconButton(
+                      icon: 'check', tooltip: 'تنشيط', onPressed: () => _activate(p)),
+                if (can && p.status == MealPlanStatus.active)
+                  ImdIconButton(
+                      icon: 'archive', tooltip: 'أرشفة', onPressed: () => _archive(p)),
+                if (_canDel)
+                  ImdIconButton(icon: 'trash', tooltip: 'حذف', onPressed: () => _delete(p)),
+              ]),
+            ],
+        ],
+      );
+
+  // ───────────────────────── تبويب قائمة الطعام
+
+  List<Widget> _menuTab() {
+    final open = _open;
+    if (open == null) {
+      return [
+        const ImdPanel(
+          title: 'قائمة الطعام',
+          icon: 'utensils',
+          child: ImdEmptyBox('اختر خطة من تبويب «الخطط» لعرض قائمتها'),
+        ),
+      ];
+    }
+    final can = Perm.of(context).writable('mealPlans');
+    final missingDays = open.span.dates.where((d) => (_persons[d] ?? 0) == 0).length;
+
+    return [
+      ImdKpis(children: [
+        ImdKpi(label: 'أيام الخطة', value: nf(open.span.days)),
+        ImdKpi(label: 'مدخلات الوجبات', value: nf(open.entries.length)),
+        ImdKpi(label: 'الأصناف', value: nf(_needs.length)),
+        ImdKpi(
+          label: 'أيام بلا تفريدة',
+          value: nf(missingDays),
+          extra: missingDays == 0
+              ? null
+              : const ImdChip('الاحتياج ناقص', tone: ImdTone.pend),
+        ),
+      ]),
+      if (missingDays > 0)
+        ImdNote('يوجد ${nf(missingDays)} يومًا بلا قوة مسجّلة في التفريدة. '
+            'احتياج تلك الأيام يُحسب **صفرًا** لا تقديرًا — سجّل التفريدة ليكتمل '
+            'الحساب.'),
+      ImdPanel(
+        title: 'قائمة الطعام: ${open.plan.name}',
+        icon: 'calendar',
+        actions: [
+          if (Perm.of(context).has('mealPlans', 'print'))
+            ImdButton.outline(
+              label: 'طباعة',
+              icon: 'printer',
+              small: true,
+              onPressed: _busy ? null : () => printMealPlan(context, _db, open),
+            ),
+          if (can && open.plan.status != MealPlanStatus.archived)
+            ImdButton.outline(
+              label: 'تطبيق قالب',
+              icon: 'zap',
+              small: true,
+              onPressed: _busy ? null : () => _applyTemplate(open),
+            ),
+        ],
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (final date in open.span.dates) _dayCard(open, date, can),
+        ]),
+      ),
+      ImdPanel(
+        title: 'احتياج الخطة من المستودع',
+        icon: 'calculator',
+        child: ImdTable(
+          empty: 'لا احتياج محسوب بعد',
+          columns: const [
+            ImdCol('الصنف'),
+            ImdCol('أيام الظهور', numeric: true),
+            ImdCol('الإجمالي بوحدة الأساس', numeric: true),
+            ImdCol('الوحدة'),
+          ],
+          pageSize: 50,
+          rows: [
+            for (final r in _needs)
+              [
+                Text(r.itemName),
+                Text(nf(r.days)),
+                Text(nf(r.baseQty), style: const TextStyle(fontWeight: FontWeight.w600)),
+                Text(r.unitName),
+              ],
+          ],
+        ),
+      ),
+    ];
+  }
+
+  /// أطباق اليوم في خطة أطباق: لكل وجبةٍ طبقها الأساسي وزرّ تغييره.
+  Widget _dishRow(MealPlanFull open, String date, bool can) {
+    final plan = _dishPlan!;
+    final archived = open.plan.status == MealPlanStatus.archived;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        for (final meal in plan.set.meals)
+          ImdChip(
+            '${MealType.label(meal)}: ${[
+              for (final id in plan.slots[DishPlanEngine.slotKey(date, meal)] ?? const <String>[])
+                _dishMenu.dish(id)?.name ?? id,
+            ].join(' + ').ifEmpty('— توابع فقط')}',
+            tone: ImdTone.info,
+            icon: 'utensils',
+            onTap: can && !archived && !_busy ? () => _changeDish(open, date, meal) : null,
+          ),
+        if (can && !archived)
+          Text('انقر الوجبة لتغيير طبقها', style: TextStyle(fontSize: 11.5, color: context.imd.faint)),
+      ]),
+    );
+  }
+
+  Widget _dayCard(MealPlanFull open, String date, bool can) {
+    final dayEntries = open.entries.where((e) => e.entryDate == date).toList();
+    final persons = _persons[date] ?? 0;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: context.imd.subtle,
+        border: Border.all(color: context.imd.ring),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(
+            child: Wrap(spacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+              Text(
+                '${MealPlanRules.weekdayOf(date)} · ${arDigits(date)}',
+                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+              ),
+              ImdChip(
+                persons > 0 ? 'القوة: ${nf(persons)}' : 'لا تفريدة',
+                tone: persons > 0 ? ImdTone.ok : ImdTone.pend,
+              ),
+            ]),
+          ),
+          if (can) ...[
+            ImdIconButton(
+              icon: 'plus-square',
+              tooltip: 'إضافة صنف',
+              onPressed: () => _addEntry(date),
+            ),
+            const SizedBox(width: 6),
+            ImdIconButton(
+              icon: 'copy',
+              tooltip: 'نسخ وجبات هذا اليوم إلى يوم آخر',
+              onPressed: dayEntries.isEmpty ? null : () => _copyDay(date),
+            ),
+          ],
+        ]),
+        if (_dishPlan != null) _dishRow(open, date, can),
+        if (dayEntries.isEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text('لا وجبات في هذا اليوم',
+                style: TextStyle(fontSize: 12.5, color: context.imd.faint)),
+          )
+        else
+          for (final meal in MealType.all)
+            if (dayEntries.any((e) => e.mealType == meal))
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(MealType.label(meal),
+                      style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 12.5,
+                          color: context.imd.muted)),
+                  const SizedBox(height: 4),
+                  for (final e in dayEntries.where((e) => e.mealType == meal))
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Row(children: [
+                        Expanded(
+                          child: Wrap(spacing: 6, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                            Text('${e.itemName} — ${nf(e.qtyPerPerson)} ${e.unitName} للفرد'),
+                            if (!e.isCritical) const ImdChip('تكميلي', tone: ImdTone.off),
+                            if (e.substituteItemId.isNotEmpty)
+                              ImdChip('بديل: ${e.substituteItemName} ${nf(e.substituteQtyPerPerson)}', tone: ImdTone.info),
+                          ]),
+                        ),
+                        if (persons > 0)
+                          Text('= ${nf(e.qtyPerPerson * e.factor * persons)} ${e.unitName}',
+                              style: TextStyle(fontSize: 12, color: context.imd.muted)),
+                        if (can)
+                          ImdIconButton(
+                            icon: 'edit',
+                            tooltip: 'الدرجة والبديل',
+                            onPressed: () => _editBom(e),
+                          ),
+                        if (_canDel)
+                          ImdIconButton(
+                            icon: 'trash',
+                            tooltip: 'حذف',
+                            onPressed: () => _deleteEntry(e, open.plan.id),
+                          ),
+                      ]),
+                    ),
+                ]),
+              ),
+      ]),
+    );
+  }
+
+  // ───────────────────────── تبويب المقارنة
+
+  List<Widget> _compareTab() {
+    return [
+      ImdPanel(
+        title: 'مقارنة خطتين',
+        icon: 'scale',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdF2(children: [
+            ImdLabeled(
+              'الخطة (أ)',
+              ImdSelect<String>(
+                hint: 'اختر خطة',
+                items: [for (final p in _plans) (p.id, p.name)],
+                value: _compareA.isEmpty ? null : _compareA,
+                onChanged: (v) => setState(() => _compareA = v ?? ''),
+              ),
+              size: 11,
+            ),
+            ImdLabeled(
+              'الخطة (ب)',
+              ImdSelect<String>(
+                hint: 'اختر خطة',
+                items: [for (final p in _plans) (p.id, p.name)],
+                value: _compareB.isEmpty ? null : _compareB,
+                onChanged: (v) => setState(() => _compareB = v ?? ''),
+              ),
+              size: 11,
+            ),
+          ]),
+          const SizedBox(height: 10),
+          const ImdNote('المقارنة على **الكمية للفرد** لا على الإجمالي: الإجمالي '
+              'يتبدّل بتبدّل القوة، فمقارنته تخلط تغيّر القائمة بتغيّر العدد.'),
+          const SizedBox(height: 12),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ImdButton(
+              label: 'قارن',
+              icon: 'scale',
+              busy: _busy,
+              onPressed:
+                  _compareA.isEmpty || _compareB.isEmpty || _compareA == _compareB
+                      ? null
+                      : _compare,
+            ),
+          ),
+        ]),
+      ),
+      if (_diffs.isNotEmpty)
+        ImdPanel(
+          title: 'الفروق',
+          icon: 'list',
+          child: ImdTable(
+            empty: 'لا فروق',
+            minWidth: 640,
+            columns: const [
+              ImdCol('الصنف'),
+              ImdCol('الخطة (أ)', numeric: true),
+              ImdCol('الخطة (ب)', numeric: true),
+              ImdCol('الفرق', numeric: true),
+              ImdCol('التغير'),
+            ],
+            pageSize: 50,
+            rows: [
+              for (final d in _diffs)
+                [
+                  Text(d.itemName),
+                  Text(nf(d.qtyA)),
+                  Text(nf(d.qtyB)),
+                  Text(
+                    '${d.delta > 0 ? '+' : ''}${nf(d.delta)}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: d.delta == 0
+                          ? context.imd.muted
+                          : (d.delta > 0 ? context.imd.danger : context.imd.success),
+                    ),
+                  ),
+                  if (d.onlyInB)
+                    const ImdChip('صنف جديد', tone: ImdTone.info)
+                  else if (d.onlyInA)
+                    const ImdChip('أُسقط', tone: ImdTone.err)
+                  else
+                    Text('${d.pct > 0 ? '+' : ''}${nf(d.pct)}٪'),
+                ],
+            ],
+          ),
+        ),
+    ];
+  }
+
+  static ImdTone _tone(String status) => switch (status) {
+        MealPlanStatus.active => ImdTone.ok,
+        MealPlanStatus.draft => ImdTone.off,
+        MealPlanStatus.archived => ImdTone.code,
+        _ => ImdTone.off,
+      };
+}
+
+extension on String {
+  String ifEmpty(String other) => isEmpty ? other : this;
+}
+// ==================== END FILE: lib/features/daily/meal_plan_screen.dart ====================
+
+// ==================== FILE: lib/features/daily/meal_plan_dialogs.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/daily_repo.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../domain/meal_plan.dart';
+import '../../domain/official_rations.dart';
+import 'owned_controllers.dart';
+import 'standard_map_dialog.dart';
+
+/// نوافذ خطط الوجبات: القوالب الجاهزة (قياسي، رمضان، صيفي، ميدان) لخطةٍ جديدة
+/// أو لخطةٍ مفتوحة، ودرجة سطر الوجبة وبديله، والاستنساخ ونسخ اليوم.
+///
+/// كل نافذةٍ تختار وتعيد الطلب ولا تكتب: الكتابة في `MealPlanRepo` وحده
+/// (`generateStandard` / `applyTemplate` / `updateEntryBom` / `duplicate` / `copyDay`).
+
+/// طلب خطةٍ جديدة من قالب.
+class NewTemplatePlan {
+  const NewTemplatePlan({
+    required this.template,
+    required this.kind,
+    required this.start,
+    required this.name,
+    required this.facilityId,
+    required this.warehouse,
+    required this.map,
+  });
+
+  final StdTemplate template;
+  final StdPlanKind kind;
+  final String start;
+  final String name;
+  final String facilityId;
+  final String warehouse;
+  final StandardMap map;
+}
+
+/// طلب تطبيق قالبٍ على الخطة المفتوحة.
+class ApplyTemplateRequest {
+  const ApplyTemplateRequest({required this.template, required this.replace, required this.map});
+
+  final StdTemplate template;
+  final bool replace;
+  final StandardMap map;
+}
+
+/// بطاقات القوالب الأربعة — يُختار أحدها بنقرة.
+class _TemplatePicker extends StatelessWidget {
+  const _TemplatePicker({required this.value, required this.onChanged});
+
+  final StdTemplate value;
+  final ValueChanged<StdTemplate> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.imd;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      for (final t in StdTemplate.values)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: ImdTap(
+            label: t.label,
+            selected: t == value,
+            radius: ImdSizes.radius,
+            onTap: () => onChanged(t),
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: t == value ? c.accent.withValues(alpha: .08) : c.subtle,
+                border: Border.all(color: t == value ? c.accent : c.ring, width: t == value ? 2 : 1),
+                borderRadius: BorderRadius.circular(ImdSizes.radius),
+              ),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('${t == value ? '◉' : '○'}  ${t.label}',
+                    style: TextStyle(fontWeight: FontWeight.w800, color: t == value ? c.accent : c.text)),
+                const SizedBox(height: 2),
+                Text(t.description, style: TextStyle(fontSize: 12, color: c.muted)),
+              ]),
+            ),
+          ),
+        ),
+    ]);
+  }
+}
+
+/// زرّ ربط المكوّنات داخل نافذة القالب: يحفظ الربط ويعيده.
+Future<StandardMap?> _relink(BuildContext ctx, MealDispatchRepo repo, List<Item> items, StandardMap map) async {
+  final actor = ctx.read<AuthService>().currentUser?.email ?? '';
+  final groups = await DailyRepo(repo.db).entitlementGroups();
+  if (!ctx.mounted) return null;
+  final m = await showStandardMapDialog(ctx, items: items, current: map, groups: groups);
+  if (m == null) return null;
+  await repo.saveStandardMap(m, actor: actor);
+  return m;
+}
+
+/// مطابقة أيام القالب لسقف جدول الـ٣٢ صنفًا: الخطط الطويلة تُحرس فلا تتجاوزه،
+/// وقالب الميدان يرفع التونة والمعلّبات عمدًا فيُذكر تجاوزه.
+String capNote(List<StdPlanDay> days) {
+  if (days.isEmpty) return '';
+  const std = RationStandard.detailed32;
+  final over = OfficialCapCheck.check(days);
+  if (over.isEmpty) {
+    return '✔ ضمن سقف ${std.label} على ${days.length} يومًا — ما يتجاوزه في الخطط الطويلة يُرفع من آخرها '
+        '(العشاء قبل الغداء).';
+  }
+  final list = [for (final e in over) '${e.spec.itemName} (+${e.pctOver.round()}٪)'].join('، ');
+  return '⚠ يتجاوز سقف ${std.label}: $list';
+}
+
+const _reviewNote = 'القوالب **مقترحة** بحصص جدول الاستحقاق التفصيلي: تُولَّد بأصناف الجهة المربوطة مسودةً '
+    'تُراجَع كمياتها ثم تُنشَّط. كل يومٍ طبقُ يومه من الأسبوع (فوجبة الجمعة تبقى يوم الجمعة)؛ وقالب رمضان '
+    'وجبتان: السحور وإفطار رمضان.';
+
+/// خطةٌ جديدة من قالبٍ جاهز — `null` ⇒ أُلغي.
+Future<NewTemplatePlan?> showNewFromTemplateDialog(
+  BuildContext context, {
+  required AppDatabase db,
+  required List<Item> items,
+  required List<Facility> facilities,
+  required List<Warehouse> warehouses,
+}) async {
+  final repo = MealDispatchRepo(db);
+  var map = await repo.standardMap();
+  final overrides = await repo.standardOverrides();
+  final cfg = await repo.rationPlanConfig();
+  if (!context.mounted) return null;
+  final perm = Perm.of(context);
+  var template = StdTemplate.standard;
+  // المدة الافتراضية دورة الصرف المختارة في «نسب الاستحقاق».
+  var kind = StdPlanKind.ofDays(cfg.cycle.days);
+  var start = MealPlanRules.ymd(DateTime.now());
+  var facilityId = '';
+  var warehouse = '';
+  var typed = '';
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'قالبٌ جاهز لخطة الوجبات',
+    icon: 'zap',
+    maxWidth: 620,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        _TemplatePicker(value: template, onChanged: (t) => setS(() => template = t)),
+        ImdF2(children: [
+          ImdLabeled(
+            'المدة',
+            ImdSelect<StdPlanKind>(
+              items: [for (final k in StdPlanKind.values) (k, k.label)],
+              value: kind,
+              onChanged: (v) => setS(() => kind = v ?? kind),
+            ),
+          ),
+          ImdLabeled('تاريخ البداية', ImdDateField(value: start, onChanged: (v) => setS(() => start = v))),
+          ImdLabeled(
+            'المطبخ / الفرن',
+            ImdSelect<String>(
+              items: [('', '— الوحدة كلها —'), for (final f in facilities) (f.id, f.name)],
+              value: facilityId,
+              onChanged: (v) => setS(() => facilityId = v ?? ''),
+            ),
+          ),
+          ImdLabeled(
+            'المستودع المصروف منه',
+            ImdSelect<String>(
+              items: [
+                ('', '— بلا تحديد —'),
+                for (final w in warehouses)
+                  if (perm.canWh(w.name)) (w.name, w.name),
+              ],
+              value: warehouse,
+              onChanged: (v) => setS(() => warehouse = v ?? ''),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 10),
+        ImdLabeled(
+          'اسم الخطة (فارغ = اسمٌ تلقائي)',
+          OwnedControllers(
+            initial: const [''],
+            builder: (_, cs) => ImdFld(controller: cs[0], onChanged: (v) => typed = v.trim()),
+          ),
+        ),
+        const SizedBox(height: 10),
+        ImdNote(standardMapSummary(map, kind, template: template)),
+        const SizedBox(height: 8),
+        ImdNote(capNote(StandardMealPlan.generate(kind, DateTime.tryParse(start) ?? DateTime.now(),
+            template: template, overrides: overrides, caps: OfficialCapCheck.capsFor(kind.days)))),
+        const SizedBox(height: 8),
+        const ImdNote(_reviewNote),
+        const SizedBox(height: 8),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: ImdButton.outline(
+            label: 'ربط المكوّنات بالأصناف…',
+            icon: 'link',
+            small: true,
+            onPressed: () async {
+              final m = await _relink(ctx, repo, items, map);
+              if (m != null && ctx.mounted) setS(() => map = m);
+            },
+          ),
+        ),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(label: 'توليد الخطة', icon: 'zap', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  if (ok != true) return null;
+  return NewTemplatePlan(
+    template: template,
+    kind: kind,
+    start: start,
+    name: typed.isEmpty ? '${template.label} — ${kind.label} — $start' : typed,
+    facilityId: facilityId,
+    warehouse: warehouse,
+    map: map,
+  );
+}
+
+/// تطبيق قالبٍ على الخطة المفتوحة — `null` ⇒ أُلغي.
+Future<ApplyTemplateRequest?> showApplyTemplateDialog(
+  BuildContext context, {
+  required AppDatabase db,
+  required MealPlan plan,
+  required List<Item> items,
+  required bool hasEntries,
+}) async {
+  final repo = MealDispatchRepo(db);
+  var map = await repo.standardMap();
+  final overrides = await repo.standardOverrides();
+  if (!context.mounted) return null;
+  var template = StdTemplate.standard;
+  var replace = false;
+  final start = DateTime.tryParse(plan.startDate);
+  final end = DateTime.tryParse(plan.endDate);
+  final span = start == null || end == null ? 0 : end.difference(start).inDays + 1;
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'تطبيق قالب على «${plan.name}»',
+    icon: 'zap',
+    maxWidth: 620,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        _TemplatePicker(value: template, onChanged: (t) => setS(() => template = t)),
+        if (hasEntries) ...[
+          ImdCheckbox(
+            value: replace,
+            label: 'استبدال الوجبات كلها (وإلا تُملأ الأيام الخالية وحدها)',
+            onChanged: (v) => setS(() => replace = v),
+          ),
+          if (replace)
+            const ImdAlert('ستُحذف وجبات الخطة كلها وتُكتب من القالب — يُدقَّق الاستبدال.',
+                margin: EdgeInsets.only(top: 6)),
+          const SizedBox(height: 8),
+        ],
+        ImdNote(standardMapSummary(map, StdPlanKind.weekly, template: template)),
+        if (start != null && span > 0) ...[
+          const SizedBox(height: 8),
+          ImdNote(capNote(StandardMealPlan.forSpan(template, start, span,
+              overrides: overrides, caps: OfficialCapCheck.capsFor(span)))),
+        ],
+        const SizedBox(height: 8),
+        const ImdNote(_reviewNote),
+        const SizedBox(height: 8),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: ImdButton.outline(
+            label: 'ربط المكوّنات بالأصناف…',
+            icon: 'link',
+            small: true,
+            onPressed: () async {
+              final m = await _relink(ctx, repo, items, map);
+              if (m != null && ctx.mounted) setS(() => map = m);
+            },
+          ),
+        ),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(
+        label: replace ? 'استبدال وتطبيق' : 'تطبيق القالب',
+        icon: 'zap',
+        kind: replace ? ImdBtnKind.danger : ImdBtnKind.primary,
+        onPressed: () => Navigator.of(ctx).pop(true),
+      ),
+    ],
+  );
+  if (ok != true) return null;
+  return ApplyTemplateRequest(template: template, replace: replace, map: map);
+}
+
+/// ما يعود من محرّر سطر الوجبة: درجته وبديله.
+class BomEdit {
+  const BomEdit({required this.isCritical, required this.substitute, required this.substituteQty});
+
+  final bool isCritical;
+  final Item? substitute;
+  final double substituteQty;
+}
+
+/// درجة سطرٍ قائم في الوجبة وبديله — `null` ⇒ أُلغي.
+Future<BomEdit?> showBomEditDialog(BuildContext context, {required MealPlanEntry entry, required List<Item> items}) async {
+  var critical = entry.isCritical;
+  var subId = entry.substituteItemId;
+  final subInitial = entry.substituteQtyPerPerson > 0 ? '${entry.substituteQtyPerPerson}' : '';
+  var subText = subInitial;
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'مكوّن الوجبة — ${entry.itemName}',
+    icon: 'edit',
+    maxWidth: 460,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => Column(mainAxisSize: MainAxisSize.min, children: [
+        ImdCheckbox(
+          value: critical,
+          label: 'أساسيٌّ حرج (نقصه بلا بديل يوقف صرف الوجبة)',
+          onChanged: (v) => setS(() => critical = v),
+        ),
+        const SizedBox(height: 10),
+        ImdLabeled(
+          'الصنف البديل',
+          ImdSelect<String>(
+            items: [('', '— بلا بديل —'), for (final i in items) if (i.id != entry.itemId) (i.id, '${i.code} · ${i.name}')],
+            value: subId,
+            onChanged: (v) => setS(() => subId = v ?? ''),
+          ),
+        ),
+        const SizedBox(height: 10),
+        ImdLabeled(
+          'كمية البديل للفرد (بوحدة أساسه)',
+          OwnedControllers(
+            initial: [subInitial],
+            builder: (_, cs) => ImdFld(
+              controller: cs[0],
+              number: true,
+              enabled: subId.isNotEmpty,
+              onChanged: (v) => subText = v,
+            ),
+          ),
+        ),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(label: 'حفظ', icon: 'check', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  final q = double.tryParse(subText.trim()) ?? 0;
+  if (ok != true) return null;
+  return BomEdit(
+    isCritical: critical,
+    substitute: items.where((i) => i.id == subId).firstOrNull,
+    substituteQty: q,
+  );
+}
+
+/// اسم الخطة المستنسخة وتاريخ بدايتها — `null` ⇒ أُلغي.
+Future<({String name, String start})?> askDuplicatePlan(BuildContext context, MealPlan p) async {
+  final initialName = '${p.name} — نسخة';
+  var name = initialName;
+  var start = MealPlanRules.ymd(DateTime.parse(p.endDate).add(const Duration(days: 1)));
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'استنساخ «${p.name}»',
+    icon: 'copy',
+    maxWidth: 420,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => Column(mainAxisSize: MainAxisSize.min, children: [
+        ImdLabeled(
+          'اسم الخطة الجديدة',
+          OwnedControllers(
+            initial: [initialName],
+            builder: (_, cs) => ImdFld(controller: cs[0], onChanged: (v) => name = v),
+          ),
+        ),
+        const SizedBox(height: 10),
+        ImdLabeled('تاريخ البداية الجديد', ImdDateField(value: start, onChanged: (v) => setS(() => start = v))),
+        const SizedBox(height: 10),
+        const ImdNote('تُزاح تواريخ الوجبات كلها بالفارق نفسه، فتبقى قائمة الطعام على ترتيبها.'),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(label: 'استنساخ', icon: 'copy', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  return ok == true ? (name: name, start: start) : null;
+}
+
+/// اليوم الهدف لنسخ وجبات يوم — `null` ⇒ أُلغي.
+Future<String?> askCopyDayTarget(BuildContext context, String from) async {
+  var to = from;
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'نسخ وجبات ${MealPlanRules.weekdayOf(from)}',
+    icon: 'copy',
+    maxWidth: 400,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => Column(mainAxisSize: MainAxisSize.min, children: [
+        ImdLabeled('إلى يوم', ImdDateField(value: to, onChanged: (v) => setS(() => to = v))),
+        const SizedBox(height: 10),
+        const ImdNote('وجبات اليوم الهدف تُستبدل بالكامل.'),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(label: 'نسخ', icon: 'copy', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  return ok == true ? to : null;
+}
+// ==================== END FILE: lib/features/daily/meal_plan_dialogs.dart ====================
+
+// ==================== FILE: lib/features/daily/meal_plan_print.dart ====================
+import 'package:flutter/material.dart';
+
+import '../../core/print/document_pdf.dart';
+import '../../core/print/print_format.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/meal_plan_repo.dart';
+import '../../data/repos/settings_repo.dart';
+import '../../domain/meal_plan.dart';
+import '../../domain/print_forms.dart';
+
+/// طباعة قائمة طعام الخطة: وجبة، أو يوم، أو أسبوع، أو الخطة كلها.
+///
+/// الكميات للفرد بوحدة السطر؛ وإن كُتب عدد أفراد طُبع عمودٌ بالإجمالي له (ما
+/// يحتاجه الطبّاخ لا ما يستحقه الفرد). الجدول لكل وجبةٍ قسمٌ بعنوان يومها.
+Future<void> printMealPlan(BuildContext context, AppDatabase db, MealPlanFull plan) async {
+  final entries = plan.domainEntries;
+  if (entries.isEmpty) {
+    showImdToast(context, '✖ لا وجبات في الخطة للطباعة', error: true);
+    return;
+  }
+  final req = await _askScope(context, plan);
+  if (req == null || !context.mounted) return;
+  final picked = req.scope.pick(entries, date: req.date, meal: req.meal);
+  if (picked.isEmpty) {
+    showImdToast(context, '✖ لا وجبات في النطاق المختار', error: true);
+    return;
+  }
+  final persons = req.headcount;
+  final byKey = <String, List<MealEntry>>{};
+  for (final e in picked) {
+    (byKey['${e.entryDate}|${e.mealType}'] ??= []).add(e);
+  }
+  String q(double v) => nf((v * 1000).round() / 1000);
+  final sections = [
+    for (final g in byKey.entries)
+      PrintSection(
+        title: '${MealPlanRules.weekdayOf(g.value.first.entryDate)} ${printDate(g.value.first.entryDate)} — '
+            '${MealType.label(g.value.first.mealType)}',
+        headers: [
+          'م',
+          'الصنف',
+          'الكمية للفرد',
+          'الوحدة',
+          if (persons > 0) 'الإجمالي لـ ${nf(persons)} فردًا',
+          'البديل',
+        ],
+        columnFlex: [1, 5, 2, 2, if (persons > 0) 3, 4],
+        rows: [
+          for (final (i, e) in g.value.indexed)
+            [
+              nf(i + 1),
+              e.itemName,
+              q(e.qtyPerPerson),
+              e.unitName,
+              if (persons > 0) q(e.qtyPerPerson * persons),
+              e.hasSubstitute ? '${e.substituteItemName} × ${q(e.substituteQtyPerPerson)} ${e.substituteUnitName}' : '—',
+            ],
+        ],
+      ),
+  ];
+  final layout = await SettingsRepo(db).printLayoutFor(PrintForms.mealPlan);
+  if (!context.mounted) return;
+  await DocumentPdf.printDoc(
+    doc: PrintDoc(
+      title: 'قائمة الطعام — ${plan.plan.name}',
+      sections: sections,
+      leftValues: {'date': isoDay(DateTime.now())},
+      fieldValues: {
+        'notes': '${req.scope.label}${persons > 0 ? ' — القوة ${nf(persons)}' : ''} — مدى الخطة '
+            '${printDate(plan.plan.startDate)} إلى ${printDate(plan.plan.endDate)}',
+      },
+    ),
+    layout: layout,
+  );
+}
+
+class _PrintReq {
+  const _PrintReq({required this.scope, required this.date, required this.meal, required this.headcount});
+
+  final MealPrintScope scope;
+  final String date;
+  final String meal;
+  final double headcount;
+}
+
+Future<_PrintReq?> _askScope(BuildContext context, MealPlanFull plan) async {
+  final today = MealPlanRules.ymd(DateTime.now());
+  var date = plan.span.contains(today) ? today : plan.plan.startDate;
+  var scope = MealPrintScope.day;
+  var meal = MealType.lunch;
+  final count = TextEditingController();
+  _PrintReq? out;
+  await showImdModal<void>(
+    context,
+    title: 'طباعة قائمة الطعام',
+    icon: 'printer',
+    maxWidth: 520,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        ImdLabeled(
+          'ما يُطبع',
+          ImdSelect<MealPrintScope>(
+            items: [for (final s in MealPrintScope.values) (s, s.label)],
+            value: scope,
+            onChanged: (v) => setS(() => scope = v ?? scope),
+          ),
+          size: 11,
+        ),
+        if (scope != MealPrintScope.plan) ...[
+          const SizedBox(height: 10),
+          ImdLabeled(
+            scope == MealPrintScope.week ? 'من تاريخ' : 'التاريخ',
+            ImdDateField(value: date, onChanged: (v) => setS(() => date = v)),
+            size: 11,
+          ),
+        ],
+        if (scope == MealPrintScope.meal) ...[
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'الوجبة',
+            ImdSelect<String>(
+              items: [for (final m in MealType.dispensable) (m, MealType.label(m))],
+              value: meal,
+              onChanged: (v) => setS(() => meal = v ?? meal),
+            ),
+            size: 11,
+          ),
+        ],
+        const SizedBox(height: 10),
+        ImdLabeled('عدد الأفراد (اختياري — لطباعة الإجمالي)', ImdFld(controller: count, number: true, hint: '0'), size: 11),
+        const SizedBox(height: 12),
+        Row(children: [
+          Expanded(child: ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop())),
+          const SizedBox(width: 10),
+          Expanded(
+            child: ImdButton(
+              label: 'طباعة',
+              icon: 'printer',
+              onPressed: () {
+                out = _PrintReq(
+                  scope: scope,
+                  date: date,
+                  meal: meal,
+                  headcount: double.tryParse(count.text.trim()) ?? 0,
+                );
+                Navigator.of(ctx).pop();
+              },
+            ),
+          ),
+        ]),
+      ]),
+    ),
+  );
+  return out;
+}
+// ==================== END FILE: lib/features/daily/meal_plan_print.dart ====================
+
+// ==================== FILE: lib/features/daily/meal_dishes_view.dart ====================
+import 'package:flutter/material.dart';
+
+import '../../core/ids.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/daily_repo.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../data/repos/meal_plan_repo.dart';
+import '../../domain/entitlement_groups.dart';
+import '../../domain/meal_dishes.dart';
+import '../../domain/meal_plan.dart';
+import '../../domain/supply_guide.dart';
+import 'owned_controllers.dart';
+
+/// «الأطباق الأساسية» في خطط الوجبات: مكتبة الأطباق، والقائمة الأسبوعية (طبق كل يومٍ
+/// ووجبة)، وتوزيع التوابع على الوجبات. والكميات كلها من الاستحقاق ([DishPlanEngine]).
+class MealDishesView extends StatefulWidget {
+  const MealDishesView({super.key, required this.db, required this.writable, this.actor = ''});
+
+  final AppDatabase db;
+  final bool writable;
+  final String actor;
+
+  @override
+  State<MealDishesView> createState() => _MealDishesViewState();
+}
+
+class _MealDishesViewState extends State<MealDishesView> {
+  late final MealPlanRepo _repo = MealPlanRepo(widget.db);
+
+  DishMenu _menu = DishMenu.empty;
+  List<DishRate> _rates = const [];
+  EntitlementGroups _groups = EntitlementGroups.none;
+  StandardMap _map = StandardMap.empty;
+  DishMealSet _set = DishMealSet.standard;
+  bool _loading = true;
+  bool _dirty = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final menu = await _repo.dishMenu();
+    final rates = await _repo.dishRates();
+    final groups = await DailyRepo(widget.db).entitlementGroups();
+    final map = await MealDispatchRepo(widget.db).standardMap();
+    if (!mounted) return;
+    setState(() {
+      _menu = menu;
+      _rates = rates;
+      _groups = groups;
+      _map = map;
+      _loading = false;
+      _dirty = false;
+    });
+  }
+
+  String _nameOf(String key) {
+    for (final r in _rates) {
+      if (r.key == key) return r.name;
+    }
+    return _groups.byKey(key)?.name ?? key;
+  }
+
+  void _change(DishMenu m) => setState(() {
+        _menu = m;
+        _dirty = true;
+      });
+
+  Future<void> _save() async {
+    await _repo.saveDishMenu(_menu, actor: widget.actor);
+    if (!mounted) return;
+    setState(() => _dirty = false);
+    showImdToast(context, '✔ حُفظت الأطباق والقائمة الأسبوعية');
+  }
+
+  Future<void> _suggest(DishMealSet set) async {
+    final s = DishPlanEngine.fromTemplate(set, _map, _groups, nameOfKey: _nameOf);
+    if (s.dishes.isEmpty) {
+      showImdToast(context, '✖ لا مكوّنات قياسية مربوطة بأصناف — اربطها من «نسب الاستحقاق» أولًا', error: true);
+      return;
+    }
+    final replace = _menu.dishes.isEmpty ||
+        await imdConfirm(context,
+            'تُضاف ${nf(s.dishes.length)} طبقًا من ${set.label} وتُملأ أيام ${set.label} في القائمة الأسبوعية بها. متابعة؟');
+    if (!replace || !mounted) return;
+    final ids = {for (final d in _menu.dishes) d.id};
+    _change(_menu.copyWith(
+      dishes: [..._menu.dishes, for (final d in s.dishes) if (!ids.contains(d.id)) d],
+      weekly: {..._menu.weekly, ...s.weekly},
+    ));
+  }
+
+  /// «معيار 4 — الدليل التمويني»: ستة أطباق، والقائمة الأسبوعية للوجبات الثلاث (السبت
+  /// إلى الجمعة)، وأوزان التوابع — على أصناف الجهة ومجموعاتها المحفوظة. أطباق الجهة
+  /// الأخرى وخانات رمضان تبقى. تُراجَع ثم تُحفظ.
+  Future<void> _applyGuide() async {
+    final items = await CatalogRepo(widget.db).items();
+    if (!mounted) return;
+    final plan = SupplyGuide.plan([
+      for (final i in items) GuideCatalogItem(id: i.id, code: i.code, name: i.name, baseUnit: i.baseUnit),
+    ]);
+    // المجموعات المحفوظة هي ما يُحتسب: طبقٌ يشير إلى مجموعة دليلٍ لم تُحفظ بعد يُنبَّه إليه.
+    final missingGroups = [
+      for (final g in plan.groups)
+        if (_groups.byKey(g.key) == null) g.name,
+    ];
+    final menu = plan.menu;
+    if (menu.dishes.isEmpty) {
+      showImdToast(context, '✖ لا صنف يطابق أطباق الدليل التمويني', error: true);
+      return;
+    }
+    final rated = {for (final r in _rates) r.key};
+    final unrated = {
+      for (final d in menu.dishes)
+        for (final k in d.components)
+          if (!rated.contains(k)) _groups.byKey(k)?.name ?? plan.entitlements[k]?.item.name ?? k,
+    };
+    if (!await imdConfirm(
+        context,
+        'تطبيق ${SupplyGuide.label} على الأطباق؟\n'
+        '• ${nf(menu.dishes.length)} أطباق: ${menu.dishes.map((d) => d.name).join('، ')}.\n'
+        '• القائمة الأسبوعية للإفطار والغداء والعشاء من السبت إلى الجمعة (تُستبدل خاناتها؛ رمضان يبقى).\n'
+        '• أوزان ${nf(menu.baseWeights.length)} من التوابع على الوجبات.'
+        '${missingGroups.isEmpty ? '' : '\n⚠ مجموعاتٌ لم تُحفظ بعد: ${missingGroups.join('، ')} — ادمج «معيار 4» في نسب الاستحقاق أولًا.'}'
+        '${unrated.isEmpty ? '' : '\n⚠ مكوّناتٌ بلا مقرر محفوظ (لا يُولَّد لها سطر): ${unrated.take(8).join('، ')}.'}')) {
+      return;
+    }
+    if (!mounted) return;
+    _change(SupplyGuide.mergeMenu(_menu, menu));
+    setState(() => _set = DishMealSet.standard);
+    showImdToast(context, '✔ طُبِّق الدليل التمويني على الأطباق — راجعها ثم احفظ');
+  }
+
+  // ───────────────────────── الأطباق
+
+  Future<void> _editDish([MealDish? d]) async {
+    final out = await showDishEditor(context, dish: d, rates: _rates);
+    if (out == null || !mounted) return;
+    final list = [
+      for (final x in _menu.dishes)
+        if (x.id != out.id) x,
+      out,
+    ];
+    _change(_menu.copyWith(dishes: list));
+  }
+
+  Future<void> _deleteDish(MealDish d) async {
+    final used = _menu.weekly.values.where((v) => v.contains(d.id)).length;
+    if (!await imdConfirm(
+        context, 'حذف الطبق «${d.name}»؟${used > 0 ? '\nيُرفع من ${nf(used)} خانة في القائمة الأسبوعية.' : ''}',
+        ok: 'حذف', danger: true)) {
+      return;
+    }
+    _change(_menu.copyWith(
+      dishes: [for (final x in _menu.dishes) if (x.id != d.id) x],
+      weekly: {
+        for (final e in _menu.weekly.entries)
+          if (e.value.where((id) => id != d.id).isNotEmpty) e.key: [for (final id in e.value) if (id != d.id) id],
+      },
+    ));
+  }
+
+  // ───────────────────────── القائمة الأسبوعية
+
+  Future<void> _editCell(int idx, String meal) async {
+    final key = DishMenu.slot(idx, meal);
+    final picked = await pickDishes(context,
+        title: '${StandardRations.weeklyDayNames[idx]} — ${MealType.label(meal)}',
+        dishes: [for (final d in _menu.dishes) if (d.fits(meal)) d],
+        selected: _menu.weekly[key] ?? const []);
+    if (picked == null || !mounted) return;
+    final weekly = {..._menu.weekly};
+    if (picked.isEmpty) {
+      weekly.remove(key);
+    } else {
+      weekly[key] = picked;
+    }
+    _change(_menu.copyWith(weekly: weekly));
+  }
+
+  // ───────────────────────── التوابع
+
+  Future<void> _editWeights(DishRate r) async {
+    final current = _menu.baseWeights[r.key] ?? DishPlanEngine.defaultWeights(r.key, _set, _map, _groups);
+    final out = await showWeightsEditor(context, rate: r, set: _set, current: current);
+    if (out == null || !mounted) return;
+    final all = {..._menu.baseWeights};
+    if (out.isEmpty) {
+      all.remove(r.key);
+    } else {
+      all[r.key] = out;
+    }
+    _change(_menu.copyWith(baseWeights: all));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const ImdLd('⏳ جارٍ تحميل الأطباق…');
+    final w = widget.writable;
+    final comps = _menu.componentKeys;
+    final base = [for (final r in _rates) if (!comps.contains(r.key)) r];
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdICard(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const ImdNote('حدِّد **الطبق الأساسي** لكل يومٍ ووجبة، والنظام يحسب مكوّناتها من الاستحقاق: مستحق مكوّن '
+              'الطبق على مدى الخطة يُقسَم على مرات تقديمه، و**التوابع** (كل ما له مقرر وليس في طبق: الخبز والشاي '
+              'والسكر والزيت والبهارات…) مقررها اليومي موزَّعٌ على الوجبات. والمجموعة تُوزَّع على أصنافها بنسبها.'),
+          const SizedBox(height: 8),
+          ImdNote(_rates.isEmpty
+              ? 'لا مقررات فعّالة بعد — اضبط «مقررات الأصناف» أو «مجموعات الاستحقاق» في نسب الاستحقاق؛ منها تُحسب الكميات.'
+              : 'المقررات الفعّالة: ${nf(_rates.length)} (أصنافٌ ومجموعات) — مكوّنات أطباق: ${nf(_rates.where((r) => comps.contains(r.key)).length)}، توابع: ${nf(base.length)}.'),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            if (w) ...[
+              ImdButton(
+                label: _dirty ? 'حفظ التعديلات' : 'حفظ',
+                icon: 'save',
+                small: true,
+                onPressed: _dirty ? _save : null,
+              ),
+              ImdButton.outline(label: 'طبق جديد', icon: 'plus-square', small: true, onPressed: () => _editDish()),
+              ImdButton.outline(
+                label: 'اقتراح من القالب القياسي',
+                icon: 'zap',
+                small: true,
+                onPressed: () => _suggest(DishMealSet.standard),
+              ),
+              ImdButton.outline(
+                label: 'اقتراح من قالب رمضان',
+                icon: 'zap',
+                small: true,
+                onPressed: () => _suggest(DishMealSet.ramadan),
+              ),
+              ImdButton.outline(
+                label: 'تطبيق الدليل التمويني (معيار 4)',
+                icon: 'zap',
+                small: true,
+                onPressed: _applyGuide,
+              ),
+            ],
+            ImdButton.outline(label: 'تحديث', icon: 'refresh', small: true, onPressed: _load),
+          ]),
+        ]),
+      ),
+      ImdPanel(
+        title: 'الأطباق الأساسية (${nf(_menu.dishes.length)})',
+        icon: 'utensils',
+        child: ImdTable(
+          empty: 'لا أطباق بعد — «طبق جديد» أو «اقتراح من القالب القياسي»',
+          columns: [
+            const ImdCol('الطبق'),
+            const ImdCol('الوجبات'),
+            const ImdCol('المكوّنات'),
+            if (w) const ImdCol('', center: true),
+          ],
+          pageSize: 50,
+          rows: [
+            for (final d in _menu.dishes)
+              [
+                Text(d.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                Text(d.meals.isEmpty ? 'كل الوجبات' : d.meals.map(MealType.label).join('، ')),
+                Text(d.components.map(_nameOf).join('، ')),
+                if (w)
+                  Row(mainAxisSize: MainAxisSize.min, children: [
+                    ImdIconButton(icon: 'edit', tooltip: 'تعديل الطبق', onPressed: () => _editDish(d)),
+                    if (Perm.of(context).canDelete('mealPlans'))
+                      ImdIconButton(icon: 'trash', tooltip: 'حذف الطبق', onPressed: () => _deleteDish(d)),
+                  ]),
+              ],
+          ],
+        ),
+      ),
+      ImdPanel(
+        title: 'القائمة الأسبوعية',
+        icon: 'calendar',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdSegmented<DishMealSet>(
+            tabs: [for (final s in DishMealSet.values) ImdTab(s, s.label)],
+            value: _set,
+            onChanged: (v) => setState(() => _set = v),
+          ),
+          const SizedBox(height: 8),
+          ImdTable(
+            columns: [
+              const ImdCol('اليوم'),
+              for (final m in _set.meals) ImdCol(MealType.label(m)),
+            ],
+            rows: [
+              for (var idx = 0; idx < 7; idx++)
+                [
+                  Text(StandardRations.weeklyDayNames[idx], style: const TextStyle(fontWeight: FontWeight.w600)),
+                  for (final m in _set.meals) _cell(idx, m, w),
+                ],
+            ],
+          ),
+        ]),
+      ),
+      ImdPanel(
+        title: 'التوابع وتوزيعها على الوجبات (${nf(base.length)})',
+        icon: 'scale',
+        child: ImdTable(
+          empty: 'لا توابع — كل المقررات مكوّناتٌ في أطباق',
+          columns: [
+            const ImdCol('الصنف / المجموعة'),
+            const ImdCol('المقرر الشهري للفرد', numeric: true),
+            const ImdCol('التوزيع على الوجبات'),
+            if (w) const ImdCol('', center: true),
+          ],
+          pageSize: 50,
+          rows: [
+            for (final r in base)
+              [
+                Text(r.name),
+                Text('${nf(r.monthly)} ${r.unit}'),
+                Text(_weightsText(r)),
+                if (w) ImdIconButton(icon: 'sliders', tooltip: 'توزيع الوجبات', onPressed: () => _editWeights(r)),
+              ],
+          ],
+        ),
+      ),
+    ]);
+  }
+
+  String _weightsText(DishRate r) {
+    final custom = _menu.baseWeights[r.key];
+    final w = custom ?? DishPlanEngine.defaultWeights(r.key, _set, _map, _groups);
+    final used = {for (final e in w.entries) if (_set.meals.contains(e.key)) e.key: e.value};
+    final sum = used.values.fold<double>(0, (a, b) => a + b);
+    if (sum <= 0) return '— لا يُصرف في ${_set.label}';
+    return '${[for (final e in used.entries) '${MealType.label(e.key)} ${nf((e.value / sum * 1000).round() / 10)}٪'].join('، ')}'
+        '${custom == null ? ' (تلقائي)' : ''}';
+  }
+
+  Widget _cell(int idx, String meal, bool w) {
+    final ids = _menu.weekly[DishMenu.slot(idx, meal)] ?? const [];
+    final names = [for (final id in ids) _menu.dish(id)?.name ?? id];
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      Flexible(
+        child: Text(names.isEmpty ? '—' : names.join(' + '),
+            style: TextStyle(color: names.isEmpty ? context.imd.faint : context.imd.text)),
+      ),
+      if (w) ImdIconButton(icon: 'edit', tooltip: 'اختيار الطبق', onPressed: () => _editCell(idx, meal)),
+    ]);
+  }
+}
+
+/// محرّر طبق: اسمه ووجباته ومكوّناته (من المقررات الفعّالة). `null` ⇒ أُلغي.
+Future<MealDish?> showDishEditor(BuildContext context, {MealDish? dish, required List<DishRate> rates}) async {
+  var name = dish?.name ?? '';
+  final meals = {...?dish?.meals};
+  final comps = {...?dish?.components};
+  var q = '';
+  final ok = await showImdModal<bool>(
+    context,
+    title: dish == null ? 'طبق جديد' : 'تعديل الطبق «${dish.name}»',
+    icon: 'utensils',
+    maxWidth: 640,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, set) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        ImdLabeled(
+          'اسم الطبق',
+          OwnedControllers(
+            initial: [name],
+            builder: (_, cs) => ImdFld(controller: cs[0], hint: 'مثال: جبن وحلاوة', onChanged: (v) => name = v.trim()),
+          ),
+        ),
+        const SizedBox(height: 10),
+        ImdLabeled(
+          'يصلح لوجبات (بلا اختيار ⇒ كلها)',
+          Wrap(spacing: 14, runSpacing: 4, children: [
+            for (final m in MealType.all)
+              ImdCheckbox(
+                value: meals.contains(m),
+                label: MealType.label(m),
+                onChanged: (v) => set(() => v ? meals.add(m) : meals.remove(m)),
+              ),
+          ]),
+        ),
+        const SizedBox(height: 10),
+        ImdLabeled(
+          'المكوّنات (${nf(comps.length)}) — من المقررات الفعّالة: صنفٌ أو مجموعة استحقاق',
+          OwnedControllers(
+            initial: const [''],
+            builder: (_, cs) => ImdFld(controller: cs[0], hint: 'بحث…', onChanged: (v) => set(() => q = v.trim())),
+          ),
+        ),
+        const SizedBox(height: 6),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 300),
+          child: SingleChildScrollView(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              if (rates.isEmpty) const ImdNote('لا مقررات فعّالة — اضبط نسب الاستحقاق أو مجموعاتها أولًا.'),
+              for (final r in rates)
+                if (q.isEmpty || r.name.contains(q))
+                  ImdCheckbox(
+                    value: comps.contains(r.key),
+                    label: '${EntitlementGroups.isGroupKey(r.key) ? 'مجموعة: ' : ''}${r.name} — ${nf(r.monthly)} ${r.unit} شهريًّا',
+                    onChanged: (v) => set(() => v ? comps.add(r.key) : comps.remove(r.key)),
+                  ),
+            ]),
+          ),
+        ),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(label: 'تم', icon: 'check', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  if (ok != true || !context.mounted) return null;
+  if (name.isEmpty || comps.isEmpty) {
+    showImdToast(context, '✖ اكتب اسم الطبق واختر مكوّنًا واحدًا على الأقل', error: true);
+    return null;
+  }
+  return MealDish(
+    id: dish?.id ?? Ids.next('dish'),
+    name: name,
+    meals: [for (final m in MealType.all) if (meals.contains(m)) m],
+    components: [for (final r in rates) if (comps.contains(r.key)) r.key],
+  );
+}
+
+/// اختيار أطباق خانة (يومٍ ووجبة). `null` ⇒ أُلغي، وقائمةٌ فارغة ⇒ بلا طبق.
+Future<List<String>?> pickDishes(
+  BuildContext context, {
+  required String title,
+  required List<MealDish> dishes,
+  required List<String> selected,
+}) async {
+  final picked = {...selected};
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'الطبق الأساسي — $title',
+    icon: 'utensils',
+    maxWidth: 520,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, set) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        if (dishes.isEmpty)
+          const ImdNote('لا أطباق تصلح لهذه الوجبة — عرّفها في تبويب «الأطباق الأساسية».')
+        else
+          for (final d in dishes)
+            ImdCheckbox(
+              value: picked.contains(d.id),
+              label: d.name,
+              onChanged: (v) => set(() => v ? picked.add(d.id) : picked.remove(d.id)),
+            ),
+        const SizedBox(height: 8),
+        const ImdNote('أكثر من طبق في الوجبة جائز (جبن + حلاوة). وبلا طبق تبقى الوجبة بتوابعها وحدها.'),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(label: 'تم', icon: 'check', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  if (ok != true) return null;
+  return [for (final d in dishes) if (picked.contains(d.id)) d.id];
+}
+
+/// أوزان تابعٍ على وجبات المجموعة. `null` ⇒ أُلغي، وفارغة ⇒ العودة إلى التلقائي.
+Future<Map<String, double>?> showWeightsEditor(
+  BuildContext context, {
+  required DishRate rate,
+  required DishMealSet set,
+  required Map<String, double> current,
+}) async {
+  final values = {for (final m in set.meals) m: '${current[m] ?? 0}'};
+  var reset = false;
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'توزيع «${rate.name}» على وجبات ${set.label}',
+    icon: 'sliders',
+    maxWidth: 520,
+    builder: (ctx) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+      const ImdNote('أوزانٌ نسبية: ١ و١ = مناصفة، و٠ = لا يُصرف في الوجبة. المقرر اليومي يُقسم بها.'),
+      const SizedBox(height: 8),
+      OwnedControllers(
+        initial: [for (final m in set.meals) values[m]!],
+        builder: (_, cs) => ImdF2(children: [
+          for (final (i, m) in set.meals.indexed)
+            ImdLabeled(MealType.label(m), ImdFld(controller: cs[i], number: true, onChanged: (v) => values[m] = v)),
+        ]),
+      ),
+    ]),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton.outline(
+        label: 'التلقائي',
+        onPressed: () {
+          reset = true;
+          Navigator.of(ctx).pop(true);
+        },
+      ),
+      ImdButton(label: 'تم', icon: 'check', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  if (ok != true) return null;
+  if (reset) return const {};
+  return {
+    for (final e in values.entries)
+      if ((double.tryParse(e.value.trim()) ?? 0) > 0) e.key: double.parse(e.value.trim()),
+  };
+}
+
+/// طلب خطةٍ من قائمة الأطباق.
+class DishPlanRequest {
+  const DishPlanRequest({
+    required this.name,
+    required this.start,
+    required this.days,
+    required this.set,
+    this.facilityId = '',
+    this.warehouse = '',
+  });
+
+  final String name;
+  final String start;
+  final int days;
+  final DishMealSet set;
+  final String facilityId;
+  final String warehouse;
+}
+
+/// نافذة «خطة من قائمة الأطباق». `null` ⇒ أُلغي.
+Future<DishPlanRequest?> showDishPlanDialog(
+  BuildContext context, {
+  required List<Facility> facilities,
+  required List<Warehouse> warehouses,
+}) async {
+  final perm = Perm.of(context);
+  var kind = StdPlanKind.monthly;
+  var set = DishMealSet.standard;
+  var start = MealPlanRules.ymd(DateTime.now());
+  var facilityId = '';
+  var warehouse = '';
+  var typed = '';
+  final ok = await showImdModal<bool>(
+    context,
+    title: 'خطة من قائمة الأطباق',
+    icon: 'utensils',
+    maxWidth: 620,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        ImdF2(children: [
+          ImdLabeled(
+            'الوجبات',
+            ImdSelect<DishMealSet>(
+              items: [for (final s in DishMealSet.values) (s, s.label)],
+              value: set,
+              onChanged: (v) => setS(() => set = v ?? set),
+            ),
+          ),
+          ImdLabeled(
+            'المدة',
+            ImdSelect<StdPlanKind>(
+              items: [for (final k in StdPlanKind.values) (k, k.label)],
+              value: kind,
+              onChanged: (v) => setS(() => kind = v ?? kind),
+            ),
+          ),
+          ImdLabeled('تاريخ البداية', ImdDateField(value: start, onChanged: (v) => setS(() => start = v))),
+          ImdLabeled(
+            'المطبخ / الفرن',
+            ImdSelect<String>(
+              items: [('', '— الوحدة كلها —'), for (final f in facilities) (f.id, f.name)],
+              value: facilityId,
+              onChanged: (v) => setS(() => facilityId = v ?? ''),
+            ),
+          ),
+          ImdLabeled(
+            'المستودع المصروف منه',
+            ImdSelect<String>(
+              items: [
+                ('', '— بلا تحديد —'),
+                for (final w in warehouses)
+                  if (perm.canWh(w.name)) (w.name, w.name),
+              ],
+              value: warehouse,
+              onChanged: (v) => setS(() => warehouse = v ?? ''),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 10),
+        ImdLabeled(
+          'اسم الخطة (فارغ = اسمٌ تلقائي)',
+          OwnedControllers(
+            initial: const [''],
+            builder: (_, cs) => ImdFld(controller: cs[0], onChanged: (v) => typed = v.trim()),
+          ),
+        ),
+        const SizedBox(height: 10),
+        const ImdNote('كل يومٍ أطباقُ يومه من القائمة الأسبوعية، والكميات من الاستحقاق: مستحق المدة لكل مكوّن طبقٍ '
+            'مقسومًا على مرات تقديمه، والتوابع بمقررها اليومي. وتغيير طبق أي يوم بعدها يعيد الحساب.'),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(label: 'توليد الخطة', icon: 'zap', onPressed: () => Navigator.of(ctx).pop(true)),
+    ],
+  );
+  if (ok != true) return null;
+  return DishPlanRequest(
+    name: typed.isEmpty ? 'قائمة الأطباق — ${set.label} — ${kind.label} — $start' : typed,
+    start: start,
+    days: kind.days,
+    set: set,
+    facilityId: facilityId,
+    warehouse: warehouse,
+  );
+}
+// ==================== END FILE: lib/features/daily/meal_dishes_view.dart ====================

@@ -1,0 +1,746 @@
+// المرحلة 15 — خطة الوجبات — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 3
+// فهرس الملفات:
+//   - test/meal_plan_test.dart (349 سطر)
+//   - test/meal_dishes_test.dart (250 سطر)
+//   - test/meal_templates_test.dart (134 سطر)
+
+
+// ==================== FILE: test/meal_plan_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/meal_plan_repo.dart';
+import 'package:imdad/data/sync/sync_marks.dart';
+import 'package:imdad/domain/meal_plan.dart';
+
+/// خطط الوجبات: المدى، والاحتياج من القوة اليومية، والمقارنة.
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+
+  setUp(() => db = AppDatabase.forTesting(NativeDatabase.memory()));
+  tearDown(() => db.close());
+
+  group('مدى الخطة', () {
+    test('الأسبوعية سبعة أيام لا ثمانية', () {
+      final span = MealPlanRules.spanOf(MealPlanType.weekly, '2026-03-01');
+      expect(span.end, '2026-03-07');
+      expect(span.days, 7);
+    });
+
+    test('نصف الشهرية أربعة عشر يومًا', () {
+      expect(MealPlanRules.spanOf(MealPlanType.biweekly, '2026-03-01').days, 14);
+    });
+
+    test('الشهرية تنتهي بآخر الشهر لا بعد ثلاثين يومًا', () {
+      // فبراير ٢٠٢٦ ثمانية وعشرون يومًا: حساب «+٣٠ يومًا» يمتد إلى مارس
+      // فيتداخل مع خطته.
+      final span = MealPlanRules.spanOf(MealPlanType.monthly, '2026-02-01');
+      expect(span.end, '2026-02-28');
+      expect(span.days, 28);
+    });
+
+    test('المدى المقلوب مرفوض', () {
+      expect(MealPlanRules.validateSpan(const DateSpan('2026-03-10', '2026-03-01')), isNotNull);
+      expect(MealPlanRules.validateSpan(const DateSpan('2026-03-01', '2026-03-07')), isNull);
+    });
+
+    test('التقاطع يُكشف في الطرفين', () {
+      const a = DateSpan('2026-03-01', '2026-03-07');
+      expect(a.overlaps(const DateSpan('2026-03-07', '2026-03-14')), isTrue);
+      expect(a.overlaps(const DateSpan('2026-03-08', '2026-03-14')), isFalse);
+    });
+  });
+
+  group('حساب الاحتياج', () {
+    test('يُضرب في قوة كل يوم لا في متوسط الفترة', () {
+      // يومان بقوة مختلفة: ١٠٠ ثم ٢٠٠، والكمية ٠٫٥ للفرد.
+      // الصواب ٥٠+١٠٠ = ١٥٠. والمتوسط (١٥٠×٠٫٥×٢) يعطي ١٥٠ أيضًا هنا،
+      // فيُميَّز بيوم بلا وجبة: الخطة تذكر اليوم الأول وحده.
+      final entries = [
+        const MealEntry(
+          entryDate: '2026-03-01',
+          mealType: MealType.lunch,
+          itemId: 'i1',
+          qtyPerPerson: 0.5,
+        ),
+      ];
+      final needs = MealPlanCalc.requirements(
+        entries: entries,
+        personsByDay: {'2026-03-01': 100, '2026-03-02': 200},
+      );
+      expect(needs.single.baseQty, 50,
+          reason: 'حُسبت قوة يوم لا وجبة فيه');
+    });
+
+    test('يوم بلا تفريدة يُحسب صفرًا لا يُقدَّر', () {
+      final needs = MealPlanCalc.requirements(
+        entries: [
+          const MealEntry(
+            entryDate: '2026-03-02',
+            mealType: MealType.lunch,
+            itemId: 'i1',
+            qtyPerPerson: 2,
+          ),
+        ],
+        personsByDay: const {'2026-03-01': 100},
+      );
+      expect(needs.single.baseQty, 0, reason: 'قُدِّرت قوة يوم غير مسجّل');
+    });
+
+    test('المعامل يحوّل إلى وحدة الأساس', () {
+      final needs = MealPlanCalc.requirements(
+        entries: [
+          const MealEntry(
+            entryDate: '2026-03-01',
+            mealType: MealType.lunch,
+            itemId: 'i1',
+            qtyPerPerson: 2,
+            factor: 40, // كيسان × ٤٠ كجم
+          ),
+        ],
+        personsByDay: const {'2026-03-01': 10},
+      );
+      expect(needs.single.baseQty, 800);
+    });
+
+    test('الأصناف تُجمَّع عبر الوجبات والأيام', () {
+      final needs = MealPlanCalc.requirements(
+        entries: [
+          const MealEntry(
+            entryDate: '2026-03-01',
+            mealType: MealType.breakfast,
+            itemId: 'i1',
+            qtyPerPerson: 1,
+          ),
+          const MealEntry(
+            entryDate: '2026-03-01',
+            mealType: MealType.dinner,
+            itemId: 'i1',
+            qtyPerPerson: 2,
+          ),
+          const MealEntry(
+            entryDate: '2026-03-02',
+            mealType: MealType.lunch,
+            itemId: 'i1',
+            qtyPerPerson: 1,
+          ),
+        ],
+        personsByDay: const {'2026-03-01': 10, '2026-03-02': 10},
+      );
+      expect(needs.single.baseQty, 40);
+      expect(needs.single.days, 2, reason: 'أيام الظهور لا عدد السطور');
+    });
+  });
+
+  group('مقارنة خطتين', () {
+    test('تقيس الكمية للفرد لا الإجمالي', () {
+      final diffs = MealPlanCalc.compare(
+        a: [
+          const MealEntry(
+            entryDate: '2026-03-01',
+            mealType: MealType.lunch,
+            itemId: 'رز',
+            qtyPerPerson: 0.2,
+            itemName: 'رز',
+          ),
+        ],
+        b: [
+          const MealEntry(
+            entryDate: '2026-04-01',
+            mealType: MealType.lunch,
+            itemId: 'رز',
+            qtyPerPerson: 0.3,
+            itemName: 'رز',
+          ),
+        ],
+      );
+      final rice = diffs.firstWhere((d) => d.itemId == 'رز');
+      expect(rice.delta, closeTo(0.1, 0.0001));
+      expect(rice.pct, closeTo(50, 0.01));
+    });
+
+    test('الصنف الجديد والصنف المُسقَط يُميَّزان', () {
+      final diffs = MealPlanCalc.compare(
+        a: [
+          const MealEntry(
+            entryDate: '2026-03-01',
+            mealType: MealType.lunch,
+            itemId: 'old',
+            qtyPerPerson: 1,
+          ),
+        ],
+        b: [
+          const MealEntry(
+            entryDate: '2026-03-01',
+            mealType: MealType.lunch,
+            itemId: 'new',
+            qtyPerPerson: 1,
+          ),
+        ],
+      );
+      expect(diffs.firstWhere((d) => d.itemId == 'old').onlyInA, isTrue);
+      expect(diffs.firstWhere((d) => d.itemId == 'new').onlyInB, isTrue);
+    });
+  });
+
+  group('دورة الخطة', () {
+    Future<String> plan({String start = '2026-03-01'}) async {
+      final res = await MealPlanRepo(db).savePlan(
+        name: 'خطة الأسبوع',
+        planType: MealPlanType.weekly,
+        span: MealPlanRules.spanOf(MealPlanType.weekly, start),
+      );
+      expect(res.ok, isTrue, reason: res.error);
+      return res.planId;
+    }
+
+    Future<void> addLunch(String id, String date) async {
+      final res = await MealPlanRepo(db).addEntry(
+        planId: id,
+        entryDate: date,
+        mealType: MealType.lunch,
+        itemId: 'i1',
+        itemCode: 'X1',
+        itemName: 'رز',
+        unitName: 'كجم',
+        factor: 1,
+        qtyPerPerson: 0.25,
+      );
+      expect(res.ok, isTrue, reason: res.error);
+    }
+
+    test('لا تُنشَّط خطة بلا وجبات', () async {
+      final id = await plan();
+      final res = await MealPlanRepo(db).activate(id);
+      expect(res.ok, isFalse);
+      expect(res.error, contains('بلا وجبات'));
+    });
+
+    test('لا خطتان نشطتان على المدى نفسه', () async {
+      final repo = MealPlanRepo(db);
+      final a = await plan();
+      await addLunch(a, '2026-03-01');
+      expect((await repo.activate(a)).ok, isTrue);
+
+      final b = await plan(start: '2026-03-04');
+      await addLunch(b, '2026-03-04');
+      final res = await repo.activate(b);
+      expect(res.ok, isFalse, reason: 'نُشّطت خطتان تتقاطعان على المطبخ نفسه');
+    });
+
+    test('مدخل خارج المدى مرفوض', () async {
+      final id = await plan();
+      final res = await MealPlanRepo(db).addEntry(
+        planId: id,
+        entryDate: '2026-04-01',
+        mealType: MealType.lunch,
+        itemId: 'i1',
+        itemCode: '',
+        itemName: 'رز',
+        unitName: 'كجم',
+        factor: 1,
+        qtyPerPerson: 1,
+      );
+      expect(res.ok, isFalse);
+      expect(res.error, contains('خارج مدى'));
+    });
+
+    test('الصنف نفسه في الوجبة نفسها يُجمَّع لا يُكرَّر', () async {
+      final repo = MealPlanRepo(db);
+      final id = await plan();
+      await addLunch(id, '2026-03-01');
+      await addLunch(id, '2026-03-01');
+      final full = await repo.byId(id);
+      expect(full!.entries, hasLength(1));
+      expect(full.entries.single.qtyPerPerson, 0.5);
+    });
+
+    test('تضييق المدى يحذف المدخلات التي خرجت منه', () async {
+      final repo = MealPlanRepo(db);
+      final id = await plan();
+      await addLunch(id, '2026-03-06');
+      expect((await repo.byId(id))!.entries, hasLength(1));
+
+      await repo.savePlan(
+        id: id,
+        name: 'خطة الأسبوع',
+        planType: MealPlanType.custom,
+        span: const DateSpan('2026-03-01', '2026-03-03'),
+      );
+      expect((await repo.byId(id))!.entries, isEmpty,
+          reason: 'بقي مدخل في يوم لا تعرضه الشاشة');
+    });
+
+    test('الاستنساخ يزيح التواريخ ويبقي الترتيب', () async {
+      final repo = MealPlanRepo(db);
+      final id = await plan();
+      await addLunch(id, '2026-03-01');
+      await addLunch(id, '2026-03-03');
+
+      final copy = await repo.duplicate(
+        sourceId: id,
+        newName: 'نسخة',
+        newStart: '2026-03-08',
+      );
+      expect(copy.ok, isTrue, reason: copy.error);
+      final full = await repo.byId(copy.planId);
+      expect(full!.plan.startDate, '2026-03-08');
+      expect(full.entries.map((e) => e.entryDate), containsAll(['2026-03-08', '2026-03-10']));
+    });
+
+    test('لا تُحذف خطة نشطة', () async {
+      final repo = MealPlanRepo(db);
+      final id = await plan();
+      await addLunch(id, '2026-03-01');
+      await repo.activate(id);
+      expect((await repo.delete(id)).ok, isFalse);
+      await repo.archive(id);
+      expect((await repo.delete(id)).ok, isTrue);
+    });
+  });
+
+  group('القوة اليومية من التفريدة', () {
+    test('سطور المعسكر لا تُجمع مع تفصيل وحداته', () async {
+      // لو جُمع الاثنان لتضاعف العدد ولتضاعف الاحتياج معه.
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+            id: 's1',
+            unitId: 'u1',
+            strengthDate: '2026-03-01',
+            total: const Value(60),
+            mode: const Value('detail'),
+          ));
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+            id: 's2',
+            unitId: 'u2',
+            strengthDate: '2026-03-01',
+            total: const Value(40),
+            mode: const Value('detail'),
+          ));
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+            id: 's3',
+            unitId: 'camp',
+            strengthDate: '2026-03-01',
+            total: const Value(100),
+            mode: const Value('camp'),
+          ));
+
+      final persons = await MealPlanRepo(db)
+          .personsByDay(const DateSpan('2026-03-01', '2026-03-01'));
+      expect(persons['2026-03-01'], 100, reason: 'جُمع المعسكر مع تفصيله');
+    });
+
+    test('تفريدة بوضع المعسكر وحدها تُقرأ ولا تُهمَل', () async {
+      await db.into(db.strengths).insert(StrengthsCompanion.insert(
+            id: 's1',
+            unitId: 'camp',
+            strengthDate: '2026-03-01',
+            total: const Value(80),
+            mode: const Value('camp'),
+          ));
+      final persons = await MealPlanRepo(db)
+          .personsByDay(const DateSpan('2026-03-01', '2026-03-01'));
+      expect(persons['2026-03-01'], 80);
+    });
+  });
+
+  group('المزامنة', () {
+    test('جدولا الخطة مسجّلان', () {
+      expect(SyncMarks.entities.containsKey('meal_plans'), isTrue);
+      expect(SyncMarks.entities.containsKey('meal_plan_entries'), isTrue);
+    });
+  });
+}
+// ==================== END FILE: test/meal_plan_test.dart ====================
+
+// ==================== FILE: test/meal_dishes_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/meal_plan_repo.dart';
+import 'package:imdad/data/repos/settings_repo.dart';
+import 'package:imdad/domain/entitlement_groups.dart';
+import 'package:imdad/domain/entitlement_source.dart';
+import 'package:imdad/domain/meal_dishes.dart';
+import 'package:imdad/domain/meal_plan.dart';
+
+/// الطبق الأساسي لكل يومٍ ووجبة، والكميات من الاستحقاق (قرار المالك 2026-10-25).
+void main() {
+  StdCatalogItem? item(String id) => StdCatalogItem(id: id, code: id, name: 'صنف $id', baseUnit: 'وحدة');
+  const b = StandardRations.breakfast, l = StandardRations.lunch, d = StandardRations.dinner;
+  final dates = [for (var i = 1; i <= 30; i++) '2026-11-${i.toString().padLeft(2, '0')}'];
+
+  double sumOf(DishPlanResult r, String itemId) =>
+      r.entries.where((e) => e.entry.itemId == itemId).fold<double>(0, (s, e) => s + e.entry.qtyPerPerson);
+
+  group('محرّك الأطباق', () {
+    const menu = DishMenu(dishes: [
+      MealDish(id: 'cream', name: 'قشطة', meals: [b], components: ['cream']),
+      MealDish(id: 'ch', name: 'جبن وحلاوة', components: ['cheese', 'halawa']),
+    ]);
+
+    test('مكوّن الطبق: مستحق المدة مقسومًا على مرات تقديمه — والمجموع = الاستحقاق', () {
+      final slots = {
+        for (final day in dates.take(5)) DishPlanEngine.slotKey(day, b): ['cream'],
+      };
+      final r = DishPlanEngine.build(
+        dates: dates,
+        set: DishMealSet.standard,
+        slots: slots,
+        menu: menu,
+        rates: const [DishRate(key: 'cream', name: 'قشطة', monthly: 10)],
+        groups: EntitlementGroups.none,
+        map: StandardMap.empty,
+        itemOf: item,
+      );
+      final cream = r.entries.where((e) => e.entry.itemId == 'cream').toList();
+      expect(cream, hasLength(5));
+      expect(cream.every((e) => e.entry.qtyPerPerson == 2 && e.entry.mealType == b), isTrue);
+      expect(sumOf(r, 'cream'), 10);
+    });
+
+    test('مكوّن طبقٍ له مقرر ولم يُقدَّم يُذكر، ومكوّنٌ بلا مقرر لا يُولَّد', () {
+      final r = DishPlanEngine.build(
+        dates: dates,
+        set: DishMealSet.standard,
+        slots: {DishPlanEngine.slotKey(dates.first, d): ['ch']},
+        menu: menu,
+        rates: const [DishRate(key: 'cream', name: 'قشطة', monthly: 10), DishRate(key: 'cheese', name: 'جبن', monthly: 600)],
+        groups: EntitlementGroups.none,
+        map: StandardMap.empty,
+        itemOf: item,
+      );
+      expect(r.unserved, ['قشطة']);
+      expect(sumOf(r, 'cheese'), 600, reason: 'كل الجبن في العشاء الوحيد');
+      expect(r.notes.single, contains('بلا مقرر'));
+    });
+
+    test('التوابع: المقرر اليومي على الوجبات بأوزان أساس القالب للصنف المربوط', () {
+      // الدقيق: ١٦٦٫٥ إفطارًا و١٦٦٫٥ عشاءً في القالب ⇒ مناصفة، ولا غداء.
+      const map = StandardMap({'flour': StdLink(itemId: 'flour', perBase: 1000)});
+      final r = DishPlanEngine.build(
+        dates: dates.take(2).toList(),
+        set: DishMealSet.standard,
+        slots: const {},
+        menu: DishMenu.empty,
+        rates: const [DishRate(key: 'flour', name: 'دقيق', monthly: 30)],
+        groups: EntitlementGroups.none,
+        map: map,
+        itemOf: item,
+      );
+      final day1 = r.entries.where((e) => e.entry.entryDate == dates.first).toList();
+      expect({for (final e in day1) e.entry.mealType: e.entry.qtyPerPerson}, {b: 0.5, d: 0.5});
+      expect(sumOf(r, 'flour'), 2);
+    });
+
+    test('أوزان التوابع المعدَّلة تغلب التلقائي، وتابعٌ بلا ربطٍ يُوزَّع بالتساوي', () {
+      final r = DishPlanEngine.build(
+        dates: [dates.first],
+        set: DishMealSet.standard,
+        slots: const {},
+        menu: const DishMenu(baseWeights: {
+          'tea': {b: 1, d: 3},
+        }),
+        rates: const [DishRate(key: 'tea', name: 'شاي', monthly: 30), DishRate(key: 'salt', name: 'ملح', monthly: 9)],
+        groups: EntitlementGroups.none,
+        map: StandardMap.empty,
+        itemOf: item,
+      );
+      expect({for (final e in r.entries.where((e) => e.entry.itemId == 'tea')) e.entry.mealType: e.entry.qtyPerPerson},
+          {b: 0.25, d: 0.75});
+      expect({for (final e in r.entries.where((e) => e.entry.itemId == 'salt')) e.entry.mealType: e.entry.qtyPerPerson},
+          {b: 0.1, l: 0.1, d: 0.1});
+    });
+
+    test('المجموعة على أصنافها بنسبها الثابتة: دقيق أبيض ٦٦٪ وأسمر ٣٤٪', () {
+      const groups = EntitlementGroups([
+        EntitlementGroup(id: 'fl', name: 'دقيق', unitName: 'كجم', monthlyPerPerson: 30, split: GroupSplit.shares, members: [
+          GroupMember(itemId: 'white', perBase: 50, share: 66),
+          GroupMember(itemId: 'brown', perBase: 50, share: 34),
+        ]),
+      ]);
+      final r = DishPlanEngine.build(
+        dates: dates,
+        set: DishMealSet.standard,
+        slots: const {},
+        menu: const DishMenu(baseWeights: {
+          'grp:fl': {b: 1},
+        }),
+        rates: const [DishRate(key: 'grp:fl', name: 'دقيق', monthly: 30)],
+        groups: groups,
+        map: StandardMap.empty,
+        itemOf: item,
+      );
+      // ٣٠ كجم للفرد في الشهر = ٠٫٦ كيس (٥٠ كجم)، أبيض ٦٦٪ وأسمر ٣٤٪.
+      expect(sumOf(r, 'white'), closeTo(0.396, 1e-6));
+      expect(sumOf(r, 'brown'), closeTo(0.204, 1e-6));
+    });
+
+    test('القائمة الأسبوعية تتبع يوم الأسبوع', () {
+      const m = DishMenu(dishes: [MealDish(id: 'x', name: 'س', components: ['a'])], weekly: {'0|DINNER': ['x']});
+      // ٢٠٢٦-١٠-٣١ سبت.
+      final slots = DishPlanEngine.slotsFromWeekly(['2026-10-30', '2026-10-31', '2026-11-07'], DishMealSet.standard.meals, m);
+      expect(slots.keys.toSet(), {'2026-10-31|DINNER', '2026-11-07|DINNER'});
+    });
+
+    test('الإعداد يُحفظ ويُقرأ، وطبقٌ محذوف يسقط من القائمة الأسبوعية', () {
+      const m = DishMenu(dishes: [MealDish(id: 'x', name: 'س', meals: [d], components: ['a'])], weekly: {
+        '0|DINNER': ['x', 'gone'],
+      });
+      final back = DishMenu.fromMap(m.toMap());
+      expect(back.dishes.single.meals, [d]);
+      expect(back.weekly['0|DINNER'], ['x']);
+    });
+  });
+
+  group('توزيع المكوّن القياسي على مجموعته', () {
+    test('الدقيق المربوط بالأبيض يُولَّد أبيضَ وأسمرَ بحصص المجموعة', () {
+      const groups = EntitlementGroups([
+        EntitlementGroup(id: 'fl', name: 'دقيق', unitName: 'كجم', monthlyPerPerson: 15, split: GroupSplit.shares, members: [
+          GroupMember(itemId: 'white', perBase: 50, share: 66),
+          GroupMember(itemId: 'brown', perBase: 50, share: 34),
+        ]),
+      ]);
+      final built = StandardPlanBuilder.build(
+        days: const [
+          StdPlanDay(date: '2026-11-01', label: '', meals: {
+            'BREAKFAST': [StdMealLine('flour', 100000)],
+          }),
+        ],
+        map: const StandardMap({'flour': StdLink(itemId: 'white', perBase: 50000)}),
+        itemOf: item,
+        groups: groups,
+      );
+      final q = {for (final e in built.entries) e.entry.itemId: e.entry.qtyPerPerson};
+      expect(q, {'white': closeTo(1.32, 1e-9), 'brown': closeTo(0.68, 1e-9)}, reason: 'كيسان: ٦٦٪ و٣٤٪');
+    });
+
+    test('بلا مجموعة يبقى الصنف المربوط وحده كما كان', () {
+      final built = StandardPlanBuilder.build(
+        days: const [
+          StdPlanDay(date: '2026-11-01', label: '', meals: {
+            'BREAKFAST': [StdMealLine('flour', 100)],
+          }),
+        ],
+        map: const StandardMap({'flour': StdLink(itemId: 'white', perBase: 1000)}),
+        itemOf: item,
+      );
+      expect(built.entries.single.entry.itemId, 'white');
+    });
+  });
+
+  test('ملخّص مصدر الاستحقاق: الأصناف والمجموعات، والعضو يُحتسب بمجموعته', () {
+    const groups = EntitlementGroups([
+      EntitlementGroup(id: 'leg', name: 'بقوليات', unitName: 'كجم', monthlyPerPerson: 5, members: [
+        GroupMember(itemId: 'fava', perBase: 0.4),
+      ]),
+    ]);
+    final a = ActiveEntitlements.of(const [('rice', 'أرز', 6), ('fava', 'فول', 9), ('salt', 'ملح', 0)], groups);
+    expect(a.itemNames, ['أرز']);
+    expect(a.groupNames, ['بقوليات']);
+    expect(a.summary, allOf(contains('مقررات أصناف (1): أرز'), contains('مجموعات استحقاق (1): بقوليات')));
+    expect(ActiveEntitlements.of(const [], EntitlementGroups.none).summary, contains('لا مقررات فعّالة'));
+  });
+
+  group('خطة الأطباق في القاعدة', () {
+    late AppDatabase db;
+    late MealPlanRepo repo;
+    setUp(() async {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      repo = MealPlanRepo(db);
+      final c = CatalogRepo(db);
+      await c.saveItem(id: 'cream', code: 'C1', name: 'قشطة', baseUnit: 'حبة');
+      await c.saveItem(id: 'tea', code: 'T1', name: 'شاي', baseUnit: 'كجم');
+      await DailyRepo(db).saveEntitlement(itemId: 'cream', itemName: 'قشطة', qtyPerPerson: 10, measureUnitName: 'حبة', measureFactor: 1);
+      await DailyRepo(db).saveEntitlement(itemId: 'tea', itemName: 'شاي', qtyPerPerson: 0.6, measureUnitName: 'كجم', measureFactor: 1);
+      await repo.saveDishMenu(const DishMenu(
+        dishes: [MealDish(id: 'cr', name: 'قشطة', components: ['cream'])],
+        // السبت والإثنين صبوحًا.
+        weekly: {
+          '0|BREAKFAST': ['cr'],
+          '2|BREAKFAST': ['cr'],
+        },
+      ));
+    });
+    tearDown(() => db.close());
+
+    Future<double> total(String planId, String itemId) async =>
+        (await repo.entries(planId)).where((e) => e.itemId == itemId).fold<double>(0, (s, e) => s + e.qtyPerPerson);
+
+    test('توليد أسبوع، ثم تغيير طبق يومٍ يعيد التوزيع والمجموع ثابت', () async {
+      // ٢٠٢٦-١٠-٣١ سبت ⇒ السبت والإثنين: قشطة.
+      final res = await repo.generateFromDishes(days: 7, set: DishMealSet.standard, name: 'أسبوع', startDate: '2026-10-31');
+      expect(res.result.ok, isTrue, reason: res.result.error);
+      final id = res.result.planId;
+      final cream = (await repo.entries(id)).where((e) => e.itemId == 'cream').toList();
+      expect(cream.map((e) => e.entryDate).toSet(), {'2026-10-31', '2026-11-02'});
+      expect(await total(id, 'cream'), closeTo(10 / 30 * 7, 1e-6));
+      expect(await total(id, 'tea'), closeTo(0.6 / 30 * 7, 1e-4), reason: 'التابع يوميًّا (تقريب ست خانات لكل سطر)');
+
+      final r2 = await repo.setDishSlot(planId: id, date: '2026-11-04', meal: 'BREAKFAST', dishIds: ['cr']);
+      expect(r2.result.ok, isTrue, reason: r2.result.error);
+      final after = (await repo.entries(id)).where((e) => e.itemId == 'cream').toList();
+      expect(after, hasLength(3));
+      expect(await total(id, 'cream'), closeTo(10 / 30 * 7, 1e-6), reason: 'المستحق نفسه على ثلاث مرات');
+
+      await repo.delete(id);
+      expect((await SettingsRepo(db).read(MealPlanRepo.dishPlansKey)).containsKey(id), isFalse);
+    });
+
+    test('بلا مقررات فعّالة لا تُولَّد خطة', () async {
+      await (db.delete(db.entitlements)).go();
+      final res = await repo.generateFromDishes(days: 7, set: DishMealSet.standard, name: 'س', startDate: '2026-10-31');
+      expect(res.result.ok, isFalse);
+      expect(res.result.error, contains('لا مقررات'));
+    });
+
+    test('خطة عادية ليست خطة أطباق', () async {
+      await db.into(db.mealPlans).insert(MealPlansCompanion.insert(id: 'p', name: 'ع', startDate: const Value('2026-10-31')));
+      expect(await repo.dishPlan('p'), isNull);
+    });
+  });
+}
+// ==================== END FILE: test/meal_dishes_test.dart ====================
+
+// ==================== FILE: test/meal_templates_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/entitlement_actual.dart';
+import 'package:imdad/domain/meal_plan.dart';
+import 'package:imdad/domain/ration_dispenser.dart';
+import 'package:imdad/domain/strength.dart';
+import 'package:imdad/domain/unit_carry.dart';
+
+/// القوالب الموسمية، وتجميع مؤشر الانحراف، وتنبيه الكسور المتجمّعة، وترك
+/// المرحَّل حتى يقرّر الأمين، وقوة وجبتي رمضان.
+void main() {
+  Map<String, double> totals(List<StdPlanDay> days, {String? meal}) =>
+      StandardMealPlan.perPersonTotals(days, meal: meal);
+
+  group('القوالب الموسمية', () {
+    test('القياسي كما كان: generate بلا قالب = القالب القياسي', () {
+      final a = StandardMealPlan.generate(StdPlanKind.month31, DateTime(2026, 1, 3));
+      final b = StandardMealPlan.generate(StdPlanKind.month31, DateTime(2026, 1, 3), template: StdTemplate.standard);
+      expect(totals(a), totals(b));
+    });
+
+    test('رمضان وجبتان فقط: السحور وإفطار رمضان، والماء تسع عبوات', () {
+      final week = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 24), template: StdTemplate.ramadan);
+      expect(week, hasLength(7));
+      for (final d in week) {
+        expect(d.meals.keys.toSet(), {MealType.suhoor, MealType.iftar});
+      }
+      expect(totals(week)['water'], closeTo(7 * 2.97, 1e-9));
+      // الإفطار يبدأ بالتمر والشوربة ثم البروتين والأرز، والسحور البقوليات والجبن والتونة.
+      final sat = week.first;
+      final iftar = {for (final l in sat.meals[MealType.iftar]!) l.key: l.qty};
+      expect((iftar['dates'], iftar['lentils'], iftar['chicken'], iftar['rice']), (50, 30, 275, 166));
+      final suhoor = {for (final l in sat.meals[MealType.suhoor]!) l.key: l.qty};
+      expect((suhoor['fava'], suhoor['beans'], suhoor['cheeseTri'], suhoor['tuna']), (90, 60, 1, 58));
+      expect((iftar['flour'], suhoor['flour']), (166.5, 166.5), reason: 'نصف الخبز لكل وجبة');
+    });
+
+    test('الصيفي: الليمون مضاعف والطماطم ظهرًا، والبروتين والماء كما هما', () {
+      final std = StandardMealPlan.generate(StdPlanKind.daily, DateTime(2026, 10, 26));
+      final summer = StandardMealPlan.generate(StdPlanKind.daily, DateTime(2026, 10, 26), template: StdTemplate.summer);
+      final s = totals(summer);
+      expect(s['lemon'], 150, reason: 'الإثنين: ٧٥ × ٢');
+      expect(totals(summer, meal: MealType.lunch)['tomato'], 100);
+      expect(totals(summer, meal: MealType.breakfast).containsKey('tomato'), isFalse);
+      expect((s['chicken'], s['water']), (totals(std)['chicken'], totals(std)['water']));
+      expect(summer.single.label, contains('صيفي'));
+    });
+
+    test('الميدان: لا لحوم ولا خضار طازجة سريعة التلف، وبدائلها المعلّبة', () {
+      final week = StandardMealPlan.generate(StdPlanKind.weekly, DateTime(2026, 10, 24), template: StdTemplate.field);
+      final t = totals(week);
+      for (final fresh in ['chicken', 'meat', 'zucchini', 'okra', 'eggplant', 'tomato']) {
+        expect(t.containsKey(fresh), isFalse, reason: fresh);
+      }
+      expect(StandardMealPlan.countMeals(week, StandardRations.lunch, 'tuna'), 7, reason: 'علبةٌ مكان كل بروتين');
+      expect(t['dates'], 7 * 75, reason: 'التمر ×١٫٥');
+      expect(t['cheeseTri'], 8, reason: 'الجبن المثلث ×٢');
+    });
+
+    test('على مدى خطةٍ قائمة: يغطي الأيام كلها بدورة الأسبوع', () {
+      final days = StandardMealPlan.forSpan(StdTemplate.ramadan, DateTime(2026, 10, 24), 10);
+      expect(days, hasLength(10));
+      expect(days.last.date, '2026-11-02');
+      expect(days[7].label, days[0].label, reason: 'اليوم الثامن يعود إلى السبت');
+      final month = StandardMealPlan.forSpan(StdTemplate.standard, DateTime(2026, 1, 3), 31);
+      expect(month, hasLength(31));
+      expect(month[30].label, 'الإثنين');
+    });
+
+    test('التمر مكوّنٌ قياسي بديله المربى', () {
+      final dates = StandardRations.of('dates')!;
+      expect((dates.critical, dates.substituteKey), (false, 'jam'));
+    });
+  });
+
+  group('تجميع مؤشر الانحراف', () {
+    test('يجمع السجلات لكل صنف ويحكم على المجموع، والسجل بلا معيار يُعدّ وحده', () {
+      final s = VarianceSummary.of([
+        (itemId: 'rice', itemName: 'أرز', unitName: 'كجم', standard: 50, actual: 52),
+        (itemId: 'rice', itemName: 'أرز', unitName: 'كجم', standard: 50, actual: 60),
+        (itemId: 'oil', itemName: 'زيت', unitName: 'لتر', standard: 10, actual: 8),
+        (itemId: 'salt', itemName: 'ملح', unitName: 'كجم', standard: 2, actual: 2),
+        (itemId: 'x', itemName: 'بلا', unitName: '', standard: 0, actual: 5),
+      ]);
+      expect(s.unjudged, 1);
+      expect(s.lines.map((l) => l.itemId).toList(), ['rice', 'oil', 'salt'], reason: 'الأحمر ثم الأصفر ثم الأخضر');
+      final rice = s.lines.first;
+      expect((rice.standard, rice.actual, rice.level, rice.records), (100, 112, VarianceLevel.overIssued, 2));
+      expect(s.lines[1].level, VarianceLevel.underIssued);
+      expect(s.counts[VarianceLevel.normal], 1);
+    });
+
+    test('الحدود من السياسة', () {
+      final s = VarianceSummary.of(
+        [(itemId: 'rice', itemName: 'أرز', unitName: 'كجم', standard: 100, actual: 108)],
+        tolerance: 10,
+      );
+      expect(s.lines.single.level, VarianceLevel.normal);
+    });
+  });
+
+  group('الكسور المتجمّعة', () {
+    ({String name, String unit, double factor, String packUnit}) carton(String id) =>
+        (name: 'تونة', unit: 'علبة', factor: 24, packUnit: 'كرتون');
+
+    test('التنبيه لما بلغ عبوةً كاملة وحده، بعددها وما يبقى', () {
+      final alerts = CarryAlert.from({'a': 13, 'b': 50}, packOf: carton);
+      expect(alerts, hasLength(1));
+      expect((alerts.single.itemId, alerts.single.packs, alerts.single.remainder), ('b', 2, 2));
+    });
+
+    test('المحرّك يترك المرحَّل ويجمع عليه فرق التقريب حين لا يقرّر الأمين الإضافة', () {
+      const tuna = BomItemEntry(
+        itemId: 'tuna', itemName: 'تونة', unit: 'علبة', qtyPerPerson: 1, currentStock: 500,
+        carryIn: 13, packFactor: 24, packUnit: 'كرتون',
+      );
+      final keep = SmartRationDispenserLogic.evaluateMealBom(
+          bomItems: [tuna], headcount: 37, policy: const DispensePolicy(wholePacks: true), addCarried: false);
+      expect((keep.deductions.single.actualDeducted, keep.deductions.single.carryOut), (24, 26));
+      expect(keep.warnings, isEmpty);
+      final add = SmartRationDispenserLogic.evaluateMealBom(
+          bomItems: [tuna], headcount: 37, policy: const DispensePolicy(wholePacks: true));
+      expect((add.deductions.single.actualDeducted, add.deductions.single.carryOut), (48, 2));
+    });
+  });
+
+  test('قوة وجبتي رمضان تُحفظ وتُقرأ كبقية الوجبات', () {
+    final m = MealHeadcount.of(300, {MealType.iftar: 290, MealType.dinner: 100});
+    expect((m.forMeal(MealType.iftar), m.forMeal(MealType.suhoor), m.forMeal(MealType.dinner)), (290, 300, 100));
+    expect(m.isExplicit(MealType.iftar), isTrue);
+    expect(MealType.all.indexOf(MealType.suhoor) < MealType.all.indexOf(MealType.breakfast), isTrue);
+    expect(MealType.label(MealType.iftar), 'إفطار رمضان');
+  });
+}
+// ==================== END FILE: test/meal_templates_test.dart ====================
