@@ -36,4 +36,10 @@ export class PrintForms {
 
   // MISSING: lib/domain/print_forms.dart
   static readonly mealPlan = 'mealPlan';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly dailyMovementMain = 'dailyMovementMain';
+
+  // MISSING: lib/domain/print_forms.dart
+  static readonly dailyMovementSub = 'dailyMovementSub';
 }

@@ -1,0 +1,1606 @@
+// المرحلة 16 — صرف الوجبات وسجل المطبخ والعمليات اليومية — الاختبارات (المواصفة الواجبة التحويل إلى Vitest)
+// عدد الملفات: 6
+// فهرس الملفات:
+//   - test/meal_dispatch_repo_test.dart (469 سطر)
+//   - test/meal_dispatch_guards_test.dart (284 سطر)
+//   - test/meal_dispatch_flow_test.dart (226 سطر)
+//   - test/daily_movement_form_test.dart (273 سطر)
+//   - test/daily_movement_ledger_test.dart (218 سطر)
+//   - test/daily_movement_ledger_repo_test.dart (114 سطر)
+
+
+// ==================== FILE: test/meal_dispatch_repo_test.dart ====================
+import 'dart:convert';
+
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/security/esign.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/meal_dispatch_repo.dart';
+import 'package:imdad/data/repos/meal_plan_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/data/repos/settings_repo.dart';
+import 'package:imdad/domain/issue_rules.dart';
+import 'package:imdad/domain/meal_plan.dart';
+import 'package:imdad/domain/ration_dispenser.dart';
+
+/// صرف الوجبات الذكي من الخطة إلى سند صرفٍ حقيقي للمطبخ: البدائل، والعجز الحرج،
+/// وإعادة التقييم داخل المعاملة، والدرجات الثلاث، وترحيل الكسور، وأقفال القواعد.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo moves;
+  late CatalogRepo catalog;
+  late MealPlanRepo plans;
+  late MealDispatchRepo repo;
+  const wh = 'المخزن الرئيسي';
+  const day = '2026-10-20';
+
+  Future<Item> item(String id, String name, {String base = 'كجم', List<ItemUnit> units = const []}) async {
+    await catalog.saveItem(id: id, code: id.toUpperCase(), name: name, baseUnit: base, units: units);
+    return (db.select(db.items)..where((t) => t.id.equals(id))).getSingle();
+  }
+
+  Future<void> receive(Item it, double qty) async {
+    final r = await moves.saveReceipt(
+      warehouse: wh,
+      supplier: 'المورد',
+      date: '2026-10-01',
+      lines: [DocLineInput(itemId: it.id, itemCode: it.code, itemName: it.name, unitName: it.baseUnit, factor: 1, qty: qty)],
+    );
+    expect(r.ok, isTrue, reason: r.error);
+  }
+
+  Future<User> user(String id, String role, {Map<String, dynamic> perms = const {}}) async {
+    await db.into(db.users).insert(UsersCompanion.insert(
+          id: id,
+          username: id,
+          name: Value(id),
+          email: Value('$id@imdad.local'),
+          role: Value(role),
+          permissions: Value(jsonEncode(perms)),
+        ));
+    return (db.select(db.users)..where((t) => t.id.equals(id))).getSingle();
+  }
+
+  /// خطةٌ نشطة على المطبخ تغطي [from]..[to]، وسطورها لكل يوم.
+  Future<String> plan(List<({String date, String meal, Item item, double qty, bool critical, Item? sub, double subQty})> lines,
+      {String from = '2026-10-18', String to = '2026-10-24'}) async {
+    final p = await plans.savePlan(
+      name: 'خطة الاختبار',
+      planType: MealPlanType.custom,
+      span: DateSpan(from, to),
+      facilityId: 'k1',
+      facilityName: 'مطبخ اللواء',
+      warehouse: wh,
+    );
+    for (final l in lines) {
+      final r = await plans.addEntry(
+        planId: p.planId,
+        entryDate: l.date,
+        mealType: l.meal,
+        itemId: l.item.id,
+        itemCode: l.item.code,
+        itemName: l.item.name,
+        unitName: l.item.baseUnit,
+        factor: 1,
+        qtyPerPerson: l.qty,
+        isCritical: l.critical,
+        substituteItemId: l.sub?.id ?? '',
+        substituteItemName: l.sub?.name ?? '',
+        substituteUnitName: l.sub?.baseUnit ?? '',
+        substituteQtyPerPerson: l.subQty,
+      );
+      expect(r.ok, isTrue, reason: r.error);
+    }
+    expect((await plans.activate(p.planId)).ok, isTrue);
+    return p.planId;
+  }
+
+  ({String date, String meal, Item item, double qty, bool critical, Item? sub, double subQty}) ln(
+    Item it,
+    double qty, {
+    String date = day,
+    String meal = MealType.lunch,
+    bool critical = true,
+    Item? sub,
+    double subQty = 0,
+  }) =>
+      (date: date, meal: meal, item: it, qty: qty, critical: critical, sub: sub, subQty: subQty);
+
+  Future<DispatchPreview> prep({String date = day, String meal = MealType.lunch, double? headcount, bool addCarried = false}) =>
+      repo.prepare(
+          facilityId: 'k1', date: date, mealType: meal, warehouse: wh, headcount: headcount, addCarried: addCarried);
+
+  setUp(() async {
+    MealDispatchRepo.clock = () => DateTime(2026, 12, 31);
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    moves = MovementsRepo(db);
+    catalog = CatalogRepo(db);
+    plans = MealPlanRepo(db);
+    repo = MealDispatchRepo(db);
+    await catalog.quickAddWarehouse(wh);
+    await db.into(db.facilities).insert(FacilitiesCompanion.insert(id: 'k1', name: 'مطبخ اللواء'));
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+          id: 'camp1',
+          name: 'المعسكر',
+          isCamp: const Value(true),
+          facilityIds: const Value('["k1"]'),
+        ));
+    for (final d in ['2026-10-20', '2026-10-30', '2026-10-31', '2026-11-01']) {
+      await DailyRepo(db).saveStrength(
+          unitId: 'camp1', unitName: 'المعسكر', campId: 'camp1', campName: 'المعسكر', date: d, soldierCount: 200, mode: 'camp');
+    }
+  });
+  tearDown(() {
+    MealDispatchRepo.clock = DateTime.now;
+    return db.close();
+  });
+
+  group('التنفيذ', () {
+    test('يكتب سند صرفٍ مكتملًا للمطبخ وسجلّ الصرف معًا، ويخصم الرصيد', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan([ln(rice, 0.2)]);
+
+      final p = await prep();
+      expect(p.ok, isTrue, reason: p.error);
+      expect(p.headcount, 200, reason: 'قوة اليوم من التفريدة');
+      expect(p.decision, RuleDecision.pass);
+      final res = await repo.execute(preview: p);
+      expect(res.ok, isTrue, reason: res.error);
+
+      expect(await moves.balanceOf('rice', warehouse: wh), 960);
+      final issue = (await moves.issueRowsByRef(res.issueRef)).single;
+      expect((issue.facilityId, issue.targetType, issue.status, issue.baseQty), ('k1', 1, 'COMPLETED', 40));
+      final head = (await repo.recent(facilityId: 'k1')).single;
+      expect((head.issueRef, head.headcount, head.decision), (res.issueRef, 200, 'pass'));
+      final line = (await repo.linesOf(head.id)).single;
+      expect((line.requiredBase, line.issuedBase, line.kind), (40, 40, 'full'));
+      final audit = await (db.select(db.auditLogs)..where((t) => t.action.equals('ration.dispatch'))).get();
+      expect(audit, hasLength(1));
+    });
+
+    test('قوة الوجبة المدخَلة تغلب قوة اليوم', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan([ln(rice, 0.2, meal: MealType.dinner)]);
+      await DailyRepo(db).saveMealHeadcounts(
+          facilityId: 'k1', facilityName: 'مطبخ اللواء', date: day, byMeal: {MealType.dinner: 150});
+      final p = await prep(meal: MealType.dinner);
+      expect(p.headcount, 150);
+      expect(p.evaluation!.totalsByItem['rice'], 30);
+    });
+
+    test('نقص السمك ⇒ تونةٌ بديلة في السند نفسه، مع ملاحظتها', () async {
+      final fish = await item('fish', 'سمك');
+      final tuna = await item('tuna', 'تونة');
+      await receive(fish, 10);
+      await receive(tuna, 100);
+      await plan([ln(fish, 0.25, sub: tuna, subQty: 0.15)]);
+      await repo.savePolicy(const DispensePolicy(mixSubstitute: false));
+
+      final res = await repo.execute(preview: await prep());
+      expect(res.ok, isTrue, reason: res.error);
+      final rows = await moves.issueRowsByRef(res.issueRef);
+      expect(rows.single.itemId, 'tuna');
+      expect(rows.single.baseQty, 30);
+      expect(rows.single.notes, contains('بديل تلقائي'));
+      expect(await moves.balanceOf('fish', warehouse: wh), 10, reason: 'الأصل لم يُمسّ');
+    });
+
+    test('عجزٌ أساسي بلا بديل ⇒ لا يُنفَّذ ولا يُكتب شيء', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 10);
+      await plan([ln(rice, 0.2)]);
+      final p = await prep();
+      expect(p.executable, isFalse);
+      expect(p.evaluation!.criticalErrors.single, contains('عجز أساسي'));
+      expect((await repo.execute(preview: p)).ok, isFalse);
+      expect(await db.select(db.issues).get(), isEmpty);
+      expect(await repo.recent(), isEmpty);
+    });
+
+    test('رصيدٌ تغيّر بعد التقييم ⇒ يُرفض التنفيذ بدل خصم غير ما عُرض', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 100);
+      await plan([ln(rice, 0.2)]);
+      final p = await prep();
+      expect(p.executable, isTrue);
+      expect(p.decision, RuleDecision.pass);
+      // صرفٌ يدويٌّ من شاشة الصرف يسبق التنفيذ.
+      final manual = await moves.saveIssue(
+        warehouse: wh,
+        recipientDisplay: 'جهة',
+        date: day,
+        targetType: 2,
+        lines: const [DocLineInput(itemId: 'rice', itemCode: 'RICE', itemName: 'أرز', unitName: 'كجم', factor: 1, qty: 70)],
+      );
+      expect(manual.ok, isTrue);
+      final res = await repo.execute(preview: p, reason: 'مبرر الاختبار');
+      expect(res.ok, isFalse);
+      expect(res.error, contains('أعد التقييم'));
+      expect(await repo.recent(), isEmpty);
+      expect(await moves.balanceOf('rice', warehouse: wh), 30, reason: 'الصرف اليدوي وحده');
+    });
+  });
+
+  group('الدرجات الثلاث', () {
+    test('تحت حد إعادة الطلب ⇒ لا يُنفَّذ بلا مبرر، وبمبرر يُنفَّذ ويُدقَّق', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 520);
+      await plan([ln(rice, 0.2)]);
+      await db.into(db.warehouseStockLimits).insert(WarehouseStockLimitsCompanion.insert(
+            id: 'lim1', warehouseId: 'w', warehouseName: const Value(wh), itemId: 'rice', minStock: const Value(500)));
+      final p = await prep();
+      expect(p.decision, RuleDecision.softWarningRequiresReason);
+      expect((await repo.execute(preview: p)).ok, isFalse);
+      final res = await repo.execute(preview: p, reason: 'وصول توريد غدًا');
+      expect(res.ok, isTrue, reason: res.error);
+      final head = (await repo.recent()).single;
+      expect((head.decision, head.reason), ('soft', 'وصول توريد غدًا'));
+      final audit = await (db.select(db.auditLogs)..where((t) => t.action.equals('ration.dispatch.soft'))).getSingle();
+      expect(audit.risk, 'high');
+    });
+
+    test('يمس المخزون الحرج ⇒ يلزمه توقيع الآمر: المدير يُرفض، والمالك بمفتاحه يمرّ', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 50);
+      // الخطة أسبوعٌ كامل بالأرز يوميًا ⇒ حاجة الفرد اليومية ٠٫٢ × ٢٠٠ = ٤٠ وحدّ الخطر ١٢٠.
+      await plan([for (var d = 18; d <= 24; d++) ln(rice, 0.2, date: '2026-10-$d')]);
+      final p = await prep();
+      expect(p.decision, RuleDecision.hardLockRequiresOwnerSign);
+
+      final admin = await user('admin', 'admin');
+      final denied = await repo.execute(preview: p, reason: 'ضرورة ميدانية', actor: admin);
+      expect(denied.ok, isFalse);
+      expect(denied.error, contains('توقيع الآمر'));
+
+      final owner = await user('owner', 'owner');
+      final noKey = await repo.execute(preview: p, reason: 'ضرورة ميدانية', actor: owner);
+      expect(noKey.error, contains('مفتاح'));
+
+      await ESign(db).ensureKey();
+      final res = await repo.execute(preview: p, reason: 'ضرورة ميدانية', actor: owner);
+      expect(res.ok, isTrue, reason: res.error);
+      final head = (await repo.recent()).single;
+      expect(head.decision, 'hard');
+      expect(head.overrideToken, startsWith(ESign.qrPrefix));
+      expect((await ESign(db).verify(head.overrideToken)).ok, isTrue);
+      final audit = await (db.select(db.auditLogs)..where((t) => t.action.equals('ration.dispatch.override'))).getSingle();
+      expect(audit.risk, 'critical');
+    });
+
+    test('منحُ «التوقيع الإلكتروني — اعتماد» صراحةً يكفي غير المالك', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 50);
+      await plan([for (var d = 18; d <= 24; d++) ln(rice, 0.2, date: '2026-10-$d')]);
+      await ESign(db).ensureKey();
+      final cmd = await user('cmd', 'user', perms: {
+        'esign': {'view': true, 'approve': true},
+      });
+      final res = await repo.execute(
+        preview: await prep(),
+        reason: 'أمر القائد',
+        actor: cmd,
+        permissions: {
+          'esign': {'view': true, 'approve': true},
+        },
+      );
+      expect(res.ok, isTrue, reason: res.error);
+    });
+
+    test('قفل قواعد الجهة (lock) يمنع سند الصرف العادي، وصرف الوجبات بتوقيعٍ يمرّ', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan([ln(rice, 0.2)]);
+      await SettingsRepo(db).write('rules', {'text': "IF stock('أرز') < 970 THEN lock('الأرز مخزون استراتيجي')"});
+
+      final plain = await moves.saveIssue(
+        warehouse: wh,
+        recipientDisplay: 'جهة',
+        date: day,
+        targetType: 2,
+        lines: const [DocLineInput(itemId: 'rice', itemCode: 'RICE', itemName: 'أرز', unitName: 'كجم', factor: 1, qty: 40)],
+      );
+      expect(plain.ok, isFalse);
+      expect(plain.error, contains('توقيع الآمر'));
+
+      final p = await prep();
+      expect(p.ruleLocks.single, contains('استراتيجي'));
+      expect(p.decision, RuleDecision.hardLockRequiresOwnerSign);
+      await ESign(db).ensureKey();
+      final res = await repo.execute(preview: p, reason: 'استثناء معتمد', actor: await user('owner', 'owner'));
+      expect(res.ok, isTrue, reason: res.error);
+      expect(await moves.balanceOf('rice', warehouse: wh), 960);
+    });
+  });
+
+  group('العبوات الكاملة والمرحَّل', () {
+    test('٣٧ علبة: الكسر يتجمّع ولا يُضاف خفيةً، ثم «إضافة وتصفير الكسور» تضيف العبوة، ويسقط بالشهر الجديد', () async {
+      final tuna = await item('tuna', 'تونة', base: 'علبة', units: const [
+        ItemUnit(name: 'علبة', factor: 1, isBase: true),
+        ItemUnit(name: 'كرتون', factor: 24),
+      ]);
+      await receive(tuna, 1000);
+      await DailyRepo(db).saveStrength(
+          unitId: 'camp1', unitName: 'المعسكر', campId: 'camp1', campName: 'المعسكر', date: '2026-10-29', soldierCount: 200, mode: 'camp');
+      await plan([
+        for (final d in ['2026-10-29', '2026-10-30', '2026-10-31', '2026-11-01']) ln(tuna, 1, date: d),
+      ], from: '2026-10-28', to: '2026-11-03');
+      await repo.savePolicy(const DispensePolicy(wholePacks: true));
+
+      final r1 = await repo.execute(preview: await prep(date: '2026-10-29', headcount: 37));
+      expect(r1.ok, isTrue, reason: r1.error);
+      final line1 = (await moves.issueRowsByRef(r1.issueRef)).single;
+      expect((line1.unitName, line1.qty, line1.baseQty), ('كرتون', 1, 24));
+      expect(await repo.carryOf('k1', wh, '2026-10-29'), {'tuna': 13});
+      expect(await repo.carryAlerts('k1', wh, '2026-10-29'), isEmpty, reason: '١٣ علبة دون الكرتون');
+
+      // بلا قرار الأمين: يُصرف كرتونٌ واحد ويتجمّع الكسر (١٣ + ١٣ = ٢٦).
+      final p2 = await prep(date: '2026-10-30', headcount: 37);
+      expect(p2.addCarried, isFalse);
+      expect(p2.evaluation!.totalsByItem['tuna'], 24);
+      final r2 = await repo.execute(preview: p2);
+      expect(r2.ok, isTrue, reason: r2.error);
+      expect(await repo.carryOf('k1', wh, '2026-10-30'), {'tuna': 26});
+      final alerts = await repo.carryAlerts('k1', wh, '2026-10-31');
+      expect((alerts.single.packs, alerts.single.packUnit, alerts.single.remainder), (1, 'كرتون', 2));
+
+      // «إضافة وتصفير الكسور»: ٣٧ + ٢٦ = ٦٣ ⇒ كرتونان، ويبقى ١٥.
+      final p3 = await prep(date: '2026-10-31', headcount: 37, addCarried: true);
+      expect(p3.carryAlerts.single.packs, 1);
+      expect(p3.evaluation!.warnings.join(), contains('عبوةٌ كاملة'));
+      final r3 = await repo.execute(preview: p3, reason: 'لا يلزم');
+      expect(r3.ok, isTrue, reason: r3.error);
+      expect((await moves.issueRowsByRef(r3.issueRef)).single.baseQty, 48);
+      expect(await repo.carryOf('k1', wh, '2026-10-31'), {'tuna': 15});
+      final audit = await (db.select(db.auditLogs)..where((t) => t.action.isIn(const ['ration.dispatch', 'ration.dispatch.soft', 'ration.dispatch.override']))).get();
+      expect(audit.where((a) => a.details.contains('addedCarried')), hasLength(1));
+
+      expect(await repo.carryOf('k1', wh, '2026-11-01'), isEmpty, reason: 'الشهر الجديد يُسقط المرحَّل');
+    });
+
+    test('الجرد المعتمد يُظهر المرحَّل قبله ويُسقطه بعده', () async {
+      final tuna = await item('tuna', 'تونة', base: 'علبة', units: const [
+        ItemUnit(name: 'علبة', factor: 1, isBase: true),
+        ItemUnit(name: 'كرتون', factor: 24),
+      ]);
+      await receive(tuna, 1000);
+      await plan([ln(tuna, 1)]);
+      await repo.savePolicy(const DispensePolicy(wholePacks: true));
+      expect((await repo.execute(preview: await prep(headcount: 37))).ok, isTrue);
+      final before = await repo.carriesInWarehouse(wh, day);
+      expect((before.single.facilityName, before.single.carry), ('مطبخ اللواء', 13));
+      await db.into(db.stocktakes).insert(StocktakesCompanion.insert(
+          id: 'st1', warehouse: const Value(wh), status: const Value('CLOSED'), closedDate: const Value(day)));
+      expect(await repo.carriesInWarehouse(wh, day), isEmpty);
+    });
+  });
+
+  group('تفويض الآمر', () {
+    test('أمين المخزن ينفّذ والآمر يُجيز: يُسجَّل الاثنان والتوقيع باسم الآمر', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 50);
+      await plan([for (var d = 18; d <= 24; d++) ln(rice, 0.2, date: '2026-10-$d')]);
+      await ESign(db).ensureKey();
+      final keeper = await user('keeper', 'user');
+      final owner = await user('owner', 'owner');
+      final p = await prep();
+      expect(p.decision, RuleDecision.hardLockRequiresOwnerSign);
+
+      final denied = await repo.execute(preview: p, reason: 'ضرورة ميدانية', actor: keeper);
+      expect(denied.ok, isFalse, reason: 'الأمين وحده لا يملك التوقيع');
+
+      final res = await repo.execute(preview: p, reason: 'ضرورة ميدانية', actor: keeper, signer: owner);
+      expect(res.ok, isTrue, reason: res.error);
+      final head = (await repo.recent()).single;
+      expect((head.createdBy, head.overrideBy), ('keeper@imdad.local', 'owner@imdad.local'));
+      final audit = await (db.select(db.auditLogs)..where((t) => t.action.equals('ration.dispatch.override'))).getSingle();
+      expect(audit.details, allOf(contains('"signedBy":"owner@imdad.local"'), contains('"executedBy":"keeper@imdad.local"')));
+    });
+
+    test('مُجيزٌ لا يملك التوقيع يُرفض ولو أُرسل', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 50);
+      await plan([for (var d = 18; d <= 24; d++) ln(rice, 0.2, date: '2026-10-$d')]);
+      await ESign(db).ensureKey();
+      final res = await repo.execute(
+        preview: await prep(),
+        reason: 'ضرورة ميدانية',
+        actor: await user('keeper', 'user'),
+        signer: await user('admin', 'admin'),
+      );
+      expect(res.ok, isFalse);
+      expect(await repo.recent(), isEmpty);
+    });
+  });
+
+  group('القوالب على الخطة المفتوحة', () {
+    test('الأيام الخالية وحدها تُملأ، والاستبدال يمحو ثم يكتب', () async {
+      await item('rice', 'أرز');
+      final p = await plans.savePlan(
+          name: 'خطة يدوية', planType: MealPlanType.custom, span: const DateSpan('2026-10-24', '2026-10-30'));
+      await plans.addEntry(
+          planId: p.planId,
+          entryDate: '2026-10-24',
+          mealType: MealType.lunch,
+          itemId: 'rice',
+          itemCode: 'RICE',
+          itemName: 'أرز',
+          unitName: 'كجم',
+          factor: 1,
+          qtyPerPerson: 0.5);
+      const map = StandardMap({'rice': StdLink(itemId: 'rice', perBase: 1000)});
+
+      final fill = await plans.applyTemplate(planId: p.planId, template: StdTemplate.standard, map: map);
+      expect(fill.result.ok, isTrue, reason: fill.result.error);
+      var entries = (await plans.byId(p.planId))!.entries;
+      expect(entries.where((e) => e.entryDate == '2026-10-24').single.qtyPerPerson, 0.5,
+          reason: 'اليوم المبني يدويًا لا يُمسّ');
+      expect({for (final e in entries) e.entryDate}.length, 7);
+      expect(fill.unlinked, isNotEmpty);
+
+      final again = await plans.applyTemplate(planId: p.planId, template: StdTemplate.standard, map: map);
+      expect(again.result.ok, isFalse, reason: 'لا يوم خالٍ');
+
+      final rep = await plans.applyTemplate(planId: p.planId, template: StdTemplate.ramadan, map: map, replace: true);
+      expect(rep.result.ok, isTrue, reason: rep.result.error);
+      entries = (await plans.byId(p.planId))!.entries;
+      expect({for (final e in entries) e.mealType}, {MealType.iftar}, reason: 'الأرز في الإفطار وحده في رمضان');
+      expect(entries.where((e) => e.entryDate == '2026-10-24').single.qtyPerPerson, 0.166);
+      final audit = await (db.select(db.auditLogs)..where((t) => t.action.equals('mealplan.template'))).get();
+      expect(audit.map((a) => a.risk), containsAll(['normal', 'high']));
+    });
+
+    test('خطةٌ جديدة من قالب الميدان بلا أصنافٍ طازجة', () async {
+      await item('tuna', 'تونة');
+      await item('chicken', 'دجاج');
+      const map = StandardMap({
+        'tuna': StdLink(itemId: 'tuna', perBase: 1000),
+        'chicken': StdLink(itemId: 'chicken', perBase: 1000),
+      });
+      final res = await plans.generateStandard(
+          kind: StdPlanKind.weekly, template: StdTemplate.field, name: 'ميدان', startDate: '2026-10-24', map: map);
+      expect(res.result.ok, isTrue, reason: res.result.error);
+      final entries = (await plans.byId(res.result.planId))!.entries;
+      expect(entries, isNotEmpty);
+      expect(entries.every((e) => e.itemId == 'tuna'), isTrue, reason: 'لا دجاج في الميدان');
+    });
+  });
+
+  test('سجل الصرف وقوة الوجبات في قائمة المزامنة', () {
+    // التحقق الكامل (كل عمود يعبر) في sync_round_trip_test.
+    expect(SettingsRepo.localOnlyKeys.contains(MealDispatchRepo.policyKey), isFalse);
+  });
+}
+// ==================== END FILE: test/meal_dispatch_repo_test.dart ====================
+
+// ==================== FILE: test/meal_dispatch_guards_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/meal_dispatch_repo.dart';
+import 'package:imdad/data/repos/meal_plan_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/domain/issue_rules.dart';
+import 'package:imdad/domain/meal_plan.dart';
+import 'package:imdad/domain/ration_dispenser.dart';
+import 'package:imdad/domain/voucher_context.dart';
+
+/// حرّاس صرف الوجبات: اسم الوجبة في السند، منع تكرار الصرف، تعديل الكميات،
+/// وحدة السند، وعدم الصرف بتاريخٍ قادم، وسقوط كسور السند الملغى.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo moves;
+  late CatalogRepo catalog;
+  late MealPlanRepo plans;
+  late MealDispatchRepo repo;
+  const wh = 'المخزن الرئيسي';
+  const day = '2026-10-20';
+
+  Future<Item> item(String id, String name, {String base = 'كجم', List<ItemUnit> units = const [], String report = ''}) async {
+    await catalog.saveItem(id: id, code: id.toUpperCase(), name: name, baseUnit: base, units: units, reportUnit: report);
+    return (db.select(db.items)..where((t) => t.id.equals(id))).getSingle();
+  }
+
+  Future<void> receive(Item it, double qty) async {
+    final r = await moves.saveReceipt(
+      warehouse: wh,
+      supplier: 'المورد',
+      date: '2026-10-01',
+      lines: [DocLineInput(itemId: it.id, itemCode: it.code, itemName: it.name, unitName: it.baseUnit, factor: 1, qty: qty)],
+    );
+    expect(r.ok, isTrue, reason: r.error);
+  }
+
+  Future<void> plan(Item it, double qty) async {
+    final p = await plans.savePlan(
+      name: 'خطة',
+      planType: MealPlanType.custom,
+      span: const DateSpan('2026-10-18', '2026-10-24'),
+      facilityId: 'k1',
+      facilityName: 'مطبخ اللواء',
+      warehouse: wh,
+    );
+    final r = await plans.addEntry(
+      planId: p.planId,
+      entryDate: day,
+      mealType: MealType.lunch,
+      itemId: it.id,
+      itemCode: it.code,
+      itemName: it.name,
+      unitName: it.baseUnit,
+      factor: 1,
+      qtyPerPerson: qty,
+      isCritical: true,
+    );
+    expect(r.ok, isTrue, reason: r.error);
+    expect((await plans.activate(p.planId)).ok, isTrue);
+  }
+
+  Future<DispatchPreview> prep({
+    String date = day,
+    Map<String, double> edits = const {},
+    DispenseUnitMode mode = DispenseUnitMode.auto,
+  }) =>
+      repo.prepare(
+        facilityId: 'k1',
+        date: date,
+        mealType: MealType.lunch,
+        warehouse: wh,
+        edits: edits,
+        unitMode: mode,
+      );
+
+  setUp(() async {
+    MealDispatchRepo.clock = () => DateTime(2026, 10, 24);
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    moves = MovementsRepo(db);
+    catalog = CatalogRepo(db);
+    plans = MealPlanRepo(db);
+    repo = MealDispatchRepo(db);
+    await catalog.quickAddWarehouse(wh);
+    await db.into(db.facilities).insert(FacilitiesCompanion.insert(id: 'k1', name: 'مطبخ اللواء'));
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+          id: 'camp1',
+          name: 'المعسكر',
+          isCamp: const Value(true),
+          facilityIds: const Value('["k1"]'),
+        ));
+    await DailyRepo(db).saveStrength(
+        unitId: 'camp1', unitName: 'المعسكر', campId: 'camp1', campName: 'المعسكر', date: day, soldierCount: 100, mode: 'camp');
+  });
+  tearDown(() {
+    MealDispatchRepo.clock = DateTime.now;
+    return db.close();
+  });
+
+  group('اسم الوجبة في السند', () {
+    test('سند الوجبة يُسمّى بوجبته لا «إعاشة لمدة ١ يوم»', () {
+      expect(VoucherContext.issueType(IssueRecipientKind.kitchen, '1', meal: 'الغداء'), 'صرف وجبة الغداء — مطبخ');
+      expect(VoucherContext.issueType(IssueRecipientKind.oven, '1', meal: 'العشاء'), 'صرف وجبة العشاء — فرن');
+      expect(VoucherContext.issueType(IssueRecipientKind.kitchen, '1'), 'إعاشة مطبخ لمدة 1 يوم');
+    });
+
+    test('mealLabelOfIssue يعيد الوجبة لسند الصرف الذكي وفارغًا لغيره', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2);
+      final res = await repo.execute(preview: await prep());
+      expect(res.ok, isTrue, reason: res.error);
+      expect(await repo.mealLabelOfIssue(res.issueRef), 'الغداء');
+      expect(await repo.mealLabelOfIssue('ص-غير-موجود'), '');
+    });
+  });
+
+  group('منع التكرار', () {
+    test('الصرف الثاني للوجبة نفسها في اليوم نفسه يُنبَّه ويلزمه مبرّر', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2);
+      final first = await repo.execute(preview: await prep());
+      expect(first.ok, isTrue, reason: first.error);
+
+      final again = await prep();
+      expect(again.duplicates, hasLength(1));
+      expect(again.duplicates.single.issueRef, first.issueRef);
+      expect(again.decision, RuleDecision.softWarningRequiresReason);
+      expect(again.decisionReasons.join(' '), contains(first.issueRef));
+      final noReason = await repo.execute(preview: again);
+      expect(noReason.ok, isFalse, reason: 'التكرار لا يمرّ بلا مبرّر');
+      final withReason = await repo.execute(preview: again, reason: 'دفعة ثانية لمطبخٍ ثانٍ');
+      expect(withReason.ok, isTrue, reason: withReason.error);
+    });
+
+    test('أول صرف بلا تكرار', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2);
+      final p = await prep();
+      expect(p.duplicates, isEmpty);
+      expect(p.decision, RuleDecision.pass);
+    });
+
+    test('سندٌ ملغى لا يُعدّ تكرارًا', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2);
+      final first = await repo.execute(preview: await prep());
+      await (db.update(db.issues)..where((t) => t.refNo.equals(first.issueRef)))
+          .write(const IssuesCompanion(status: Value('CANCELLED')));
+      expect((await prep()).duplicates, isEmpty);
+    });
+
+    test('الصرف العادي المطابق (الأصناف والكميات والجهة) يُكتشف', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      final lines = [DocLineInput(itemId: rice.id, itemCode: rice.code, itemName: rice.name, unitName: 'كجم', factor: 1, qty: 20)];
+      final r = await moves.saveIssue(
+        warehouse: wh,
+        recipientDisplay: 'مطبخ اللواء (مطبخ)',
+        date: day,
+        lines: lines,
+        targetType: IssueTarget.facility.index,
+        facilityId: 'k1',
+      );
+      expect(r.ok, isTrue, reason: r.error);
+      final dup = await moves.duplicateIssueRefs(
+        warehouse: wh,
+        date: day,
+        lines: lines,
+        facilityId: 'k1',
+        recipientDisplay: 'مطبخ اللواء (مطبخ)',
+      );
+      expect(dup.map((d) => d.refNo), [r.refNo]);
+      final other = await moves.duplicateIssueRefs(
+        warehouse: wh,
+        date: day,
+        lines: [DocLineInput(itemId: rice.id, itemCode: rice.code, itemName: rice.name, unitName: 'كجم', factor: 1, qty: 21)],
+        facilityId: 'k1',
+      );
+      expect(other, isEmpty, reason: 'كمية مختلفة ليست تكرارًا');
+    });
+  });
+
+  group('تعديل الكميات', () {
+    test('الكمية المعدّلة تُصرف فعلًا وتلزمها مبرّر، وتُدقَّق', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2); // 100 فرد × 0.2 = 20
+      final base = await prep();
+      expect(base.evaluation!.totalsByItem['rice'], 20);
+
+      final edited = await prep(edits: {'rice': 15});
+      expect(edited.editErrors, isEmpty);
+      expect(edited.evaluation!.totalsByItem['rice'], 15);
+      expect(edited.decision, RuleDecision.softWarningRequiresReason);
+      expect((await repo.execute(preview: edited)).ok, isFalse, reason: 'بلا مبرّر');
+      final res = await repo.execute(preview: edited, reason: 'نقص الحضور الفعلي');
+      expect(res.ok, isTrue, reason: res.error);
+      final bal = await moves.balances(warehouse: wh);
+      expect(bal['rice'], 985);
+    });
+
+    test('الصفر والتجاوز فوق الرصيد يُرفضان', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 30);
+      await plan(rice, 0.2);
+      final zero = await prep(edits: {'rice': 0});
+      expect(zero.editErrors, isNotEmpty);
+      expect(zero.executable, isFalse);
+      final over = await prep(edits: {'rice': 31});
+      expect(over.editErrors.single, contains('تتجاوز رصيد'));
+      expect(over.executable, isFalse);
+    });
+
+    test('تعديل مطابق للمحسوب لا يُعدّ تعديلًا', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2);
+      final p = await prep(edits: {'rice': 20});
+      expect(p.edits, isEmpty);
+      expect(p.decision, RuleDecision.pass);
+    });
+  });
+
+  group('وحدة السند', () {
+    Future<List<Issue>> issueLines(String ref) =>
+        (db.select(db.issues)..where((t) => t.refNo.equals(ref))).get();
+
+    test('الوحدة الأساسية: سطر السند بوحدة الأساس مهما كانت العبوة', () async {
+      final oil = await item('oil', 'زيت',
+          base: 'لتر', units: const [ItemUnit(name: 'لتر', factor: 1, isBase: true), ItemUnit(name: 'كرتون', factor: 12)], report: 'كرتون');
+      await receive(oil, 500);
+      await plan(oil, 0.12); // 12 لترًا
+      final res = await repo.execute(preview: await prep(mode: DispenseUnitMode.base));
+      expect(res.ok, isTrue, reason: res.error);
+      final l = (await issueLines(res.issueRef)).single;
+      expect(l.unitName, 'لتر');
+      expect(l.qty, 12);
+      expect(l.baseQty, 12);
+    });
+
+    test('الوحدة الافتراضية: سطر السند بوحدة التقارير للصنف والكمية مقسومة على معاملها', () async {
+      final oil = await item('oil', 'زيت',
+          base: 'لتر', units: const [ItemUnit(name: 'لتر', factor: 1, isBase: true), ItemUnit(name: 'كرتون', factor: 12)], report: 'كرتون');
+      await receive(oil, 500);
+      await plan(oil, 0.12);
+      final res = await repo.execute(preview: await prep(mode: DispenseUnitMode.itemDefault));
+      expect(res.ok, isTrue, reason: res.error);
+      final l = (await issueLines(res.issueRef)).single;
+      expect(l.unitName, 'كرتون');
+      expect(l.qty, 1);
+      expect(l.baseQty, 12, reason: 'الرصيد يُخصم بوحدة الأساس');
+    });
+  });
+
+  group('التاريخ والكسور', () {
+    test('لا صرف بتاريخٍ قادم', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2);
+      final p = await prep(date: '2026-10-25');
+      expect(p.ok, isFalse);
+      expect(p.error, contains('قادم'));
+    });
+
+    test('عدد حاضرين غير معقول يُرفض', () async {
+      final rice = await item('rice', 'أرز');
+      await receive(rice, 1000);
+      await plan(rice, 0.2);
+      final p = await repo.prepare(
+          facilityId: 'k1', date: day, mealType: MealType.lunch, warehouse: wh, headcount: 5000000);
+      expect(p.ok, isFalse);
+    });
+  });
+}
+// ==================== END FILE: test/meal_dispatch_guards_test.dart ====================
+
+// ==================== FILE: test/meal_dispatch_flow_test.dart ====================
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/core/security/auth_service.dart';
+import 'package:imdad/core/theme/app_theme.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_repo.dart';
+import 'package:imdad/data/repos/meal_dispatch_repo.dart';
+import 'package:imdad/data/repos/meal_plan_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/domain/meal_plan.dart';
+import 'package:imdad/domain/ration_dispenser.dart';
+import 'package:imdad/features/daily/kitchen_log_screen.dart';
+import 'package:imdad/features/daily/meal_dispatch_panel.dart';
+import 'package:imdad/features/daily/meal_plan_screen.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// مسار صرف الوجبات في الواجهة: مراجعة البديل ← التأكيد ← السند؛ ومبرّر التنبيه
+/// الذي لا يُترك فارغًا؛ ونافذة الآمر للقفل؛ وشريط الكسور المتجمّعة؛ والقوالب
+/// الجاهزة؛ ومؤشر الانحراف.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late AuthService auth;
+  const wh = 'المخزن الرئيسي';
+  final today = MealPlanRules.ymd(DateTime.now());
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    auth = AuthService(db);
+    await auth.createAdmin(username: 'admin', password: 'Test@12345');
+    await auth.login('admin', 'Test@12345');
+  });
+  tearDown(() => db.close());
+
+  /// مطبخٌ بقوة ٢٠٠ وخطة غداء اليوم: أرز ٠٫٢ وسمك ٠٫٢٥ (بديله تونة ٠٫١٥).
+  Future<void> seed({double rice = 1000, double fish = 5}) async {
+    final catalog = CatalogRepo(db);
+    await catalog.quickAddWarehouse(wh);
+    await db.into(db.facilities).insert(FacilitiesCompanion.insert(id: 'k1', name: 'مطبخ اللواء', warehouse: const Value(wh)));
+    await db.into(db.beneficiaryUnits).insert(BeneficiaryUnitsCompanion.insert(
+        id: 'camp1', name: 'المعسكر', isCamp: const Value(true), facilityIds: const Value('["k1"]')));
+    await DailyRepo(db).saveStrength(
+        unitId: 'camp1', unitName: 'المعسكر', campId: 'camp1', campName: 'المعسكر', date: today, soldierCount: 200, mode: 'camp');
+    await catalog.saveItem(id: 'rice', code: 'R1', name: 'أرز', baseUnit: 'كجم');
+    await catalog.saveItem(id: 'fish', code: 'F1', name: 'سمك', baseUnit: 'كجم');
+    await catalog.saveItem(id: 'tuna', code: 'T1', name: 'تونة', baseUnit: 'كجم', units: const [
+      ItemUnit(name: 'كجم', factor: 1, isBase: true),
+      ItemUnit(name: 'كرتون', factor: 24),
+    ]);
+    for (final (id, q) in [('rice', rice), ('fish', fish), ('tuna', 100.0)]) {
+      await MovementsRepo(db).saveReceipt(
+        warehouse: wh,
+        supplier: 'المورد',
+        date: today,
+        lines: [DocLineInput(itemId: id, itemCode: id, itemName: id, unitName: 'كجم', factor: 1, qty: q)],
+      );
+    }
+    final plans = MealPlanRepo(db);
+    final p = await plans.savePlan(
+        name: 'خطة اليوم', planType: MealPlanType.custom, span: DateSpan(today, today), facilityId: 'k1', warehouse: wh);
+    await plans.addEntry(
+        planId: p.planId, entryDate: today, mealType: MealType.lunch, itemId: 'rice', itemCode: 'R1',
+        itemName: 'أرز', unitName: 'كجم', factor: 1, qtyPerPerson: 0.2);
+    await plans.addEntry(
+        planId: p.planId, entryDate: today, mealType: MealType.lunch, itemId: 'fish', itemCode: 'F1',
+        itemName: 'سمك', unitName: 'كجم', factor: 1, qtyPerPerson: 0.25,
+        substituteItemId: 'tuna', substituteItemName: 'تونة', substituteUnitName: 'كجم', substituteQtyPerPerson: 0.15);
+    await plans.activate(p.planId);
+    // البديل كاملًا: السمك الناقص لا يُمسّ (صرف آخر خمسة كيلو منه يمسّ حدّ الخطر فيُقفل).
+    await MealDispatchRepo(db).savePolicy(const DispensePolicy(mixSubstitute: false));
+  }
+
+  Widget host(Widget child, {bool scroll = true}) => MultiProvider(
+        providers: [
+          Provider<AppDatabase>.value(value: db),
+          Provider<AuthService>.value(value: auth),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          locale: const Locale('ar'),
+          home: Directionality(
+            textDirection: TextDirection.rtl,
+            child: Scaffold(body: scroll ? SingleChildScrollView(child: child) : child),
+          ),
+        ),
+      );
+
+  Future<void> settle(WidgetTester tester, [int ms = 200]) async {
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration(milliseconds: ms)));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tapText(WidgetTester tester, String text, [int ms = 200]) async {
+    await tester.ensureVisible(find.text(text).last);
+    await tester.tap(find.text(text).last);
+    await settle(tester, ms);
+  }
+
+  Future<void> evaluate(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1366, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host(const MealDispatchPanel()));
+    await settle(tester);
+    await tapText(tester, 'تقييم الصرف', 400);
+    await settle(tester, 300);
+  }
+
+  testWidgets('البديل يُعرض للقبول، ثم التأكيد، ثم يُكتب السند', (tester) async {
+    await tester.runAsync(seed);
+    await evaluate(tester);
+    await tapText(tester, 'تنفيذ الصرف وخصم الرصيد');
+    expect(find.textContaining('اقترح النظام صرف الصنف البديل «تونة»'), findsOneWidget);
+    await tapText(tester, 'قبول البدائل والمتابعة');
+    expect(find.textContaining('تنفيذ صرف الوجبة؟'), findsOneWidget);
+    await tapText(tester, 'تأكيد', 800);
+    await settle(tester, 500);
+    final dispatched = await tester.runAsync(() => MealDispatchRepo(db).recent());
+    expect(dispatched, hasLength(1));
+    expect(find.textContaining('صُرفت الوجبة بالسند'), findsOneWidget);
+  });
+
+  testWidgets('رجوعٌ من مراجعة البديل لا يكتب شيئًا', (tester) async {
+    await tester.runAsync(seed);
+    await evaluate(tester);
+    await tapText(tester, 'تنفيذ الصرف وخصم الرصيد');
+    await tapText(tester, 'رجوع');
+    expect(await tester.runAsync(() => MealDispatchRepo(db).recent()), isEmpty);
+  });
+
+  testWidgets('التنبيه: «متابعة» بلا مبرّر تُرفض، وبمبرّرٍ يُنفَّذ ويُحفظ', (tester) async {
+    await tester.runAsync(() async {
+      await seed();
+      await db.into(db.warehouseStockLimits).insert(WarehouseStockLimitsCompanion.insert(
+          id: 'lim', warehouseId: 'w', warehouseName: const Value(wh), itemId: 'rice', minStock: const Value(990)));
+    });
+    await evaluate(tester);
+    await tapText(tester, 'تنفيذ الصرف وخصم الرصيد');
+    await tapText(tester, 'قبول البدائل والمتابعة');
+    expect(find.text('تنبيه — يلزمه مبرّر التجاوز'), findsOneWidget);
+    await tapText(tester, 'متابعة');
+    expect(find.textContaining('اكتب المبرّر'), findsOneWidget);
+    await tester.enterText(find.byType(EditableText).last, 'توريدٌ يصل غدًا');
+    await tapText(tester, 'متابعة', 800);
+    await settle(tester, 500);
+    final head = (await tester.runAsync(() => MealDispatchRepo(db).recent()))!.single;
+    expect((head.decision, head.reason), ('soft', 'توريدٌ يصل غدًا'));
+  });
+
+  testWidgets('القفل يطلب الآمر باسمه وكلمة مروره، والخطأ يُعرض ولا يُكتب شيء', (tester) async {
+    await tester.runAsync(() => seed(rice: 150));
+    await evaluate(tester);
+    await tapText(tester, 'توقيع وتنفيذ الصرف');
+    await tapText(tester, 'قبول البدائل والمتابعة');
+    expect(find.textContaining('كلمة مرور الآمر'), findsOneWidget);
+    // حقول النافذة آخر ثلاثة على الشاشة (خلفها حقول اللوحة): المبرّر، الآمر، كلمة المرور.
+    final fields = find.byType(EditableText);
+    final n = tester.widgetList(fields).length;
+    await tester.enterText(fields.at(n - 3), 'ضرورة ميدانية');
+    await tester.enterText(fields.at(n - 1), 'wrong-pass');
+    await tester.tap(find.text('تحقّق وتوقيع'));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(seconds: 3)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('اسم المستخدم أو كلمة المرور غير صحيحة'), findsOneWidget);
+    await tapText(tester, 'إلغاء');
+    expect(await tester.runAsync(() => MealDispatchRepo(db).recent()), isEmpty);
+  });
+
+  testWidgets('الكسور المتجمّعة تُعرض عند الفتح ولا تُضاف إلا بالزر', (tester) async {
+    await tester.runAsync(() async {
+      await seed();
+      await MealDispatchRepo(db).savePolicy(const DispensePolicy(wholePacks: true, mixSubstitute: false));
+      await db.into(db.mealDispatches).insert(MealDispatchesCompanion.insert(
+          id: 'd0', facilityId: const Value('k1'), facilityName: const Value('مطبخ اللواء'), warehouse: const Value(wh),
+          date: Value(today)));
+      await db.into(db.mealDispatchLines).insert(MealDispatchLinesCompanion.insert(
+          id: 'l0', dispatchId: 'd0', itemId: const Value('tuna'), itemName: const Value('تونة'), carryOut: const Value(30)));
+    });
+    tester.view.physicalSize = const Size(1366, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host(const MealDispatchPanel()));
+    await settle(tester, 400);
+    expect(find.textContaining('تجمّع للمطبخ «مطبخ اللواء» عدد ١ كرتون'), findsOneWidget);
+    await tapText(tester, 'إضافة وتصفير الكسور', 500);
+    await settle(tester, 300);
+    expect(find.text('✔ أُضيفت العبوات المتجمّعة إلى هذا الصرف'), findsOneWidget);
+  });
+
+  testWidgets('«قالبٌ جاهز» يعرض القوالب الأربعة', (tester) async {
+    tester.view.physicalSize = const Size(1366, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host(const MealPlanScreen(), scroll: false));
+    await settle(tester, 300);
+    await tapText(tester, 'قالبٌ جاهز', 300);
+    for (final label in ['القالب القياسي', 'قالب رمضان', 'القالب الصيفي', 'قالب الطوارئ والميدان']) {
+      expect(find.textContaining(label), findsWidgets, reason: label);
+    }
+    await tester.tap(find.text('○  قالب رمضان'));
+    await settle(tester);
+    expect(find.textContaining('◉  قالب رمضان'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('سجل الطهي: تبويب مؤشر الانحراف يُبنى', (tester) async {
+    tester.view.physicalSize = const Size(360, 740);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host(const KitchenLogScreen(), scroll: false));
+    await settle(tester, 300);
+    await tapText(tester, 'مؤشر الانحراف', 300);
+    expect(find.text('مؤشر الانحراف التمويني'), findsOneWidget);
+    expect(find.text('بلا معيار'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+// ==================== END FILE: test/meal_dispatch_flow_test.dart ====================
+
+// ==================== FILE: test/daily_movement_form_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/daily_movement_form.dart';
+import 'package:imdad/domain/print_forms.dart';
+import 'package:imdad/features/reports/daily_movement_form_docs.dart';
+
+DailyMoveLine _m(
+  String type,
+  String item,
+  double qty, {
+  String wh = 'الرئيسي',
+  String dest = '',
+  String party = '',
+  String status = 'COMPLETED',
+  String notes = '',
+  String unit = 'كيس',
+  String date = '2026-06-10',
+}) =>
+    DailyMoveLine(
+      type: type,
+      date: date,
+      refNo: 'R',
+      itemName: item,
+      unitName: unit,
+      qty: qty,
+      warehouse: wh,
+      destWarehouse: dest,
+      party: party,
+      status: status,
+      notes: notes,
+    );
+
+void main() {
+  const day = '2026-06-10';
+
+  group('اختيار الشكل', () {
+    test('المخزن المعيَّن رئيسيًّا ⇒ رئيسي، وغيره فرعي', () {
+      expect(DailyMovementFormBuilder.kindFor(warehouse: 'الرئيسي', mainWarehouse: 'الرئيسي'),
+          DailyFormKind.main);
+      expect(DailyMovementFormBuilder.kindFor(warehouse: 'الثنية', mainWarehouse: 'الرئيسي'),
+          DailyFormKind.sub);
+    });
+
+    test('لا مخزن رئيسي معيَّن ⇒ فرعي', () {
+      expect(DailyMovementFormBuilder.kindFor(warehouse: 'أ', mainWarehouse: null), DailyFormKind.sub);
+      expect(DailyMovementFormBuilder.kindFor(warehouse: 'أ', mainWarehouse: ' '), DailyFormKind.sub);
+    });
+  });
+
+  group('المخزن الرئيسي', () {
+    final moves = [
+      _m('TRANSFER', 'دقيق', 10, dest: 'قطاع العبر'),
+      _m('TRANSFER', 'أرز', 5, dest: 'الخشعة'),
+      _m('OUT', 'سكر', 3, party: 'قتال 4'),
+      _m('IN', 'دجاج', 973, party: 'مشتريات الفرقة', unit: 'حبة'),
+    ];
+    final form = DailyMovementFormBuilder.build(
+        day: day, warehouse: 'الرئيسي', moves: moves, kind: DailyFormKind.main);
+
+    test('ثلاثة أبواب بترتيب: تحويل ← منصرف ← وارد', () {
+      expect([for (final t in form.tables) t.kind], [
+        DailyFormTableKind.transferOut,
+        DailyFormTableKind.issued,
+        DailyFormTableKind.received,
+      ]);
+      expect(form.rowCount, 4);
+    });
+
+    test('الأبواب الثلاثة تبقى ولو فرغ بعضها', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day, warehouse: 'الرئيسي', moves: [_m('OUT', 'سكر', 1, party: 'أ')], kind: DailyFormKind.main);
+      expect(f.tables.length, 3);
+      expect(f.tables.first.isEmpty, isTrue);
+    });
+  });
+
+  group('المخزن الفرعي', () {
+    test('المنصرف وحده إن لم يكن غيره', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الثنية',
+          kind: DailyFormKind.sub,
+          moves: [_m('OUT', 'دقيق', 19, wh: 'الثنية', party: 'فرن الثنية')]);
+      expect(f.tables.map((t) => t.kind), [DailyFormTableKind.issued]);
+    });
+
+    test('تحويلٌ مستلَم يظهر واردًا، وغير المستلَم لا يظهر', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الثنية',
+          kind: DailyFormKind.sub,
+          moves: [
+            _m('OUT', 'دقيق', 1, wh: 'الثنية', party: 'أ'),
+            _m('TRANSFER', 'دجاج', 460, wh: 'الرئيسي', dest: 'الثنية', status: 'RECEIVED'),
+            _m('TRANSFER', 'أرز', 9, wh: 'الرئيسي', dest: 'الثنية', status: 'PENDING'),
+          ]);
+      final recv = f.tables.firstWhere((t) => t.kind == DailyFormTableKind.received);
+      expect(recv.rows.map((r) => r.itemName), ['دجاج']);
+      expect(recv.rows.single.party, 'الرئيسي');
+    });
+
+    test('تحويلٌ صادر قيد الاستلام يظهر بملاحظة', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الرئيسي',
+          kind: DailyFormKind.main,
+          moves: [_m('TRANSFER', 'أرز', 9, dest: 'الثنية', status: 'PENDING', notes: 'عاجل')]);
+      expect(f.tables.first.rows.single.notes, 'عاجل — قيد الاستلام');
+    });
+  });
+
+  group('التصفية والدمج', () {
+    test('المسودات والملغاة والمرفوضة وأوامر الصرف لا تدخل', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الرئيسي',
+          kind: DailyFormKind.main,
+          moves: [
+            for (final s in ['DRAFT', 'CANCELLED', 'REJECTED', 'ORDER'])
+              _m('OUT', 'سكر', 1, party: 'أ', status: s),
+          ]);
+      expect(f.isEmpty, isTrue);
+    });
+
+    test('يوم آخر ومخزن آخر لا يدخلان', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الرئيسي',
+          kind: DailyFormKind.main,
+          moves: [
+            _m('OUT', 'سكر', 1, party: 'أ', date: '2026-06-09'),
+            _m('OUT', 'سكر', 1, party: 'أ', wh: 'غيره'),
+          ]);
+      expect(f.isEmpty, isTrue);
+    });
+
+    test('تاريخٌ بوقتٍ بعده يُحسب لليوم نفسه', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الرئيسي',
+          kind: DailyFormKind.main,
+          moves: [_m('OUT', 'سكر', 1, party: 'أ', date: '2026-06-10T08:00')]);
+      expect(f.rowCount, 1);
+    });
+
+    test('السطور المتطابقة تُدمج بمجموع كمياتها بلا ذيل عشري', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الرئيسي',
+          kind: DailyFormKind.main,
+          moves: [
+            _m('OUT', 'سكر', 0.1, party: 'أ'),
+            _m('OUT', 'سكر', 0.2, party: 'أ'),
+            _m('OUT', 'سكر', 1, party: 'ب'),
+          ]);
+      final rows = f.tables[1].rows;
+      expect(rows.length, 2);
+      expect(rows.first.qty, 0.3);
+      expect([for (final r in rows) r.n], [1, 2]);
+    });
+
+    test('merge:false يُبقي كل سطرٍ على حدة', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الرئيسي',
+          kind: DailyFormKind.main,
+          merge: false,
+          moves: [_m('OUT', 'سكر', 1, party: 'أ'), _m('OUT', 'سكر', 2, party: 'أ')]);
+      expect(f.tables[1].rows.length, 2);
+    });
+
+    test('الجهات تتجمّع متتابعةً بترتيب ظهورها', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'الرئيسي',
+          kind: DailyFormKind.main,
+          moves: [
+            _m('TRANSFER', 'أ', 1, dest: 'س'),
+            _m('TRANSFER', 'ب', 1, dest: 'ص'),
+            _m('TRANSFER', 'ج', 1, dest: 'س'),
+          ]);
+      expect([for (final r in f.tables.first.rows) r.party], ['س', 'س', 'ص']);
+    });
+  });
+
+  group('المتغيّرات', () {
+    test('تُحفظ وتُقرأ، والتالف يرجع إلى الافتراضي', () {
+      const v = DailyFormVars(cableNo: '12', secrecy: 'سري للغاية', mainSigns: [DailySign('أمين', 'نقيب / س')]);
+      final back = DailyFormVars.fromMap(v.toMap());
+      expect(back.cableNo, '12');
+      expect(back.secrecy, 'سري للغاية');
+      expect(back.mainSigns.single.name, 'نقيب / س');
+      expect(DailyFormVars.fromMap({'mainSigns': 'تالف', 'secrecy': 5}).secrecy, 'سري');
+      expect(DailyFormVars.fromMap({}).mainSigns.length, 3);
+    });
+
+    test('قائمة توقيعٍ محفوظة فارغة تبقى فارغة', () {
+      expect(DailyFormVars.fromMap({'mainSigns': []}).mainSigns, isEmpty);
+    });
+  });
+
+  group('الورقة المطبوعة', () {
+    final main = DailyMovementFormBuilder.build(
+        day: day,
+        warehouse: 'المخزن الرئيسي',
+        kind: DailyFormKind.main,
+        moves: [_m('TRANSFER', 'دقيق', 10, wh: 'المخزن الرئيسي', dest: 'قطاع العبر', notes: 'تابع استحقاق')]);
+    const vars = DailyFormVars(cableNo: '77', mainSigns: [DailySign('أمين المخزن', 'نقيب / حمزة'), DailySign('رئيس الشعبة')]);
+
+    test('عنوان الرئيسي والفرعي', () {
+      expect(DailyMovementFormDocs.titleOf(main), contains('الحركة اليومية بـالمخزن الرئيسي'));
+      final sub = DailyMovementFormBuilder.build(
+          day: day, warehouse: 'الثنية', kind: DailyFormKind.sub, moves: const []);
+      expect(DailyMovementFormDocs.titleOf(sub), contains('بالوارد والمنصرف من مخزن الثنية'));
+    });
+
+    test('الأقسام والأعمدة والتواقيع — بلا عمود ملاحظات ولا أسطر حقول', () {
+      final doc = DailyMovementFormDocs.build(main, vars, number: 'ABC123-000004');
+      expect(doc.sections.length, 3);
+      expect(doc.sections.first.title, contains('التحويل المخزني من المخزن الرئيسي'));
+      expect(doc.sections.first.headers, ['م', 'الصنف', 'الكمية', 'الوحدة', 'تحويل إلى']);
+      expect(doc.sections.first.rows.single[4], 'قطاع العبر');
+      expect(doc.signatureLines, ['أمين المخزن\nنقيب / حمزة', 'رئيس الشعبة']);
+      expect((doc.showInfo, doc.compact, doc.docNumber), (false, true, 'ABC123-000004'));
+    });
+
+    test('تحويلٌ لم يُستلم يبقى ظاهرًا بعد حذف عمود الملاحظات', () {
+      final f = DailyMovementFormBuilder.build(
+          day: day,
+          warehouse: 'المخزن الرئيسي',
+          kind: DailyFormKind.main,
+          moves: [_m('TRANSFER', 'دقيق', 10, wh: 'المخزن الرئيسي', dest: 'قطاع العبر', status: 'PENDING')]);
+      expect(DailyMovementFormDocs.build(f, vars).sections.first.rows.single[4], 'قطاع العبر (قيد الاستلام)');
+    });
+
+    test('جميع المخازن: الأبواب مدموجة وعمودٌ للمخزن', () {
+      final a = DailyMovementFormBuilder.build(
+          day: day, warehouse: 'أ', kind: DailyFormKind.main, moves: [_m('OUT', 'أرز', 5, wh: 'أ', party: 'س١')]);
+      final b = DailyMovementFormBuilder.build(
+          day: day, warehouse: 'ب', kind: DailyFormKind.main, moves: [_m('OUT', 'سكر', 3, wh: 'ب', party: 'س٢')]);
+      final all = DailyMovementFormBuilder.combine(day, [a, b]);
+      final doc = DailyMovementFormDocs.build(all, vars, signWarehouse: 'أ');
+      expect(doc.title, contains('لجميع المخازن'));
+      final issued = doc.sections[1];
+      expect(issued.headers, ['م', 'الصنف', 'المخزن', 'الكمية', 'الوحدة', 'منصرف إلى']);
+      expect([for (final r in issued.rows) (r[0], r[2])], [('1', 'أ'), ('2', 'ب')]);
+    });
+
+    test('تواقيع مخزنٍ بعينه تغلب شكله، وخانة «أمين» تأخذ مدير المستودع', () {
+      const v = DailyFormVars(
+        mainSigns: [DailySign('أمين المخزن'), DailySign('ركن الإمداد', 'عقيد / ص')],
+        warehouseSigns: {
+          'الثنية': [DailySign('أمين مخزن الثنية')],
+        },
+      );
+      expect(
+          DailyMovementFormDocs.signatures(v, DailyFormKind.main,
+              warehouse: 'الرئيسي', managers: {'الرئيسي': 'ملازم / ح'}),
+          ['أمين المخزن\nملازم / ح', 'ركن الإمداد\nعقيد / ص']);
+      expect(
+          DailyMovementFormDocs.signatures(v, DailyFormKind.sub, warehouse: 'الثنية', managers: {'الثنية': 'نقيب / ع'}),
+          ['أمين مخزن الثنية\nنقيب / ع']);
+      final back = DailyFormVars.fromMap(v.toMap());
+      expect(back.signsFor('الثنية', DailyFormKind.main).single.role, 'أمين مخزن الثنية');
+    });
+
+    test('للنموذجين مفتاحان في فهرس المطبوعات', () {
+      expect(PrintForms.has(PrintForms.dailyMovementMain), isTrue);
+      expect(PrintForms.has(PrintForms.dailyMovementSub), isTrue);
+      expect(DailyMovementFormDocs.formKeyOf(DailyFormKind.sub), PrintForms.dailyMovementSub);
+    });
+  });
+}
+// ==================== END FILE: test/daily_movement_form_test.dart ====================
+
+// ==================== FILE: test/daily_movement_ledger_test.dart ====================
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/domain/cylinders.dart';
+import 'package:imdad/domain/daily_movement_ledger.dart';
+
+LedgerLine _l(
+  LedgerKind kind,
+  double base, {
+  String item = 'i1',
+  String name = 'دقيق',
+  String unit = 'كيس',
+  double? qty,
+  String wh = 'الرئيسي',
+  String dest = '',
+  String party = '',
+  String status = 'COMPLETED',
+  String notes = '',
+  String action = '',
+  bool damaged = false,
+  String ref = '',
+}) =>
+    LedgerLine(
+      kind: kind,
+      itemId: item,
+      itemName: name,
+      unitName: unit,
+      qty: qty ?? base.abs(),
+      baseQty: base,
+      warehouse: wh,
+      destWarehouse: dest,
+      party: party,
+      status: status,
+      notes: notes,
+      cylinderAction: action,
+      damaged: damaged,
+      refNo: ref,
+    );
+
+DailyLedger _build(List<LedgerLine> lines,
+        {Map<String, double> prev = const {}, Map<String, LedgerItem> items = const {}, String wh = 'الرئيسي', bool merge = true}) =>
+    DailyLedgerBuilder.build(day: '2026-06-10', warehouse: wh, lines: lines, prevBase: prev, items: items, merge: merge);
+
+void main() {
+  group('الأثر على الرصيد (يطابق حساب الأرصدة)', () {
+    test('وارد يزيد، صادر ينقص، والمتبقي سلسلةٌ لكل صنف', () {
+      final r = _build([
+        _l(LedgerKind.receipt, 100, party: 'مورّد', ref: '1'),
+        _l(LedgerKind.issue, 30, party: 'قتال 4', ref: '2'),
+      ], prev: {'i1': 50});
+      expect(r.rows.length, 2);
+      // الزيادة قبل النقصان مهما كان ترتيب الإدخال.
+      expect(r.rows[0].moveType, 'وارد من مورّد');
+      expect([r.rows[0].prevQty, r.rows[0].remainQty], [50, 150]);
+      expect(r.rows[1].moveType, 'منصرف إلى قتال 4');
+      expect([r.rows[1].prevQty, r.rows[1].remainQty], [150, 120]);
+    });
+
+    test('تحويل صادر ينقص ولو قيد الاستلام، وبملاحظة', () {
+      final r = _build([_l(LedgerKind.transfer, 10, dest: 'الخشعة', status: 'PENDING')], prev: {'i1': 25});
+      expect(r.rows.single.moveType, 'تحويل إلى الخشعة');
+      expect(r.rows.single.remainQty, 15);
+      expect(r.rows.single.notes, 'قيد الاستلام');
+    });
+
+    test('تحويل مرفوض أو ملغى لا يظهر', () {
+      for (final s in ['REJECTED', 'CANCELLED']) {
+        expect(_build([_l(LedgerKind.transfer, 10, dest: 'أ', status: s)]).isEmpty, isTrue, reason: s);
+      }
+    });
+
+    test('تحويل وارد يزيد باستلامه فقط: «وارد من المخزن الرئيسي»', () {
+      final lines = [
+        _l(LedgerKind.transfer, 460, wh: 'الرئيسي', dest: 'الثنية', status: 'RECEIVED'),
+        _l(LedgerKind.transfer, 9, item: 'i2', name: 'أرز', wh: 'الرئيسي', dest: 'الثنية', status: 'PENDING'),
+      ];
+      final r = _build(lines, wh: 'الثنية', prev: {'i1': 10});
+      expect(r.rows.length, 1);
+      expect(r.rows.single.moveType, 'وارد من الرئيسي');
+      expect(r.rows.single.remainQty, 470);
+    });
+
+    test('مرتجع من وحدة يزيد، والتالف لا يزيد ويظهر «تالف من»', () {
+      final r = _build([
+        _l(LedgerKind.returnFromUnit, 5, party: 'فرن'),
+        _l(LedgerKind.returnFromUnit, 2, party: 'مطبخ', damaged: true),
+      ], prev: {'i1': 10});
+      expect(r.rows[0].moveType, 'مرتجع من فرن');
+      expect(r.rows[0].remainQty, 15);
+      final dmg = r.rows.firstWhere((x) => x.moveType == 'تالف من مطبخ');
+      expect(dmg.deltaBase, 0);
+      expect(dmg.prevQty, dmg.remainQty);
+      expect(dmg.moveQty, 2);
+    });
+
+    test('مرتجع إلى مورّد ينقص', () {
+      final r = _build([_l(LedgerKind.returnToSupplier, 4, party: 'مورّد')], prev: {'i1': 10});
+      expect(r.rows.single.moveType, 'مرتجع إلى مورّد');
+      expect(r.rows.single.remainQty, 6);
+    });
+
+    test('تسوية الجرد بإشارتها: زيادة وعجز', () {
+      final r = _build([
+        _l(LedgerKind.adjustment, 3, item: 'a', name: 'أ'),
+        _l(LedgerKind.adjustment, -2, item: 'b', name: 'ب'),
+      ], prev: {'a': 1, 'b': 5});
+      expect(r.rows[0].moveType, 'تسوية جرد — زيادة');
+      expect(r.rows[0].remainQty, 4);
+      expect(r.rows[1].moveType, 'تسوية جرد — عجز');
+      expect(r.rows[1].moveQty, 2);
+      expect(r.rows[1].remainQty, 3);
+    });
+
+    test('المسودات وأوامر الصرف والملغاة لا تدخل', () {
+      for (final s in ['DRAFT', 'ORDER', 'CANCELLED', 'REJECTED']) {
+        expect(_build([_l(LedgerKind.issue, 1, party: 'أ', status: s)]).isEmpty, isTrue, reason: s);
+      }
+    });
+
+    test('حركة مستودعٍ آخر لا تدخل', () {
+      expect(_build([_l(LedgerKind.issue, 1, party: 'أ', wh: 'غيره')]).isEmpty, isTrue);
+    });
+  });
+
+  group('أسطوانات الغاز', () {
+    test('الاستبدال والإرسال للتعبئة وعودتها لا تغيّر العدد وتظهر بنوعها', () {
+      final r = _build([
+        _l(LedgerKind.issue, 3, party: 'مطبخ', action: CylAction.exchange),
+        _l(LedgerKind.issue, 2, party: 'مورّد الغاز', action: CylAction.sendRefill),
+        _l(LedgerKind.receipt, 2, party: 'مورّد الغاز', action: CylAction.refill),
+      ], prev: {'i1': 20});
+      expect(r.rows.length, 3);
+      expect(r.rows.every((x) => x.deltaBase == 0 && x.remainQty == 20), isTrue);
+      expect(r.rows.map((x) => x.moveType), containsAll([
+        'منصرف إلى مطبخ (استبدال)',
+        'منصرف إلى مورّد الغاز (إرسال للتعبئة)',
+        'عودة من التعبئة — مورّد الغاز',
+      ]));
+    });
+
+    test('تسليم عهدة وشراء جديد ينقصان ويزيدان العدد', () {
+      final r = _build([
+        _l(LedgerKind.receipt, 10, party: 'مورّد', action: CylAction.receiveFull),
+        _l(LedgerKind.issue, 4, party: 'مطبخ', action: CylAction.issueFull),
+      ], prev: {'i1': 0});
+      expect(r.rows[0].moveType, 'وارد من مورّد (شراء ممتلئة)');
+      expect(r.rows[1].moveType, 'منصرف إلى مطبخ (عهدة ممتلئة)');
+      expect(r.rows[1].remainQty, 6);
+    });
+
+    test('تحويل أسطوانات ممتلئة يحمل حالتها', () {
+      final r = _build([_l(LedgerKind.transfer, 2, dest: 'أ', action: CylAction.transferFull)], prev: {'i1': 5});
+      expect(r.rows.single.moveType, 'تحويل إلى أ (تحويل ممتلئة)');
+    });
+  });
+
+  group('الوحدات والدمج والترتيب', () {
+    test('المتبقي بوحدة العرض، والحركة بوحدة السند', () {
+      const item = LedgerItem(
+        id: 'i1',
+        name: 'دقيق',
+        baseUnit: 'كجم',
+        reportUnit: 'كيس',
+        unitFactors: {'كجم': 1, 'كيس': 50},
+      );
+      final r = _build([_l(LedgerKind.issue, 100, qty: 2, unit: 'كيس', party: 'أ')],
+          prev: {'i1': 500}, items: {'i1': item});
+      final row = r.rows.single;
+      expect([row.prevQty, row.prevUnit], [10, 'كيس']);
+      expect([row.moveQty, row.moveUnit], [2, 'كيس']);
+      expect([row.remainQty, row.remainUnit], [8, 'كيس']);
+    });
+
+    test('وحدة عرض مجهولة تعود إلى الأساسية', () {
+      const item = LedgerItem(id: 'i1', name: 'دقيق', baseUnit: 'كجم', reportUnit: 'طن');
+      expect(item.display(5).unit, 'كجم');
+    });
+
+    test('السطور المتطابقة تُدمج بمجموعها بلا ذيل عشري', () {
+      final r = _build([
+        _l(LedgerKind.issue, 0.1, party: 'أ'),
+        _l(LedgerKind.issue, 0.2, party: 'أ'),
+        _l(LedgerKind.issue, 1, party: 'ب'),
+      ], prev: {'i1': 10});
+      expect(r.rows.length, 2);
+      expect(r.rows.first.moveQty, 0.3);
+      expect(r.rows.last.remainQty, 8.7);
+    });
+
+    test('merge:false يُبقيها منفصلة', () {
+      final r = _build([_l(LedgerKind.issue, 1, party: 'أ'), _l(LedgerKind.issue, 2, party: 'أ')],
+          prev: {'i1': 10}, merge: false);
+      expect(r.rows.length, 2);
+    });
+
+    test('الأصناف بترتيب الاسم والترقيم متصل، وصنفٌ بلا رصيدٍ سابق يبدأ من صفر', () {
+      final r = _build([
+        _l(LedgerKind.receipt, 5, item: 'b', name: 'ملح', party: 'م'),
+        _l(LedgerKind.receipt, 7, item: 'a', name: 'دقيق', party: 'م'),
+      ]);
+      expect([for (final x in r.rows) x.n], [1, 2]);
+      expect(r.rows.first.itemName, 'دقيق');
+      expect(r.rows.first.prevQty, 0);
+      expect(r.rows.first.remainQty, 7);
+    });
+
+    test('إجمالي الأثر = المتبقي الأخير − السابق لكل صنف', () {
+      final r = _build([
+        _l(LedgerKind.receipt, 40, party: 'م'),
+        _l(LedgerKind.issue, 15, party: 'أ'),
+        _l(LedgerKind.transfer, 5, dest: 'ب'),
+        _l(LedgerKind.returnToSupplier, 2, party: 'م'),
+      ], prev: {'i1': 100});
+      final delta = r.rows.fold<double>(0, (t, x) => t + x.deltaBase);
+      expect(r.rows.last.remainQty, 100 + delta);
+      expect(r.rows.last.remainQty, 118);
+    });
+  });
+}
+// ==================== END FILE: test/daily_movement_ledger_test.dart ====================
+
+// ==================== FILE: test/daily_movement_ledger_repo_test.dart ====================
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:imdad/data/db/app_database.dart';
+import 'package:imdad/data/repos/catalog_repo.dart';
+import 'package:imdad/data/repos/daily_ledger_repo.dart';
+import 'package:imdad/data/repos/movements_repo.dart';
+import 'package:imdad/domain/daily_movement_ledger.dart';
+
+/// رصيد أول اليوم في كشف الحركة يجب أن يطابق شاشة الأرصدة حرفيًّا: الاستعلام
+/// نسخةٌ من `MovementsRepo._balanceRows` بزيادة شرط التاريخ.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late MovementsRepo mv;
+  late CatalogRepo catalog;
+  late DailyLedgerRepo repo;
+
+  setUp(() {
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    mv = MovementsRepo(db);
+    catalog = CatalogRepo(db);
+    repo = DailyLedgerRepo(db);
+  });
+
+  tearDown(() => db.close());
+
+  Future<String> item(String code, String name) => catalog.saveItem(
+        code: code,
+        name: name,
+        baseUnit: 'كجم',
+        units: const [ItemUnit(name: 'كجم', factor: 1, isBase: true)],
+      );
+
+  DocLineInput line(String id, String code, String name, double qty) => DocLineInput(
+        itemId: id,
+        itemCode: code,
+        itemName: name,
+        unitName: 'كجم',
+        factor: 1,
+        qty: qty,
+      );
+
+  test('بعد كل الحركات يطابق الرصيدُ شاشةَ الأرصدة (وارد/صرف/مرتجع/تالف/تحويل)', () async {
+    final rice = await item('1', 'أرز');
+    final oil = await item('2', 'زيت');
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    await catalog.saveWarehouse(code: 'W2', name: 'الفرع');
+
+    await mv.saveReceipt(
+        warehouse: 'الرئيسي',
+        supplier: 'م',
+        date: '2026-09-01',
+        lines: [line(rice, '1', 'أرز', 100), line(oil, '2', 'زيت', 50)]);
+    await mv.saveIssue(
+        warehouse: 'الرئيسي', recipientDisplay: 'قتال 4', date: '2026-09-02', lines: [line(rice, '1', 'أرز', 30)]);
+    await mv.saveReturn(
+        warehouse: 'الرئيسي', party: 'قتال 4', date: '2026-09-03', lines: [line(rice, '1', 'أرز', 5)]);
+    await mv.saveReturn(
+        warehouse: 'الرئيسي',
+        party: 'قتال 4',
+        date: '2026-09-03',
+        condition: 'تالفة',
+        lines: [line(rice, '1', 'أرز', 7)]);
+    await mv.saveTransfer(
+        fromWarehouse: 'الرئيسي', toWarehouse: 'الفرع', date: '2026-09-04', lines: [line(oil, '2', 'زيت', 20)]);
+
+    for (final wh in ['الرئيسي', 'الفرع']) {
+      expect(await repo.balancesBefore(day: '2099-01-01', warehouse: wh), await mv.balances(warehouse: wh),
+          reason: wh);
+    }
+  });
+
+  test('الرصيد أول اليوم يستثني حركة اليوم وما بعده، ويشمل ما قبله', () async {
+    final rice = await item('1', 'أرز');
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    await mv.saveReceipt(
+        warehouse: 'الرئيسي', supplier: 'م', date: '2026-09-01', lines: [line(rice, '1', 'أرز', 100)]);
+    await mv.saveIssue(
+        warehouse: 'الرئيسي', recipientDisplay: 'أ', date: '2026-09-02', lines: [line(rice, '1', 'أرز', 30)]);
+    await mv.saveReceipt(
+        warehouse: 'الرئيسي', supplier: 'م', date: '2026-09-03', lines: [line(rice, '1', 'أرز', 9)]);
+
+    expect((await repo.balancesBefore(day: '2026-09-02', warehouse: 'الرئيسي'))[rice], 100);
+    expect((await repo.balancesBefore(day: '2026-09-03', warehouse: 'الرئيسي'))[rice], 70);
+    expect((await repo.balancesBefore(day: '2026-09-01', warehouse: 'الرئيسي'))[rice], isNull);
+  });
+
+  test('كشف يوم: المتبقي السابق + الأثر = المتبقي، وهو رصيد اليوم نفسه', () async {
+    final rice = await item('1', 'أرز');
+    await catalog.saveWarehouse(code: 'W1', name: 'الرئيسي');
+    await mv.saveReceipt(
+        warehouse: 'الرئيسي', supplier: 'م', date: '2026-09-01', lines: [line(rice, '1', 'أرز', 100)]);
+    await mv.saveIssue(
+        warehouse: 'الرئيسي', recipientDisplay: 'قتال 4', date: '2026-09-02', lines: [line(rice, '1', 'أرز', 30)]);
+    await mv.saveReceipt(
+        warehouse: 'الرئيسي', supplier: 'مورّد', date: '2026-09-02', lines: [line(rice, '1', 'أرز', 10)]);
+
+    final data = await repo.load(day: '2026-09-02', warehouse: 'الرئيسي');
+    final l = DailyLedgerBuilder.build(
+      day: '2026-09-02',
+      warehouse: 'الرئيسي',
+      lines: data.lines,
+      prevBase: data.prevBase,
+      items: data.items,
+    );
+    expect(l.rows.map((r) => r.moveType), ['وارد من مورّد', 'منصرف إلى قتال 4']);
+    expect(l.rows.first.prevQty, 100);
+    expect(l.rows.last.remainQty, 80);
+    // آخر متبقٍّ في الكشف = رصيد المستودع بعد حركات اليوم.
+    expect((await mv.balances(warehouse: 'الرئيسي'))[rice], 80);
+  });
+}
+// ==================== END FILE: test/daily_movement_ledger_repo_test.dart ====================

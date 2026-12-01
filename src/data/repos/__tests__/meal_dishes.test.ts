@@ -28,6 +28,7 @@ import { NativeDatabase, Value } from '../../db/sqlite_driver';
 import { CatalogRepo } from '../catalog_repo';
 import { DailyRepo } from '../daily_repo';
 import { MealPlanRepo } from '../meal_plan_repo';
+import { SettingsRepo } from '../settings_repo';
 
 function expectCloseTo(
   actual: number,
@@ -379,8 +380,54 @@ describe('meal_dishes_test', () => {
       await db.close();
     });
 
-    // MISSING: lib/data/repos/daily_repo.dart
-    it.skip('توليد أسبوع، ثم تغيير طبق يومٍ يعيد التوزيع والمجموع ثابت', () => {});
+    const total = async (planId: string, itemId: string): Promise<number> =>
+      (await repo.entries(planId))
+        .filter((e) => e.itemId === itemId)
+        .reduce((s, e) => s + e.qtyPerPerson, 0);
+
+    it('توليد أسبوع، ثم تغيير طبق يومٍ يعيد التوزيع والمجموع ثابت', async () => {
+      // ٢٠٢٦-١٠-٣١ سبت ⇒ السبت والإثنين: قشطة.
+      const res = await repo.generateFromDishes({
+        days: 7,
+        set: DishMealSet.standard,
+        name: 'أسبوع',
+        startDate: '2026-10-31',
+      });
+      expect(res.result.ok, res.result.error).toBe(true);
+      const id = res.result.planId;
+      const cream = (await repo.entries(id)).filter((e) => e.itemId === 'cream');
+      expect(new Set(cream.map((e) => e.entryDate))).toEqual(
+        new Set(['2026-10-31', '2026-11-02']),
+      );
+      expectCloseTo(await total(id, 'cream'), (10 / 30) * 7, 1e-6);
+      expectCloseTo(
+        await total(id, 'tea'),
+        (0.6 / 30) * 7,
+        1e-4,
+        'التابع يوميًّا (تقريب ست خانات لكل سطر)',
+      );
+
+      const r2 = await repo.setDishSlot({
+        planId: id,
+        date: '2026-11-04',
+        meal: 'BREAKFAST',
+        dishIds: ['cr'],
+      });
+      expect(r2.result.ok, r2.result.error).toBe(true);
+      const after = (await repo.entries(id)).filter((e) => e.itemId === 'cream');
+      expect(after).toHaveLength(3);
+      expectCloseTo(
+        await total(id, 'cream'),
+        (10 / 30) * 7,
+        1e-6,
+        'المستحق نفسه على ثلاث مرات',
+      );
+
+      await repo.delete(id);
+      expect(
+        id in (await new SettingsRepo(db).read(MealPlanRepo.dishPlansKey)),
+      ).toBe(false);
+    });
 
     it('بلا مقررات فعّالة لا تُولَّد خطة', async () => {
       await db.delete(db.entitlements).go();

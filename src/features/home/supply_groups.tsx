@@ -5,6 +5,7 @@ import { KitchensScreen } from '../catalog/kitchens_screen';
 import { SuppliersScreen } from '../catalog/suppliers_screen';
 import { UnitsScreen } from '../catalog/units_screen';
 import { WarehousesScreen } from '../catalog/warehouses_screen';
+import { DailyOperationsScreen } from '../daily/daily_operations_screen';
 import { RatiosScreen } from '../daily/ratios_screen';
 import { StrengthScreen } from '../daily/strength_screen';
 import { DestructionScreen } from '../inventory/destruction_screen';
@@ -22,7 +23,6 @@ import {
   BalancesScreen,
   CampLedgerScreen,
   CampSettlementScreen,
-  DailyOperationsScreen,
   ExecutiveCmdScreen,
   HealthOpsScreen,
   ReportsCenterScreen,

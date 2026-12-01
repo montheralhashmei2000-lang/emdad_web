@@ -67,10 +67,8 @@ import {
   FuelUnitsScreen,
   FuelVehiclesScreen,
   FuelWarehousesScreen,
-  KitchenLogScreen,
   LinkArmamentScreen,
   LinkFinancesScreen,
-  MealDispatchScreen,
   PersonnelStrengthScreen,
   ReportsCenterScreen,
   SettingsScreen,
@@ -83,6 +81,8 @@ import { KitchensScreen } from '../catalog/kitchens_screen';
 import { SuppliersScreen } from '../catalog/suppliers_screen';
 import { UnitsScreen } from '../catalog/units_screen';
 import { WarehousesScreen } from '../catalog/warehouses_screen';
+import { KitchenLogScreen } from '../daily/kitchen_log_screen';
+import { MealDispatchScreen } from '../daily/meal_dispatch_screen';
 import { MealPlanScreen } from '../daily/meal_plan_screen';
 import { RatiosScreen } from '../daily/ratios_screen';
 import { StrengthScreen } from '../daily/strength_screen';

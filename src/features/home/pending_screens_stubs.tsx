@@ -41,38 +41,6 @@ export function showSearchModal(_options: {
   showImdToast('// MISSING: lib/features/search/search_modal.dart');
 }
 
-// ═════════ المرحلة 16: التشغيل اليومي والوجبات ═════════
-
-// MISSING: lib/features/daily/meal_dispatch_screen.dart
-export function MealDispatchScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/daily/meal_dispatch_screen.dart"
-      screenName="MealDispatchScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/daily/kitchen_log_screen.dart
-export function KitchenLogScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/daily/kitchen_log_screen.dart"
-      screenName="KitchenLogScreen"
-    />
-  );
-}
-
-// MISSING: lib/features/daily/daily_operations_screen.dart
-export function DailyOperationsScreen() {
-  return (
-    <MissingScreenStub
-      sourcePath="lib/features/daily/daily_operations_screen.dart"
-      screenName="DailyOperationsScreen"
-    />
-  );
-}
-
 // ═════════ المرحلة 17: التقارير وحساب المعسكر ═════════
 
 // MISSING: lib/features/reports/balances_screen.dart

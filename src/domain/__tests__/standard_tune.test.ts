@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AppDatabase } from '../../data/db/app_database';
 import { NativeDatabase } from '../../data/db/sqlite_driver';
+import { DailyRepo } from '../../data/repos/daily_repo';
+import { MealDispatchRepo } from '../../data/repos/meal_dispatch_repo';
 import { MealPlanRepo } from '../../data/repos/meal_plan_repo';
 import { StandardScale } from '../entitlements';
 import {
@@ -192,14 +194,44 @@ describe('standard_tune_test', () => {
       await db.close();
     });
 
-    // MISSING: lib/data/repos/meal_dispatch_repo.dart
-    it.skip('يُحفظ ويُقرأ ويُدقَّق، وإعادة الافتراضي تمحوه', () => {});
+    it('يُحفظ ويُقرأ ويُدقَّق، وإعادة الافتراضي تمحوه', async () => {
+      const repo = new MealDispatchRepo(db);
+      expect(
+        await repo.saveTemplateTune(StdTemplate.standard, new StdTune({ pct: 70 })),
+      ).toBeNull();
+      expect((await repo.standardOverrides()).of(StdTemplate.standard).pct).toBe(
+        70,
+      );
+      const audit = await db.select(db.auditLogs).get();
+      expect(audit.some((a) => a.action === 'ration.template_tune')).toBe(true);
+      expect(
+        await repo.saveTemplateTune(StdTemplate.standard, StdTune.none),
+      ).toBeNull();
+      expect((await repo.standardOverrides()).byTemplate).toEqual({});
+    });
 
-    // MISSING: lib/data/repos/meal_dispatch_repo.dart
-    it.skip('نسبة خارج المدى تُرفض ولا تُحفظ', () => {});
+    it('نسبة خارج المدى تُرفض ولا تُحفظ', async () => {
+      const repo = new MealDispatchRepo(db);
+      expect(
+        await repo.saveTemplateTune(StdTemplate.standard, new StdTune({ pct: 5 })),
+      ).not.toBeNull();
+      expect((await repo.standardOverrides()).byTemplate).toEqual({});
+    });
 
-    // MISSING: lib/data/repos/daily_repo.dart
-    it.skip('نسب الاستحقاق: كميةٌ سالبة ومعاملٌ صفري يُصحَّحان', () => {});
+    it('نسب الاستحقاق: كميةٌ سالبة ومعاملٌ صفري يُصحَّحان', async () => {
+      const daily = new DailyRepo(db);
+      await daily.saveEntitlement({
+        itemId: 'i1',
+        itemName: 'أرز',
+        qtyPerPerson: -5,
+        measureUnitName: 'كجم',
+        measureFactor: 0,
+      });
+      const all = await daily.entitlements();
+      expect(all).toHaveLength(1);
+      expect(all[0].qtyPerPerson).toBe(0);
+      expect(all[0].measureFactor).toBe(1);
+    });
 
     it('الخطة الخاصة بالمرفق تغلب الخطة العامة المتداخلة', async () => {
       const plans = new MealPlanRepo(db);

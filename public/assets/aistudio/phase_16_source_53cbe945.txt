@@ -1,0 +1,4706 @@
+// المرحلة 16 — صرف الوجبات وسجل المطبخ والعمليات اليومية — الشيفرة المصدرية (Dart)
+// عدد الملفات: 14
+// فهرس الملفات:
+//   - lib/data/repos/meal_dispatch_repo.dart (932 سطر)
+//   - lib/data/repos/daily_repo.dart (339 سطر)
+//   - lib/data/repos/daily_ledger_repo.dart (203 سطر)
+//   - lib/domain/daily_movement_form.dart (480 سطر)
+//   - lib/domain/daily_movement_ledger.dart (437 سطر)
+//   - lib/features/daily/meal_dispatch_panel.dart (772 سطر)
+//   - lib/features/daily/meal_dispatch_dialogs.dart (369 سطر)
+//   - lib/features/daily/meal_dispatch_screen.dart (24 سطر)
+//   - lib/features/daily/kitchen_log_screen.dart (585 سطر)
+//   - lib/features/daily/daily_operations_screen.dart (75 سطر)
+//   - lib/features/daily/carry_notice.dart (59 سطر)
+//   - lib/features/daily/owned_controllers.dart (33 سطر)
+//   - lib/features/reports/daily_movement_form_dialog.dart (112 سطر)
+//   - lib/features/reports/daily_movement_form_docs.dart (240 سطر)
+
+
+// ==================== FILE: lib/data/repos/meal_dispatch_repo.dart ====================
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../../core/security/esign.dart';
+import '../../domain/entitlements.dart' as ent;
+import '../../domain/esign_policy.dart';
+import '../../domain/issue_rules.dart';
+import '../../domain/meal_plan.dart';
+import '../../domain/official_rations.dart';
+import '../../domain/ration_dispenser.dart';
+import '../../domain/stock_forecast.dart';
+import '../../domain/unit_carry.dart';
+import '../../domain/warehouse_limits.dart';
+import '../db/app_database.dart';
+import 'audit_repo.dart';
+import 'catalog_repo.dart';
+import 'daily_repo.dart';
+import 'issue_duplicates.dart';
+import 'meal_plan_repo.dart';
+import 'movements_repo.dart';
+import 'settings_repo.dart';
+
+/// تقييم صرف وجبةٍ قبل تنفيذه — كل ما تعرضه الشاشة وما يُعاد فحصه عند التنفيذ.
+class DispatchPreview {
+  const DispatchPreview({
+    required this.facilityId,
+    required this.facilityName,
+    required this.facilityType,
+    required this.date,
+    required this.mealType,
+    required this.warehouse,
+    required this.headcount,
+    required this.dayStrength,
+    required this.policy,
+    required this.plan,
+    required this.bom,
+    required this.evaluation,
+    required this.verdicts,
+    required this.ruleWarnings,
+    required this.ruleLocks,
+    this.addCarried = true,
+    this.carryAlerts = const [],
+    this.unitMode = DispenseUnitMode.auto,
+    this.edits = const {},
+    this.editErrors = const [],
+    this.duplicates = const [],
+    this.blockedBy,
+    this.error,
+  });
+
+  const DispatchPreview.failed(String message)
+      : facilityId = '',
+        facilityName = '',
+        facilityType = '',
+        date = '',
+        mealType = '',
+        warehouse = '',
+        headcount = 0,
+        dayStrength = 0,
+        policy = DispensePolicy.defaults,
+        plan = null,
+        bom = const [],
+        evaluation = null,
+        verdicts = const [],
+        ruleWarnings = const [],
+        ruleLocks = const [],
+        addCarried = true,
+        carryAlerts = const [],
+        unitMode = DispenseUnitMode.auto,
+        edits = const {},
+        editErrors = const [],
+        duplicates = const [],
+        blockedBy = null,
+        error = message;
+
+  final String facilityId;
+  final String facilityName;
+  final String facilityType;
+  final String date;
+  final String mealType;
+  final String warehouse;
+  final double headcount;
+  final double dayStrength;
+  final DispensePolicy policy;
+  final MealPlan? plan;
+  final List<BomItemEntry> bom;
+  final RationDispenseEvaluation? evaluation;
+  final List<IssueVerdict> verdicts;
+  final List<String> ruleWarnings;
+  final List<String> ruleLocks;
+
+  /// هل دخل المرحَّل هذا الصرف («إضافة وتصفير الكسور»)؟ يُعاد التقييم عند التنفيذ به نفسه.
+  final bool addCarried;
+
+  /// ما تجمّع للمطبخ عبواتٍ كاملة من الكسور المرحّلة قبل هذا الصرف.
+  final List<CarryAlert> carryAlerts;
+
+  /// بأي وحدةٍ تُكتب سطور السند.
+  final DispenseUnitMode unitMode;
+
+  /// الكميات التي عدّلها الأمين (بوحدة الأساس) — تُعاد بها إعادة التقييم عند التنفيذ.
+  final Map<String, double> edits;
+
+  /// ما رُفض من تعديلات الكميات (صفر، أو فوق الرصيد).
+  final List<String> editErrors;
+
+  /// سندات صرفٍ سابقة لهذا المرفق في اليوم: الوجبة نفسها، أو الأصناف والكميات نفسها.
+  final List<DispatchDuplicate> duplicates;
+
+  /// البدائل التلقائية في هذا الصرف — تُعرض للأمين ليقبلها قبل التنفيذ.
+  List<PlannedDeduction> get substitutions =>
+      evaluation == null ? const [] : [for (final d in evaluation!.deductions) if (d.isSubstituted) d];
+
+  /// النقص في أصنافٍ تكميلية: يُصرف المتاح وحده — تحذيرٌ لا يمنع.
+  List<PlannedDeduction> get partials =>
+      evaluation == null ? const [] : [for (final d in evaluation!.deductions) if (d.kind == DeductionKind.partial) d];
+
+  /// منعٌ مطلق من قواعد الجهة — لا يتجاوزه توقيع.
+  final String? blockedBy;
+
+  /// ما منع التقييم أصلًا (لا خطة، لا قوة…).
+  final String? error;
+
+  bool get ok => error == null && evaluation != null;
+
+  /// الدرجة الإجمالية: الأشدّ من أحكام السطور وقواعد الجهة.
+  RuleDecision get decision {
+    var d = IssueRules.overall(verdicts);
+    if (ruleLocks.isNotEmpty) d = d.max(RuleDecision.hardLockRequiresOwnerSign);
+    if (ruleWarnings.isNotEmpty) d = d.max(RuleDecision.softWarningRequiresReason);
+    // تعديلٌ يدويٌّ للكمية وتكرارُ صرفٍ سابق: لا يمرّان بلا مبرر مكتوب.
+    if (edits.isNotEmpty || duplicates.isNotEmpty) d = d.max(RuleDecision.softWarningRequiresReason);
+    return d;
+  }
+
+  /// يمكن التنفيذ (بمبرر أو توقيع إن لزما)؟
+  bool get executable =>
+      ok && blockedBy == null && editErrors.isEmpty && evaluation!.canProceed && evaluation!.totalsByItem.isNotEmpty;
+
+  /// أسباب الدرجة مجموعةً للعرض.
+  List<String> get decisionReasons => [
+        for (final v in verdicts)
+          for (final r in v.reasons) '${v.itemName}: $r',
+        ...ruleLocks,
+        ...ruleWarnings,
+        for (final d in duplicates) d.message,
+        for (final e in edits.entries)
+          if (evaluation?.totalsByItem.containsKey(e.key) ?? false) 'كمية معدّلة يدويًا: ${_nameOf(e.key)} إلى ${e.value}',
+      ];
+
+  String _nameOf(String id) =>
+      evaluation?.deductions.where((d) => d.itemId == id).firstOrNull?.itemName ?? id;
+}
+
+/// صرفٌ سابق يعارض هذا الصرف.
+class DispatchDuplicate {
+  const DispatchDuplicate({required this.issueRef, required this.message, required this.identical});
+
+  final String issueRef;
+
+  /// بالأصناف والكميات نفسها (لا مجرّد الوجبة نفسها).
+  final bool identical;
+  final String message;
+}
+
+class DispatchResult {
+  const DispatchResult({required this.ok, this.error = '', this.issueRef = '', this.dispatchId = ''});
+
+  final bool ok;
+  final String error;
+  final String issueRef;
+  final String dispatchId;
+}
+
+/// صرف الوجبات الذكي: من خطة الوجبات النشطة وقوة الوجبة إلى سند صرفٍ للمطبخ.
+///
+/// **لا يحرّك رصيدًا إلا بسند صرف** (`MovementsRepo.saveIssue`): الطلبيات لا
+/// تحرّك مخزونًا، والسند هو ما يقرؤه دفتر الأرصدة وسجل المستندات والمزامنة.
+/// وسجل الصرف (`meal_dispatches`) يُكتب معه في **معاملةٍ واحدة**، بعد إعادة
+/// التقييم داخلها — فإن تغيّر رصيدٌ منذ عرض التقييم رُفض التنفيذ بدل أن يُخصم
+/// غير ما رآه المستخدم.
+class MealDispatchRepo {
+  MealDispatchRepo(this.db);
+
+  final AppDatabase db;
+
+  /// ساعة الصرف — للاختبار وحده (يمنع الصرف بتاريخٍ قادم نسبةً إليها).
+  static DateTime Function() clock = DateTime.now;
+
+  /// الإعداد المزامَن لسياسة الصرف.
+  static const String policyKey = 'rationPolicy';
+
+  /// الإعداد المزامَن لربط المكوّنات القياسية بالأصناف.
+  static const String standardMapKey = 'standardRationMap';
+
+  late final MovementsRepo _moves = MovementsRepo(db);
+  late final DailyRepo _daily = DailyRepo(db);
+  late final MealPlanRepo _plans = MealPlanRepo(db);
+  late final CatalogRepo _catalog = CatalogRepo(db);
+  late final SettingsRepo _settings = SettingsRepo(db);
+
+  // ───────────────────────── الإعدادات
+
+  Future<DispensePolicy> policy() async => DispensePolicy.fromMap(await _settings.read(policyKey));
+
+  Future<String?> savePolicy(DispensePolicy p, {String actor = ''}) async {
+    final err = p.validate();
+    if (err != null) return '✖ $err';
+    await _settings.write(policyKey, p.toMap());
+    await AuditRepo(db).log(
+      action: 'ration.policy',
+      entityType: 'سياسة صرف الوجبات',
+      summary: 'تعديل سياسة صرف الوجبات',
+      details: p.toMap(),
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+    return null;
+  }
+
+  Future<StandardMap> standardMap() async => StandardMap.fromMap(await _settings.read(standardMapKey));
+
+  Future<void> saveStandardMap(StandardMap map, {String actor = ''}) async {
+    await _settings.write(standardMapKey, map.toMap());
+    await AuditRepo(db).log(
+      action: 'ration.standard_map',
+      entityType: 'المعايير القياسية',
+      summary: 'ربط المكوّنات القياسية بالأصناف (${map.linkedCount})',
+      details: {'linked': map.linkedCount},
+      actorEmail: actor,
+    );
+  }
+
+  /// الإعداد المزامَن لمعيار الاستحقاق الرسمي ودورة الصرف والعبوات والتقريب.
+  static const String planConfigKey = 'rationPlanConfig';
+
+  Future<RationPlanConfig> rationPlanConfig() async => RationPlanConfig.fromMap(await _settings.read(planConfigKey));
+
+  Future<void> saveRationPlanConfig(RationPlanConfig c, {String actor = ''}) async {
+    await _settings.write(planConfigKey, c.toMap());
+    await AuditRepo(db).log(
+      action: 'ration.plan_config',
+      entityType: 'معيار الاستحقاق',
+      summary: 'معيار الاستحقاق: ${c.standard?.label ?? 'يدوي'} — دورة ${c.cycle.label} — ${c.rounding.label}',
+      details: c.toMap(),
+      actorEmail: actor,
+    );
+  }
+
+  /// الإعداد المزامَن لتعديلات الجهة على كميات القوالب الجاهزة.
+  static const String overridesKey = 'standardOverrides';
+
+  Future<StdOverrides> standardOverrides() async => StdOverrides.fromMap(await _settings.read(overridesKey));
+
+  /// يحفظ تعديل قالبٍ واحد ([StdTune.none] ⇒ إعادة الافتراضي) ويُدقَّق.
+  Future<String?> saveTemplateTune(StdTemplate template, StdTune tune, {String actor = ''}) async {
+    final err = tune.validate();
+    if (err != null) return '✖ $err';
+    final next = (await standardOverrides()).with_(template, tune);
+    await _settings.write(overridesKey, next.toMap());
+    await AuditRepo(db).log(
+      action: 'ration.template_tune',
+      entityType: 'كميات القوالب',
+      summary: tune.isDefault
+          ? 'إعادة كميات ${template.label} إلى الافتراضي'
+          : 'تعديل كميات ${template.label} (نسبة ${tune.pct.round()}٪، ${tune.qty.length} كمية مخصّصة)',
+      details: {'template': template.name, ...tune.toMap()},
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+    return null;
+  }
+
+  // ───────────────────────── المرحَّل وما صُرف
+
+  /// بداية نافذة المرحَّل: أول الشهر أو بعد آخر جردٍ معتمد للمستودع.
+  Future<String> carryWindow(String warehouse, String date) async {
+    final closed = await (db.select(db.stocktakes)
+          ..where((t) => t.warehouse.equals(warehouse) & t.status.equals('CLOSED'))
+          ..orderBy([(t) => OrderingTerm.desc(t.closedDate)])
+          ..limit(1))
+        .getSingleOrNull();
+    return FractionCarry.window(date, lastStocktakeClosed: closed?.closedDate ?? '');
+  }
+
+  /// المرحَّل للمطبخ من كل صنف حتى [date]: آخر `carryOut` له داخل النافذة.
+  Future<Map<String, double>> carryOf(String facilityId, String warehouse, String date) async {
+    final from = await carryWindow(warehouse, date);
+    final heads = await (db.select(db.mealDispatches)
+          ..where((t) =>
+              t.facilityId.equals(facilityId) &
+              t.warehouse.equals(warehouse) &
+              t.date.isBiggerOrEqualValue(from) &
+              t.date.isSmallerOrEqualValue(date))
+          ..orderBy([(t) => OrderingTerm.asc(t.date), (t) => OrderingTerm.asc(t.createdAt)]))
+        .get();
+    if (heads.isEmpty) return const {};
+    // صرفٌ أُلغي سنده لم يحدث: لا يُرحَّل منه كسر.
+    final refs = {for (final h in heads) if (h.issueRef.isNotEmpty) h.issueRef};
+    final dead = refs.isEmpty
+        ? <String>{}
+        : {
+            for (final i in await (db.select(db.issues)
+                  ..where((t) => t.refNo.isIn(refs) & t.status.isIn(const ['DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'])))
+                .get())
+              i.refNo,
+          };
+    heads.removeWhere((h) => dead.contains(h.issueRef));
+    if (heads.isEmpty) return const {};
+    final order = {for (final (i, h) in heads.indexed) h.id: i};
+    final lines = await (db.select(db.mealDispatchLines)..where((t) => t.dispatchId.isIn(order.keys))).get();
+    lines.sort((a, b) => order[a.dispatchId]!.compareTo(order[b.dispatchId]!));
+    final out = <String, double>{};
+    for (final l in lines) {
+      out[l.itemId] = l.carryOut;
+    }
+    out.removeWhere((_, v) => v <= 0);
+    return out;
+  }
+
+  /// ما صُرف للمرفق في اليوم من كل صنف بسندات صرفٍ نافذة (بوحدة الأساس).
+  ///
+  /// من سندات الصرف لا من سجل الوجبات: صرفٌ يدوي من شاشة الصرف يحسب على
+  /// استحقاق اليوم كصرف الوجبات.
+  Future<Map<String, double>> issuedTo(String facilityId, String date) async {
+    final rows = await (db.select(db.issues)
+          ..where((t) =>
+              t.facilityId.equals(facilityId) &
+              t.date.equals(date) &
+              t.status.isNotIn(const ['DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'])))
+        .get();
+    final out = <String, double>{};
+    for (final r in rows) {
+      out.update(r.itemId, (v) => v + r.baseQty, ifAbsent: () => r.baseQty);
+    }
+    return out;
+  }
+
+  Future<List<MealDispatch>> recent({String facilityId = '', int limit = 50}) {
+    final q = db.select(db.mealDispatches);
+    if (facilityId.isNotEmpty) q.where((t) => t.facilityId.equals(facilityId));
+    q
+      ..orderBy([(t) => OrderingTerm.desc(t.date), (t) => OrderingTerm.desc(t.createdAt)])
+      ..limit(limit);
+    return q.get();
+  }
+
+  /// اسم الوجبة («الغداء») لسند صرفٍ كُتب من «صرف الوجبات»، أو فارغ لسندٍ عادي.
+  Future<String> mealLabelOfIssue(String issueRef) async {
+    if (issueRef.isEmpty) return '';
+    final row = await (db.select(db.mealDispatches)..where((t) => t.issueRef.equals(issueRef))).getSingleOrNull();
+    return row == null ? '' : MealType.label(row.mealType);
+  }
+
+  Future<List<MealDispatchLine>> linesOf(String dispatchId) =>
+      (db.select(db.mealDispatchLines)..where((t) => t.dispatchId.equals(dispatchId))).get();
+
+  // ───────────────────────── التقييم
+
+  /// يبني تقييم صرف وجبة. [headcount] `null` ⇒ قوة الوجبة المحفوظة أو قوة اليوم.
+  Future<DispatchPreview> prepare({
+    required String facilityId,
+    required String date,
+    required String mealType,
+    required String warehouse,
+    double? headcount,
+    String planId = '',
+    DispensePolicy? policyOverride,
+    bool addCarried = false,
+    Map<String, double> edits = const {},
+    DispenseUnitMode unitMode = DispenseUnitMode.auto,
+  }) async {
+    if (facilityId.isEmpty) return const DispatchPreview.failed('اختر المطبخ أو الفرن');
+    if (warehouse.isEmpty) return const DispatchPreview.failed('اختر المستودع المصروف منه');
+    if (DateTime.tryParse(date) == null) return const DispatchPreview.failed('تاريخ غير صالح');
+    final now = clock();
+    final today =
+        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    if (date.compareTo(today) > 0) {
+      // صرف الغد يخصم اليوم مخزونًا لم يُستهلك، ويُفتح به استحقاق يومٍ لم يبدأ.
+      return const DispatchPreview.failed('لا صرف بتاريخٍ قادم — اختر اليوم أو تاريخًا سابقًا');
+    }
+    final facility = (await _catalog.facilities()).where((f) => f.id == facilityId).firstOrNull;
+    if (facility == null) return const DispatchPreview.failed('المرفق غير موجود');
+
+    final full = planId.isNotEmpty ? await _plans.byId(planId) : await _plans.activeOn(date, facilityId: facilityId);
+    if (full == null) {
+      return const DispatchPreview.failed('لا خطة وجبات نشطة تغطي هذا اليوم لهذا المرفق');
+    }
+    if (!full.span.contains(date)) return const DispatchPreview.failed('التاريخ خارج مدى الخطة');
+    final mealEntries = full.domainEntries.where((e) => e.entryDate == date && e.mealType == mealType).toList();
+    if (mealEntries.isEmpty) {
+      return DispatchPreview.failed('لا مكوّنات لوجبة ${MealType.label(mealType)} في الخطة «${full.plan.name}» لهذا اليوم');
+    }
+
+    final policy = policyOverride ?? await this.policy();
+    final calc = await _daily.calculator();
+    final meals = await _daily.mealStrength(facilityId, date, calc: calc);
+    final persons = headcount ?? meals.forMeal(mealType);
+    if (persons <= 0) {
+      return const DispatchPreview.failed('قوة الوجبة صفر — سجّل التفريدة أو أدخل عدد الحاضرين');
+    }
+    if (persons > 100000 || persons.isNaN) {
+      return const DispatchPreview.failed('عدد الحاضرين غير معقول — راجع الرقم');
+    }
+
+    final balances = await _moves.balances(warehouse: warehouse);
+    final carry = await carryOf(facilityId, warehouse, date);
+    final items = {for (final i in await _catalog.items()) i.id: i};
+    final ents = {for (final e in await _daily.entitlements()) e.itemId: e};
+
+    ({double factor, String unit}) packOf(String itemId) => _packOf(items[itemId]);
+
+    final bom = <BomItemEntry>[];
+    for (final e in mealEntries) {
+      final scale = ents[e.itemId];
+      // الخطة تُخفِّف ولا تُشدِّد: سطرٌ تكميليٌّ في الخطة أو صنفٌ تكميليٌّ في المقرر ⇒ تكميلي.
+      final critical = e.isCritical && (scale?.isCritical ?? true);
+      String? subId;
+      String? subName;
+      String? subUnit;
+      double? subQty;
+      if (e.hasSubstitute) {
+        subId = e.substituteItemId;
+        subName = e.substituteItemName;
+        subUnit = items[subId]?.baseUnit ?? e.substituteUnitName;
+        subQty = e.substituteBaseQtyPerPerson;
+      } else if (scale != null && scale.substituteItemId.isNotEmpty && scale.substituteRatio > 0) {
+        subId = scale.substituteItemId;
+        subName = scale.substituteItemName.isEmpty ? items[subId]?.name : scale.substituteItemName;
+        subUnit = items[subId]?.baseUnit;
+        subQty = e.baseQtyPerPerson * scale.substituteRatio;
+      }
+      final pack = packOf(e.itemId);
+      final subPack = subId == null ? (factor: 1.0, unit: '') : packOf(subId);
+      bom.add(BomItemEntry(
+        itemId: e.itemId,
+        itemName: items[e.itemId]?.name ?? e.itemName,
+        unit: items[e.itemId]?.baseUnit ?? e.unitName,
+        qtyPerPerson: e.baseQtyPerPerson,
+        currentStock: balances[e.itemId] ?? 0,
+        isCritical: critical,
+        substituteItemId: subId,
+        substituteItemName: subName ?? subId,
+        substituteUnit: subUnit,
+        substituteQtyPerPerson: subQty,
+        substituteStock: subId == null ? null : (balances[subId] ?? 0),
+        carryIn: carry[e.itemId] ?? 0,
+        packFactor: pack.factor,
+        packUnit: pack.unit,
+        substituteCarryIn: subId == null ? 0 : (carry[subId] ?? 0),
+        substitutePackFactor: subPack.factor,
+        substitutePackUnit: subPack.unit,
+      ));
+    }
+
+    final computed = SmartRationDispenserLogic.evaluateMealBom(
+      bomItems: bom,
+      headcount: persons,
+      wastePercentage: policy.wasteFraction,
+      policy: policy,
+      addCarried: addCarried,
+    );
+
+    // ── تعديل الكميات: صنفٌ موجود في الصرف، بكميةٍ موجبة لا تتجاوز رصيده.
+    final computedTotals = computed.totalsByItem;
+    final okEdits = <String, double>{};
+    final editErrors = <String>[];
+    for (final e in edits.entries) {
+      final was = computedTotals[e.key];
+      if (was == null) continue;
+      final name = items[e.key]?.name ?? e.key;
+      if (e.value.isNaN || e.value <= 0) {
+        editErrors.add('كمية «$name» يجب أن تكون أكبر من صفر');
+      } else if (e.value > (balances[e.key] ?? 0) + 1e-9) {
+        editErrors.add('كمية «$name» (${e.value}) تتجاوز رصيد المستودع (${balances[e.key] ?? 0})');
+      } else if ((e.value - was).abs() > 1e-9) {
+        okEdits[e.key] = SmartRationDispenserLogic.round3(e.value);
+      }
+    }
+    final evaluation = computed.withEdits(okEdits);
+
+    // ── الدرجات الثلاث لكل صنفٍ يُخصم.
+    final dayStrength = meals.dayTotal;
+    final strengthNow = StockForecasting.currentStrength(calc, date);
+    final planDaily = MealPlanCalc.dailyPerPerson(full.domainEntries, full.span);
+    final limits = {
+      for (final l in await (db.select(db.warehouseStockLimits)..where((t) => t.warehouseName.equals(warehouse))).get())
+        l.itemId: l,
+    };
+    final already = await issuedTo(facilityId, date);
+    final verdicts = <IssueVerdict>[];
+    for (final e in evaluation.totalsByItem.entries) {
+      final scale = ents[e.key];
+      final scaleDaily = scale == null
+          ? 0.0
+          : ent.Entitlement(
+              itemId: scale.itemId,
+              qtyPerPerson: scale.qtyPerPerson,
+              measureFactor: scale.measureFactor,
+            ).dailyBaseRate;
+      final perPerson = planDaily[e.key] ?? scaleDaily;
+      final levels = WarehouseLimits.supplyLevels(
+        dailyPerPerson: perPerson,
+        strength: strengthNow > 0 ? strengthNow : dayStrength,
+        staticMin: limits[e.key]?.minStock ?? 0,
+        supplyDays: policy.supplyDays,
+        criticalDays: policy.criticalDays,
+      );
+      verdicts.add(IssueRules.judge(
+        IssueLineCheck(
+          itemId: e.key,
+          itemName: items[e.key]?.name ?? e.key,
+          issuedBase: e.value,
+          balanceBefore: balances[e.key] ?? 0,
+          reorderLevel: levels.reorderLevel,
+          criticalLevel: levels.criticalLevel,
+          entitledBase: scaleDaily > 0 && dayStrength > 0 ? IssueRules.round3(scaleDaily * dayStrength) : null,
+          alreadyIssuedBase: already[e.key] ?? 0,
+        ),
+        softExcessPct: policy.softExcessPct,
+      ));
+    }
+
+    final lines = _docLines(evaluation, items, unitMode);
+    final duplicates = await _duplicatesOf(
+      facilityId: facilityId,
+      facilityName: facility.name,
+      facilityType: facility.fType,
+      warehouse: warehouse,
+      date: date,
+      mealType: mealType,
+      totals: evaluation.totalsByItem,
+    );
+    final rules = lines.isEmpty
+        ? (blocked: null, locks: <String>[], warnings: <String>[])
+        : await _moves.ruleCheck(warehouse, lines);
+
+    return DispatchPreview(
+      facilityId: facilityId,
+      facilityName: facility.name,
+      facilityType: facility.fType,
+      date: date,
+      mealType: mealType,
+      warehouse: warehouse,
+      headcount: persons,
+      dayStrength: dayStrength,
+      policy: policy,
+      plan: full.plan,
+      bom: bom,
+      evaluation: evaluation,
+      verdicts: verdicts,
+      ruleWarnings: rules.warnings,
+      ruleLocks: rules.locks,
+      blockedBy: rules.blocked,
+      addCarried: addCarried,
+      carryAlerts: _alertsOf(carry, items),
+      unitMode: unitMode,
+      edits: okEdits,
+      editErrors: editErrors,
+      duplicates: duplicates,
+    );
+  }
+
+  /// الوحدة الافتراضية للصنف: وحدة التقارير إن عُيّنت ومعرّفةٌ في وحداته، وإلا أكبرها.
+  ({double factor, String unit}) _defaultUnitOf(Item it) {
+    if (it.reportUnit.isNotEmpty) {
+      for (final u in _catalog.unitsOf(it)) {
+        if (u.name == it.reportUnit && u.factor > 0) return (factor: u.factor, unit: u.name);
+      }
+    }
+    return _packOf(it);
+  }
+
+  /// سندات هذا المرفق في اليوم التي تعارض الصرف: الوجبة نفسها صُرفت، أو الأصناف
+  /// والكميات نفسها صُرفت (من «صرف الوجبات» أو من شاشة الصرف العادية).
+  Future<List<DispatchDuplicate>> _duplicatesOf({
+    required String facilityId,
+    required String facilityName,
+    required String facilityType,
+    required String warehouse,
+    required String date,
+    required String mealType,
+    required Map<String, double> totals,
+  }) async {
+    final out = <String, DispatchDuplicate>{};
+    final label = '$facilityName (${facilityType.toUpperCase() == 'KITCHEN' ? 'مطبخ' : 'فرن'})';
+    final identical = await db.duplicateIssues(
+      warehouse: warehouse,
+      date: date,
+      baseTotals: totals,
+      facilityId: facilityId,
+      recipientDisplay: label,
+    );
+    for (final d in identical) {
+      out[d.refNo] = DispatchDuplicate(
+        issueRef: d.refNo,
+        identical: true,
+        message: 'صُرفت الأصناف نفسها بالكميات نفسها في التاريخ نفسه من المستودع نفسه إلى $facilityName (السند ${d.refNo})',
+      );
+    }
+    final sameMeal = await (db.select(db.mealDispatches)
+          ..where((t) => t.facilityId.equals(facilityId) & t.date.equals(date) & t.mealType.equals(mealType)))
+        .get();
+    if (sameMeal.isNotEmpty) {
+      final refs = {for (final h in sameMeal) if (h.issueRef.isNotEmpty) h.issueRef};
+      final live = refs.isEmpty
+          ? <String>{}
+          : {
+              for (final i in await (db.select(db.issues)
+                    ..where((t) => t.refNo.isIn(refs) & t.status.isNotIn(const ['DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'])))
+                  .get())
+                i.refNo,
+            };
+      for (final h in sameMeal) {
+        if (!live.contains(h.issueRef) || out.containsKey(h.issueRef)) continue;
+        out[h.issueRef] = DispatchDuplicate(
+          issueRef: h.issueRef,
+          identical: false,
+          message: 'سبق صرف وجبة ${MealType.label(mealType)} إلى $facilityName في هذا اليوم (السند ${h.issueRef})',
+        );
+      }
+    }
+    return out.values.toList();
+  }
+
+  /// عبوة صرف الصنف: أكبر وحداته معاملًا، وإلا وحدة الأساس.
+  ({double factor, String unit}) _packOf(Item? it) {
+    if (it == null) return (factor: 1, unit: '');
+    var best = (factor: 1.0, unit: it.baseUnit);
+    for (final u in _catalog.unitsOf(it)) {
+      if (u.factor > best.factor) best = (factor: u.factor, unit: u.name);
+    }
+    return best;
+  }
+
+  List<CarryAlert> _alertsOf(Map<String, double> carry, Map<String, Item> items) => CarryAlert.from(
+        carry,
+        packOf: (id) {
+          final it = items[id];
+          final p = _packOf(it);
+          return (name: it?.name ?? id, unit: it?.baseUnit ?? '', factor: p.factor, packUnit: p.unit);
+        },
+      );
+
+  /// ما تجمّع للمطبخ عبواتٍ كاملة من الكسور المرحّلة حتى [date] — يُنبَّه إليه
+  /// الأمين عند فتح الصرف، قبل أن يُقيِّم.
+  Future<List<CarryAlert>> carryAlerts(String facilityId, String warehouse, String date) async {
+    if (facilityId.isEmpty || warehouse.isEmpty) return const [];
+    final carry = await carryOf(facilityId, warehouse, date);
+    if (carry.isEmpty) return const [];
+    return _alertsOf(carry, {for (final i in await _catalog.items()) i.id: i});
+  }
+
+  /// المرحَّل الحيّ لمطابخ مستودعٍ حتى [date] — يُعرض في الجرد: اعتماده يُصفّره.
+  Future<List<({String facilityName, String itemName, double carry, String unit})>> carriesInWarehouse(
+      String warehouse, String date) async {
+    if (warehouse.isEmpty) return const [];
+    final facilities = {
+      for (final h in await (db.select(db.mealDispatches)..where((t) => t.warehouse.equals(warehouse))).get())
+        h.facilityId: h.facilityName,
+    };
+    final items = {for (final i in await _catalog.items()) i.id: i};
+    final out = <({String facilityName, String itemName, double carry, String unit})>[];
+    for (final f in facilities.entries) {
+      final carry = await carryOf(f.key, warehouse, date);
+      for (final c in carry.entries) {
+        out.add((facilityName: f.value, itemName: items[c.key]?.name ?? c.key, carry: c.value, unit: items[c.key]?.baseUnit ?? ''));
+      }
+    }
+    return out;
+  }
+
+  /// سطور سند الصرف: سطرٌ لكل صنف. بالعبوات الكاملة يُكتب بالعبوة (٢ كرتون)
+  /// لا بالأساس (٤٨ علبة)، فيُطبع السند كما يُسلَّم.
+  List<DocLineInput> _docLines(RationDispenseEvaluation ev, Map<String, Item> items,
+      [DispenseUnitMode mode = DispenseUnitMode.auto]) {
+    final out = <DocLineInput>[];
+    for (final e in ev.totalsByItem.entries) {
+      if (mode != DispenseUnitMode.auto) {
+        final it = items[e.key];
+        final first = ev.deductions.firstWhere((d) => d.itemId == e.key);
+        final notes0 = {for (final d in ev.deductions) if (d.itemId == e.key && d.actualDeducted > 0) d.note}.join(' • ');
+        final u = mode == DispenseUnitMode.itemDefault && it != null
+            ? _defaultUnitOf(it)
+            : (factor: 1.0, unit: it?.baseUnit ?? first.unit);
+        out.add(DocLineInput(
+          itemId: e.key,
+          itemCode: it?.code ?? '',
+          itemName: it?.name ?? first.itemName,
+          unitName: u.unit,
+          factor: u.factor,
+          qty: IssueRules.round3(e.value / u.factor),
+          notes: notes0,
+        ));
+        continue;
+      }
+      final ds = ev.deductions.where((d) => d.itemId == e.key && d.actualDeducted > 0).toList();
+      final it = items[e.key];
+      final packs = ds.fold<int>(0, (a, d) => a + d.packs);
+      final pack = ds.isEmpty ? '' : ds.first.packUnit;
+      final packFactor = packs > 0 ? IssueRules.round3(e.value / packs) : 1.0;
+      final byPack = packs > 0 && ds.every((d) => d.packs > 0) && pack.isNotEmpty && packFactor > 1;
+      final notes = {for (final d in ds) d.note}.join(' • ');
+      out.add(DocLineInput(
+        itemId: e.key,
+        itemCode: it?.code ?? '',
+        itemName: it?.name ?? ds.first.itemName,
+        unitName: byPack ? pack : (it?.baseUnit ?? ds.first.unit),
+        factor: byPack ? packFactor : 1,
+        qty: byPack ? packs.toDouble() : e.value,
+        notes: notes,
+      ));
+    }
+    return out;
+  }
+
+  // ───────────────────────── التنفيذ
+
+  /// ينفّذ صرف الوجبة: سند صرفٍ مكتمل إلى المرفق + سجل الصرف، في معاملةٍ واحدة.
+  ///
+  /// • تنبيه ⇒ [reason] إلزامي (يُدقَّق `high`).
+  /// • قفل ⇒ [reason] إلزامي **و** المُجيز يملك توقيع الآمر (`ESignPolicy.canSign`:
+  ///   المالك أو منحٌ صريح، ولا يرثه المدير) **و** مفتاح التوقيع على هذا الجهاز؛
+  ///   يُختم التجاوز بتوقيع `IMD2` على مرجع السند وسطوره (يُدقَّق `critical`).
+  ///
+  /// المُجيز [signer] — الآمر الذي تحقّق `AuthService.verifySigner` من كلمة مروره
+  /// على جلسة الأمين (رقابة مزدوجة) — وإلا فالمنفِّذ نفسه [actor] إن ملك التوقيع.
+  /// يُسجَّل الاثنان: من نفّذ ومن أجاز.
+  Future<DispatchResult> execute({
+    required DispatchPreview preview,
+    String reason = '',
+    User? actor,
+    Map<String, dynamic> permissions = const {},
+    User? signer,
+    Map<String, dynamic> signerPermissions = const {},
+  }) async {
+    if (!preview.executable) {
+      return DispatchResult(
+        ok: false,
+        error: preview.blockedBy ?? (preview.error != null ? '✖ ${preview.error}' : '✖ لا يمكن تنفيذ هذا الصرف — راجع العجز الأساسي'),
+      );
+    }
+    final decision = preview.decision;
+    final why = reason.trim();
+    if (decision != RuleDecision.pass && why.length < 5) {
+      return const DispatchResult(ok: false, error: '✖ اكتب مبرّر التجاوز (خمسة أحرف على الأقل)');
+    }
+    final actorEmail = actor?.email ?? '';
+    final ref = await _moves.nextRef('issues', 'ص-');
+    var token = '';
+    final authorizer = signer ?? actor;
+    final authorizerEmail = authorizer?.email ?? '';
+    if (decision == RuleDecision.hardLockRequiresOwnerSign) {
+      final perms = signer != null ? signerPermissions : permissions;
+      if (authorizer == null || !ESignPolicy.canSign(role: authorizer.role, permissions: perms)) {
+        return const DispatchResult(
+          ok: false,
+          error: '✖ الصرف يمسّ المخزون الحرج أو يتجاوز السقف — يلزمه توقيع الآمر (المالك أو من مُنح «التوقيع الإلكتروني — اعتماد»)',
+        );
+      }
+      final signed = await ESign(db).sign(docRef: ref, payload: _overridePayload(preview, why, authorizerEmail, actorEmail));
+      if (signed == null) {
+        return const DispatchResult(ok: false, error: '✖ لا مفتاح توقيعٍ للآمر على هذا الجهاز — أنشئه من الإعدادات ▸ التوقيع الإلكتروني');
+      }
+      token = signed;
+    }
+
+    final dispatchId = Ids.next('mdp');
+    String? failure;
+    try {
+      await db.transaction(() async {
+        // إعادة التقييم داخل المعاملة: ما يُخصم هو ما عُرض، أو لا شيء.
+        final fresh = await prepare(
+          facilityId: preview.facilityId,
+          date: preview.date,
+          mealType: preview.mealType,
+          warehouse: preview.warehouse,
+          headcount: preview.headcount,
+          planId: preview.plan?.id ?? '',
+          policyOverride: preview.policy,
+          addCarried: preview.addCarried,
+          edits: preview.edits,
+          unitMode: preview.unitMode,
+        );
+        if (!fresh.executable || !_sameTotals(fresh.evaluation!.totalsByItem, preview.evaluation!.totalsByItem)) {
+          throw _Stale();
+        }
+        if (fresh.decision.index > decision.index) throw _Stale();
+        final items = {for (final i in await _catalog.items()) i.id: i};
+        final lines = _docLines(fresh.evaluation!, items, fresh.unitMode);
+        final label = '${fresh.facilityName} (${fresh.facilityType.toUpperCase() == 'KITCHEN' ? 'مطبخ' : 'فرن'})';
+        final res = await _moves.saveIssue(
+          warehouse: fresh.warehouse,
+          recipientDisplay: label,
+          date: fresh.date,
+          lines: lines,
+          targetType: IssueTarget.facility.index,
+          facilityId: fresh.facilityId,
+          soldierCount: fresh.headcount,
+          durationDays: 1,
+          refNo: ref,
+          notes: 'صرف وجبة ${MealType.label(fresh.mealType)} من خطة «${fresh.plan?.name ?? ''}» '
+              '(${fresh.headcount.round()} فردًا)${why.isEmpty ? '' : ' — المبرر: $why'}',
+          createdBy: actorEmail,
+          actor: actor,
+          allowRuleLocks: token.isNotEmpty,
+        );
+        if (!res.ok) {
+          failure = res.error;
+          throw _Stale();
+        }
+        await db.into(db.mealDispatches).insert(MealDispatchesCompanion.insert(
+              id: dispatchId,
+              issueRef: Value(res.refNo),
+              planId: Value(fresh.plan?.id ?? ''),
+              planName: Value(fresh.plan?.name ?? ''),
+              facilityId: Value(fresh.facilityId),
+              facilityName: Value(fresh.facilityName),
+              warehouse: Value(fresh.warehouse),
+              date: Value(fresh.date),
+              mealType: Value(fresh.mealType),
+              headcount: Value(fresh.headcount),
+              wastePct: Value(fresh.policy.wastePct),
+              wholePacks: Value(fresh.policy.wholePacks),
+              decision: Value(_decisionCode(decision)),
+              reason: Value(why),
+              warnings: Value(jsonEncode([...fresh.evaluation!.warnings, ...fresh.decisionReasons])),
+              overrideBy: Value(token.isEmpty ? '' : authorizerEmail),
+              overrideToken: Value(token),
+              createdBy: Value(actorEmail),
+            ));
+        for (final (i, d) in fresh.evaluation!.deductions.indexed) {
+          await db.into(db.mealDispatchLines).insert(MealDispatchLinesCompanion.insert(
+                id: Ids.natural('mdl', [dispatchId, i]),
+                dispatchId: dispatchId,
+                itemId: Value(d.itemId),
+                itemName: Value(d.itemName),
+                unitName: Value(d.unit),
+                requiredBase: Value(d.requiredQty),
+                issuedBase: Value(d.actualDeducted),
+                carryIn: Value(d.carryIn),
+                carryOut: Value(d.carryOut),
+                kind: Value(d.kind.name),
+                isCritical: Value(d.isCritical),
+                substituteForId: Value(d.substituteForId),
+                substituteForName: Value(d.substituteForName),
+                note: Value(d.note),
+              ));
+        }
+      });
+    } on _Stale {
+      return DispatchResult(
+        ok: false,
+        error: failure ?? '✖ تغيّر الرصيد أو الخطة منذ التقييم — أعد التقييم ثم نفّذ',
+      );
+    }
+
+    await AuditRepo(db).log(
+      action: token.isNotEmpty
+          ? 'ration.dispatch.override'
+          : (decision == RuleDecision.pass ? 'ration.dispatch' : 'ration.dispatch.soft'),
+      entityType: 'صرف الوجبات',
+      summary: 'صرف وجبة ${MealType.label(preview.mealType)} إلى ${preview.facilityName} '
+          '(${preview.headcount.round()} فردًا) بالسند $ref',
+      details: {
+        'dispatchId': dispatchId,
+        'issueRef': ref,
+        'planId': preview.plan?.id ?? '',
+        'date': preview.date,
+        'meal': preview.mealType,
+        'decision': _decisionCode(decision),
+        if (why.isNotEmpty) 'reason': why,
+        'reasons': preview.decisionReasons,
+        'substitutions': [
+          for (final d in preview.evaluation!.deductions)
+            if (d.isSubstituted) '${d.substituteForName} ← ${d.itemName}',
+        ],
+        if (token.isNotEmpty) 'signedBy': authorizerEmail,
+        'executedBy': actorEmail,
+        if (preview.addCarried) 'addedCarried': true,
+        if (preview.edits.isNotEmpty) 'editedQty': preview.edits,
+        if (preview.duplicates.isNotEmpty) 'duplicateOf': [for (final d in preview.duplicates) d.issueRef],
+        'unitMode': preview.unitMode.name,
+      },
+      risk: switch (decision) {
+        RuleDecision.pass => 'sensitive',
+        RuleDecision.softWarningRequiresReason => AuditRepo.riskHigh,
+        RuleDecision.hardLockRequiresOwnerSign => 'critical',
+      },
+      actorEmail: actorEmail,
+    );
+    return DispatchResult(ok: true, issueRef: ref, dispatchId: dispatchId);
+  }
+
+  static String _decisionCode(RuleDecision d) => switch (d) {
+        RuleDecision.pass => 'pass',
+        RuleDecision.softWarningRequiresReason => 'soft',
+        RuleDecision.hardLockRequiresOwnerSign => 'hard',
+      };
+
+  /// ما يُوقَّع عليه عند تجاوز القفل: السند كما سيُصرف وسبب التجاوز.
+  static Map<String, dynamic> _overridePayload(DispatchPreview p, String reason, String actor, String executor) => {
+        'kind': 'meal-dispatch-override',
+        'facility': p.facilityId,
+        'warehouse': p.warehouse,
+        'date': p.date,
+        'meal': p.mealType,
+        'headcount': p.headcount,
+        'lines': {
+          for (final e in p.evaluation!.totalsByItem.entries) e.key: e.value,
+        },
+        'reasons': p.decisionReasons,
+        'reason': reason,
+        'by': actor,
+        'executedBy': executor,
+      };
+
+  static bool _sameTotals(Map<String, double> a, Map<String, double> b) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      final o = b[e.key];
+      if (o == null || (o - e.value).abs() > 1e-6) return false;
+    }
+    return true;
+  }
+}
+
+class _Stale implements Exception {}
+// ==================== END FILE: lib/data/repos/meal_dispatch_repo.dart ====================
+
+// ==================== FILE: lib/data/repos/daily_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../core/ids.dart';
+import '../db/app_database.dart';
+import 'audit_repo.dart';
+import 'catalog_repo.dart';
+import 'settings_repo.dart';
+import '../../domain/entitlement_groups.dart';
+import '../../domain/strength.dart';
+
+/// العمليات اليومية: تسجيل القوة (التفريدة)، سجل التشغيل والطهي، ونسب الاستحقاق.
+///
+/// القاعدة المحورية المنقولة من النسخة الحالية: **القوة تُقرأ ليوم التاريخ المحدد
+/// فقط**، ولا تُجمع سجلات أيام أخرى، ولا يُجمع المعسكر مع وحداته.
+/// سطر واحد في تفريدة اليوم (وحدة فرعية أو إجمالي المعسكر).
+class StrengthEntry {
+  const StrengthEntry({
+    required this.unitId,
+    required this.unitName,
+    required this.campName,
+    required this.soldierCount,
+    required this.officerCount,
+    required this.pct,
+    this.mode = 'detail',
+  });
+
+  final String unitId;
+  final String unitName;
+  final String campName;
+
+  /// «القوة الفعلية».
+  final double soldierCount;
+
+  /// «الزيادة» المحسوبة من النسبة.
+  final double officerCount;
+  final double pct;
+
+  /// camp = إجمالي المعسكر، detail = تفصيل الوحدات.
+  final String mode;
+}
+
+class DailyRepo {
+  DailyRepo(this.db);
+
+  final AppDatabase db;
+
+  // ---------------------------------------------------------------- القوة
+
+  Future<List<Strength>> strengths({String? date, String? campId}) async {
+    final q = db.select(db.strengths);
+    if (date != null && date.isNotEmpty) {
+      q.where((t) => t.strengthDate.equals(date));
+    }
+    if (campId != null && campId.isNotEmpty) {
+      q.where((t) => t.campId.equals(campId));
+    }
+    return q.get();
+  }
+
+  /// يبني حاسبة القوة من كامل السجلات وشجرة الوحدات.
+  Future<StrengthCalculator> calculator() async {
+    final rows = await db.select(db.strengths).get();
+    final units = await db.select(db.beneficiaryUnits).get();
+    return calculatorFrom(rows, units);
+  }
+
+  static StrengthCalculator calculatorFrom(
+    List<Strength> rows,
+    List<BeneficiaryUnit> units,
+  ) =>
+      StrengthCalculator(
+        records: rows
+            .map((s) => StrengthRecord(
+                  unitId: s.unitId,
+                  campId: s.campId,
+                  date: s.strengthDate,
+                  total: s.total,
+                  mode: s.mode,
+                ))
+            .toList(),
+        units: units
+            .map((u) => UnitNode(
+                  id: u.id,
+                  parentId: u.parentId,
+                  isCamp: u.isCamp,
+                  facilityIds: facilityIdsOf(u),
+                  name: u.name,
+                ))
+            .toList(),
+      );
+
+  /// يحفظ سجل قوة ليوم محدد. السجل الواحد يُعرَّف بـ (الوحدة + التاريخ)،
+  /// فإعادة الإدخال لنفس اليوم تستبدل القيمة ولا تضيف سجلًا ثانيًا.
+  Future<void> saveStrength({
+    required String unitId,
+    required String unitName,
+    required String campId,
+    required String campName,
+    required String date,
+    required double soldierCount,
+    double officerCount = 0,
+    double pct = 0,
+    String mode = 'detail',
+    String createdBy = '',
+  }) async {
+    final total = soldierCount + officerCount;
+    final existing = await (db.select(db.strengths)
+          ..where((t) => t.unitId.equals(unitId) & t.strengthDate.equals(date))
+          ..limit(1))
+        .get();
+    final id = existing.isNotEmpty
+        ? existing.first.id
+        : Ids.next('st');
+    await db.into(db.strengths).insertOnConflictUpdate(StrengthsCompanion.insert(
+          id: id,
+          unitId: unitId,
+          unitName: Value(unitName),
+          campId: Value(campId),
+          campName: Value(campName),
+          strengthDate: date,
+          soldierCount: Value(soldierCount),
+          officerCount: Value(officerCount),
+          total: Value(total),
+          pct: Value(pct),
+          mode: Value(mode),
+          createdBy: Value(createdBy),
+        ));
+  }
+
+  /// حفظ تفريدة معسكر ليوم كامل (`tfSave()`): تُحذف سجلات اليوم كلها للمعسكر
+  /// ثم تُكتب السجلات الجديدة، فلا تبقى وحدة محذوفة من التفريدة السابقة.
+  Future<void> saveCampStrength({
+    required String campId,
+    required String date,
+    required List<StrengthEntry> rows,
+    String createdBy = '',
+  }) async {
+    await db.transaction(() async {
+      await deleteCampStrength(campId: campId, date: date);
+      for (final r in rows) {
+        await db.into(db.strengths).insert(StrengthsCompanion.insert(
+              id: Ids.next('st'),
+              unitId: r.unitId,
+              unitName: Value(r.unitName),
+              campId: Value(campId),
+              campName: Value(r.campName),
+              strengthDate: date,
+              soldierCount: Value(r.soldierCount),
+              officerCount: Value(r.officerCount),
+              total: Value(r.soldierCount + r.officerCount),
+              pct: Value(r.pct),
+              mode: Value(r.mode),
+              createdBy: Value(createdBy),
+            ));
+      }
+    });
+  }
+
+  Future<void> deleteCampStrength({required String campId, required String date}) =>
+      (db.delete(db.strengths)..where((t) => t.campId.equals(campId) & t.strengthDate.equals(date))).go();
+
+  Future<void> deleteStrength(String id) =>
+      (db.delete(db.strengths)..where((t) => t.id.equals(id))).go();
+
+  // ------------------------------------------------- سجل التشغيل والطهي
+
+  Future<List<KitchenLog>> kitchenLogs({String? date, String? facilityId}) async {
+    final q = db.select(db.kitchenLogs);
+    if (date != null && date.isNotEmpty) q.where((t) => t.date.equals(date));
+    if (facilityId != null && facilityId.isNotEmpty) {
+      q.where((t) => t.facilityId.equals(facilityId));
+    }
+    return q.get();
+  }
+
+  /// سجلات الطهي على مدى (شاملًا طرفيه)، ولمرفقٍ إن حُدِّد — لمؤشر الانحراف.
+  Future<List<KitchenLog>> kitchenLogsBetween(String from, String to, {String facilityId = ''}) {
+    final q = db.select(db.kitchenLogs)
+      ..where((t) => t.date.isBiggerOrEqualValue(from) & t.date.isSmallerOrEqualValue(to));
+    if (facilityId.isNotEmpty) q.where((t) => t.facilityId.equals(facilityId));
+    return q.get();
+  }
+
+  Future<void> saveKitchenLog({
+    String? id,
+    required String facilityId,
+    required String facilityName,
+    required String date,
+    required String mealType,
+    required double strength,
+    required String itemId,
+    required String itemName,
+    required String unitName,
+    required double qty,
+    required double baseQty,
+    double expectedBase = 0,
+    String notes = '',
+  }) async {
+    await db.into(db.kitchenLogs).insertOnConflictUpdate(KitchenLogsCompanion.insert(
+          id: id ?? Ids.next('kl'),
+          facilityId: facilityId,
+          facilityName: Value(facilityName),
+          date: date,
+          mealType: Value(mealType),
+          strength: Value(strength),
+          itemId: Value(itemId),
+          itemName: Value(itemName),
+          unitName: Value(unitName),
+          qty: Value(qty),
+          baseQty: Value(baseQty),
+          expectedBase: Value(expectedBase),
+          varianceBase: Value(baseQty - expectedBase),
+          notes: Value(notes),
+        ));
+  }
+
+  Future<void> deleteKitchenLog(String id) =>
+      (db.delete(db.kitchenLogs)..where((t) => t.id.equals(id))).go();
+
+  // --------------------------------------------------- نسب الاستحقاق
+
+  /// ينفّذ [body] في معاملةٍ واحدة (حفظ عدة أسطر سجلٍّ معًا أو لا شيء).
+  Future<T> atomic<T>(Future<T> Function() body) => db.transaction(body);
+
+  Future<List<Entitlement>> entitlements() => db.select(db.entitlements).get();
+
+  /// الإعداد المزامَن لمجموعات الاستحقاق (صنف التفريدة ⇦ أصناف المخزن).
+  static const String groupsKey = 'entitlementGroups';
+
+  Future<EntitlementGroups> entitlementGroups() async =>
+      EntitlementGroups.fromList(await SettingsRepo(db).read(groupsKey));
+
+  /// يحفظ المجموعات بعد التحقق ويُدقَّق — سببُ الرفض نصًّا، أو `null`.
+  Future<String?> saveEntitlementGroups(EntitlementGroups groups, {String actor = ''}) async {
+    final err = groups.validate();
+    if (err != null) return '✖ $err';
+    await SettingsRepo(db).write(groupsKey, {'groups': groups.toList()});
+    await AuditRepo(db).log(
+      action: 'entitlement.groups',
+      entityType: 'مجموعات الاستحقاق',
+      summary: 'مجموعات الاستحقاق: ${groups.groups.length} — '
+          '${groups.groups.map((g) => '${g.name} (${g.members.length})').join('، ')}',
+      details: {'groups': groups.toList()},
+      risk: AuditRepo.riskHigh,
+      actorEmail: actor,
+    );
+    return null;
+  }
+
+  /// [isCritical] وبيانات البديل `null` ⇒ تبقى كما هي (الإدراج الأول يأخذ
+  /// الافتراضي: حرج بلا بديل) — قالب Excel وغيره لا يعرفونها فلا يمحونها.
+  Future<void> saveEntitlement({
+    required String itemId,
+    required String itemName,
+    required double qtyPerPerson,
+    required String measureUnitName,
+    required double measureFactor,
+    String notes = '',
+    bool? isCritical,
+    String? substituteItemId,
+    String? substituteItemName,
+    double? substituteRatio,
+  }) {
+    // كميةٌ سالبة أو غير عددية تُفسد كل استحقاقٍ يُبنى عليها، ومعاملٌ صفريٌّ يقسم بصفر.
+    final qty = qtyPerPerson.isNaN || qtyPerPerson.isInfinite || qtyPerPerson < 0 ? 0.0 : qtyPerPerson;
+    final factor = measureFactor.isNaN || measureFactor.isInfinite || measureFactor <= 0 ? 1.0 : measureFactor;
+    // البديل لا يكون الصنف نفسه، ولا معاملًا سالبًا.
+    final subId = substituteItemId == itemId ? '' : substituteItemId;
+    final ratio = subId == null ? substituteRatio : (subId.isEmpty ? 0.0 : (substituteRatio ?? 0).clamp(0.0, 1000.0));
+    return db.into(db.entitlements).insertOnConflictUpdate(EntitlementsCompanion.insert(
+          itemId: itemId,
+          itemName: Value(itemName),
+          qtyPerPerson: Value(qty),
+          measureUnitName: Value(measureUnitName),
+          measureFactor: Value(factor),
+          notes: Value(notes),
+          updatedAt: Value(DateTime.now()),
+          isCritical: Value.absentIfNull(isCritical),
+          substituteItemId: Value.absentIfNull(subId),
+          substituteItemName: Value.absentIfNull(subId == null ? null : (subId.isEmpty ? '' : substituteItemName ?? '')),
+          substituteRatio: Value.absentIfNull(ratio?.toDouble()),
+        ));
+  }
+
+  // ------------------------------------------------- قوة الوجبات (v28)
+
+  /// الأعداد المدخَلة لوجبات مرفقٍ في يوم (الوجبة ⇦ العدد).
+  Future<Map<String, double>> mealHeadcounts(String facilityId, String date) async {
+    final rows = await (db.select(db.mealHeadcounts)
+          ..where((t) => t.facilityId.equals(facilityId) & t.date.equals(date)))
+        .get();
+    return {for (final r in rows) r.mealType: r.headcount};
+  }
+
+  /// قوة وجبات مرفقٍ في يوم: المدخَل لكل وجبة، وإلا قوة اليوم من التفريدة.
+  Future<MealHeadcount> mealStrength(String facilityId, String date, {StrengthCalculator? calc}) async {
+    final c = calc ?? await calculator();
+    return c.facilityMealsOn(facilityId, date, await mealHeadcounts(facilityId, date));
+  }
+
+  /// يحفظ أعداد الوجبات: `null` لوجبة ⇒ يُحذف عددها فتعود إلى قوة اليوم.
+  ///
+  /// المعرّف حتميٌّ من (المرفق، اليوم، الوجبة): جهازان يُدخلانه يصلان إلى الصف نفسه.
+  Future<void> saveMealHeadcounts({
+    required String facilityId,
+    required String facilityName,
+    required String date,
+    required Map<String, double?> byMeal,
+    String createdBy = '',
+  }) async {
+    for (final v in byMeal.values) {
+      final err = MealHeadcount.validate(v);
+      if (err != null) throw ArgumentError(err);
+    }
+    await db.transaction(() async {
+      for (final e in byMeal.entries) {
+        final id = Ids.natural('mhc', [facilityId, date, e.key]);
+        if (e.value == null) {
+          await (db.delete(db.mealHeadcounts)..where((t) => t.id.equals(id))).go();
+          continue;
+        }
+        await db.into(db.mealHeadcounts).insertOnConflictUpdate(MealHeadcountsCompanion.insert(
+              id: id,
+              facilityId: facilityId,
+              facilityName: Value(facilityName),
+              date: date,
+              mealType: e.key,
+              headcount: Value(e.value!),
+              createdBy: Value(createdBy),
+              updatedAt: Value(DateTime.now()),
+            ));
+      }
+    });
+  }
+
+  Future<void> deleteEntitlement(String itemId) =>
+      (db.delete(db.entitlements)..where((t) => t.itemId.equals(itemId))).go();
+}
+// ==================== END FILE: lib/data/repos/daily_repo.dart ====================
+
+// ==================== FILE: lib/data/repos/daily_ledger_repo.dart ====================
+import 'package:drift/drift.dart';
+
+import '../../domain/daily_movement_ledger.dart';
+import '../db/app_database.dart';
+import 'catalog_repo.dart';
+
+/// ما يلزم كشفَ الحركة اليومية بالأرصدة: حركات اليوم، ورصيد أول اليوم، وبطاقات الأصناف.
+class DailyLedgerData {
+  const DailyLedgerData({
+    required this.lines,
+    required this.prevBase,
+    required this.items,
+  });
+
+  final List<LedgerLine> lines;
+
+  /// رصيد كل صنفٍ في المستودع أول اليوم، بالوحدة الأساسية.
+  final Map<String, double> prevBase;
+  final Map<String, LedgerItem> items;
+}
+
+/// قراءات [DailyLedger] — الحساب نفسه في `domain/daily_movement_ledger.dart`.
+class DailyLedgerRepo {
+  DailyLedgerRepo(this.db);
+
+  final AppDatabase db;
+
+  static const String _inactive = "('DRAFT','ORDER','CANCELLED','REJECTED')";
+
+  Future<DailyLedgerData> load({required String day, required String warehouse}) async {
+    final items = await CatalogRepo(db).items();
+    final card = {
+      for (final i in items)
+        i.id: LedgerItem(
+          id: i.id,
+          name: i.name,
+          baseUnit: i.baseUnit,
+          reportUnit: i.reportUnit,
+          unitFactors: {for (final u in unitsOfItem(i)) u.name: u.factor},
+        ),
+    };
+    return DailyLedgerData(
+      lines: await linesOf(day: day, warehouse: warehouse, names: {for (final i in items) i.id: i.name}),
+      prevBase: await balancesBefore(day: day, warehouse: warehouse),
+      items: card,
+    );
+  }
+
+  /// حركات [day] التي تمسّ [warehouse]: سنداتُه، والتحويلاتُ منه وإليه.
+  Future<List<LedgerLine>> linesOf({
+    required String day,
+    required String warehouse,
+    Map<String, String> names = const {},
+  }) async {
+    // التاريخ قد يحمل وقتًا بعده، فالمطابقة بالبادئة لا بالمساواة.
+    final like = '$day%';
+    String nameOf(String id, String stored) => stored.isNotEmpty ? stored : (names[id] ?? '');
+
+    final receipts = await (db.select(db.receipts)
+          ..where((t) => t.warehouse.equals(warehouse) & t.date.like(like)))
+        .get();
+    final issues = await (db.select(db.issues)
+          ..where((t) => t.warehouse.equals(warehouse) & t.date.like(like)))
+        .get();
+    final transfers = await (db.select(db.transfers)
+          ..where((t) =>
+              (t.warehouse.equals(warehouse) | t.destWarehouse.equals(warehouse)) & t.date.like(like)))
+        .get();
+    final returns = await (db.select(db.returns)
+          ..where((t) => t.warehouse.equals(warehouse) & t.date.like(like)))
+        .get();
+    final adjustments = await (db.select(db.adjustments)
+          ..where((t) => t.warehouse.equals(warehouse) & t.date.like(like)))
+        .get();
+
+    return [
+      for (final r in receipts)
+        LedgerLine(
+          kind: LedgerKind.receipt,
+          itemId: r.itemId,
+          itemName: nameOf(r.itemId, r.itemName),
+          unitName: r.unitName,
+          qty: r.qty,
+          baseQty: r.baseQty,
+          warehouse: r.warehouse,
+          party: r.supplier,
+          status: r.status,
+          notes: r.notes,
+          cylinderAction: r.cylinderAction,
+          refNo: r.refNo,
+        ),
+      for (final i in issues)
+        LedgerLine(
+          kind: LedgerKind.issue,
+          itemId: i.itemId,
+          itemName: nameOf(i.itemId, i.itemName),
+          unitName: i.unitName,
+          qty: i.qty,
+          baseQty: i.baseQty,
+          warehouse: i.warehouse,
+          party: i.beneficiaryUnitName.isNotEmpty ? i.beneficiaryUnitName : i.recipientDisplay,
+          status: i.status,
+          notes: i.notes,
+          cylinderAction: i.cylinderAction,
+          refNo: i.refNo,
+        ),
+      for (final t in transfers)
+        LedgerLine(
+          kind: LedgerKind.transfer,
+          itemId: t.itemId,
+          itemName: nameOf(t.itemId, t.itemName),
+          unitName: t.unitName,
+          qty: t.qty,
+          baseQty: t.baseQty,
+          warehouse: t.warehouse,
+          destWarehouse: t.destWarehouse,
+          status: t.status,
+          notes: t.notes,
+          cylinderAction: t.cylinderAction,
+          refNo: t.refNo,
+        ),
+      for (final r in returns)
+        LedgerLine(
+          kind: r.type == 'TO_SUPPLIER' ? LedgerKind.returnToSupplier : LedgerKind.returnFromUnit,
+          itemId: r.itemId,
+          itemName: nameOf(r.itemId, r.itemName),
+          unitName: r.unitName,
+          qty: r.qty,
+          baseQty: r.baseQty,
+          warehouse: r.warehouse,
+          party: r.beneficiaryUnitName.isNotEmpty ? r.beneficiaryUnitName : r.party,
+          status: r.status,
+          notes: r.notes,
+          cylinderAction: r.cylinderAction,
+          // نفس شرط حساب الأرصدة: «تالفة» لا تدخل المستودع.
+          damaged: r.type != 'TO_SUPPLIER' && r.condition == 'تالفة',
+          refNo: r.refNo,
+        ),
+      for (final a in adjustments)
+        LedgerLine(
+          kind: LedgerKind.adjustment,
+          itemId: a.itemId,
+          itemName: nameOf(a.itemId, a.itemName),
+          unitName: a.unitName,
+          qty: a.qty,
+          baseQty: a.baseQty,
+          warehouse: a.warehouse,
+          status: a.status,
+          notes: a.notes.isNotEmpty ? a.notes : a.reason,
+          refNo: a.refNo,
+        ),
+    ];
+  }
+
+  /// رصيد كل صنفٍ في [warehouse] **أول** [day]: الافتتاحي (المؤرَّخ حتى [day]
+  /// أو بلا تاريخ) وكل حركةٍ **قبل** [day].
+  ///
+  /// نسخةٌ من استعلام `MovementsRepo._balanceRows` الشروطُ فيها هي نفسها
+  /// حرفيًّا، وزيادةُ شرط التاريخ وحده — يحرسه `daily_movement_ledger_repo_test`
+  /// بمقارنته بـ`MovementsRepo.balances` عند يومٍ بعد كل الحركات.
+  Future<Map<String, double>> balancesBefore({required String day, required String warehouse}) async {
+    const sql = """
+      SELECT item, ROUND(SUM(q), 3) AS total FROM (
+        SELECT item_id AS item, qty AS q FROM opening_balances
+          WHERE warehouse = ?1 AND (date = '' OR substr(date,1,10) <= ?2)
+        UNION ALL
+        SELECT item_id, base_qty FROM receipts
+          WHERE warehouse = ?1 AND substr(date,1,10) < ?2
+            AND status NOT IN $_inactive AND cylinder_action <> 'REFILL'
+        UNION ALL
+        SELECT item_id, -base_qty FROM issues
+          WHERE warehouse = ?1 AND substr(date,1,10) < ?2
+            AND status NOT IN $_inactive AND cylinder_action NOT IN ('EXCHANGE','SEND_REFILL')
+        UNION ALL
+        SELECT item_id, base_qty FROM adjustments
+          WHERE warehouse = ?1 AND substr(date,1,10) < ?2 AND status NOT IN $_inactive
+        UNION ALL
+        SELECT item_id, base_qty FROM "returns"
+          WHERE warehouse = ?1 AND substr(date,1,10) < ?2
+            AND type <> 'TO_SUPPLIER' AND condition <> 'تالفة' AND status NOT IN $_inactive
+        UNION ALL
+        SELECT item_id, -base_qty FROM "returns"
+          WHERE warehouse = ?1 AND substr(date,1,10) < ?2
+            AND type = 'TO_SUPPLIER' AND status NOT IN $_inactive
+        UNION ALL
+        SELECT item_id, -base_qty FROM transfers
+          WHERE warehouse = ?1 AND substr(date,1,10) < ?2 AND status NOT IN ('REJECTED','CANCELLED')
+        UNION ALL
+        SELECT item_id, base_qty FROM transfers
+          WHERE dest_warehouse = ?1 AND substr(date,1,10) < ?2 AND status = 'RECEIVED'
+      )
+      WHERE item <> '' AND q <> 0
+      GROUP BY item
+    """;
+    final rows = await db
+        .customSelect(sql, variables: [Variable.withString(warehouse), Variable.withString(day)])
+        .get();
+    return {
+      for (final r in rows) r.read<String>('item'): (r.read<double>('total') * 1000).round() / 1000,
+    };
+  }
+}
+// ==================== END FILE: lib/data/repos/daily_ledger_repo.dart ====================
+
+// ==================== FILE: lib/domain/daily_movement_form.dart ====================
+/// نموذج «تقرير الحركة اليومية بالمخزن» الرسمي — للمخزن الرئيسي والفرعي.
+///
+/// **ورقةٌ واحدة بشكلين.** المخزن الرئيسي يُغذّي المعسكرات والمخازن الأخرى،
+/// فتقريره ثلاثة أبواب بهذا الترتيب: التحويل المخزني منه، ثم المنصرف، ثم الوارد
+/// إليه. والمخزن الفرعي (معسكر) يستهلك ما يصله، فتقريره المنصرف أولًا، ويُضاف
+/// إليه الوارد (تحويلٌ مستلَم أو توريد) والتحويل منه **إن وُجد فقط** — جدولٌ
+/// فارغ يشغل ورقةً بلا خبر.
+///
+/// البناء منطقٌ خالص يُختبر بلا قاعدة ولا واجهة: الخطأ فيه كميةٌ خاطئة أمام
+/// القيادة لا خللُ عرض. وما يتغيّر بين يومٍ ويوم — المخزن والتاريخ والتواقيع
+/// وبيانات البرقية — **متغيّرات** ([DailyFormVars]) لا نصوصٌ في الكود.
+library;
+
+/// شكل النموذج.
+enum DailyFormKind {
+  /// المخزن الرئيسي: تحويل ← منصرف ← وارد.
+  main,
+
+  /// مخزنٌ فرعي (معسكر): منصرف، ثم وارد وتحويل إن وُجدا.
+  sub;
+
+  String get label => this == main ? 'مخزن رئيسي' : 'مخزن فرعي';
+}
+
+/// شكل الورقة المطبوعة (قرار المالك 2026-10-25): الأبواب بالأرصدة هو الشكل
+/// الرئيسي، والشكلان السابقان باقيان.
+enum DailyShape {
+  sectionedLedger('الأبواب بالأرصدة (الرئيسي)'),
+  sections('الأبواب بلا أرصدة'),
+  ledger('كشف بالأرصدة (جدول واحد)');
+
+  const DailyShape(this.label);
+
+  final String label;
+}
+
+/// حركةٌ واحدة كما يحتاجها النموذج — بلا ارتباطٍ بجدول.
+class DailyMoveLine {
+  const DailyMoveLine({
+    required this.type,
+    required this.date,
+    required this.refNo,
+    required this.itemName,
+    required this.unitName,
+    required this.qty,
+    required this.warehouse,
+    this.destWarehouse = '',
+    this.party = '',
+    this.status = 'COMPLETED',
+    this.notes = '',
+  });
+
+  /// `IN` توريد · `OUT` صرف · `TRANSFER` تحويل (المرتجعات والافتتاحي خارج النموذج).
+  final String type;
+  final String date;
+  final String refNo;
+  final String itemName;
+  final String unitName;
+  final double qty;
+
+  /// مخزن الحركة (المُرسِل في التحويل).
+  final String warehouse;
+  final String destWarehouse;
+
+  /// المورّد في التوريد، والجهة المستفيدة في الصرف.
+  final String party;
+  final String status;
+  final String notes;
+}
+
+/// سطرٌ في أحد جداول النموذج.
+class DailyFormRow {
+  const DailyFormRow({
+    required this.n,
+    required this.itemName,
+    required this.unitName,
+    required this.qty,
+    required this.party,
+    this.notes = '',
+    this.warehouse = '',
+  });
+
+  final int n;
+  final String itemName;
+  final String unitName;
+  final double qty;
+
+  /// مخزن الحركة — عمودٌ في تقرير «جميع المخازن».
+  final String warehouse;
+
+  /// الجهة المحوَّل إليها / المنصرف إليها / المورّد.
+  final String party;
+  final String notes;
+}
+
+/// جدولٌ من جداول النموذج.
+class DailyFormTable {
+  const DailyFormTable({required this.kind, required this.rows});
+
+  final DailyFormTableKind kind;
+  final List<DailyFormRow> rows;
+
+  bool get isEmpty => rows.isEmpty;
+}
+
+enum DailyFormTableKind {
+  transferOut('التحويل المخزني من', 'تحويل إلى'),
+  issued('المنصرف من', 'منصرف إلى'),
+  received('الوارد إلى', 'المورد / المصدر');
+
+  const DailyFormTableKind(this.titlePrefix, this.partyHeader);
+
+  /// بادئة عنوان الباب: «التحويل المخزني من المخزن الرئيسي».
+  final String titlePrefix;
+
+  /// عنوان عمود الجهة.
+  final String partyHeader;
+}
+
+/// متغيّرات النموذج — تُحفظ في الإعدادات وتُعدَّل من نافذة «بيانات النموذج».
+class DailyFormVars {
+  const DailyFormVars({
+    this.cableNo = '',
+    this.secrecy = 'سري',
+    this.priority = 'عاجل',
+    this.attachments = '',
+    this.mainSigns = defaultMainSigns,
+    this.subSigns = defaultSubSigns,
+    this.remainingBeforeNotes = false,
+    this.warehouseSigns = const {},
+  });
+
+  /// «برقية صادرة برقم».
+  final String cableNo;
+
+  /// «درجة السرية».
+  final String secrecy;
+
+  /// «درجة الأسبقية».
+  final String priority;
+
+  /// «المرفقات».
+  final String attachments;
+
+  /// التواقيع: (المسمّى، الاسم والرتبة) من اليمين إلى اليسار.
+  final List<DailySign> mainSigns;
+  final List<DailySign> subSigns;
+
+  /// كشف الأرصدة: هل عمودا «المتبقي» قبل «ملاحظات» (وإلا فبعدها)؟ لم يعد له أثر
+  /// منذ أُزيل عمود الملاحظات من الأشكال الثلاثة (2026-10-25)، ويُقرأ ويُحفظ كما هو.
+  final bool remainingBeforeNotes;
+
+  /// تواقيع مخزنٍ بعينه (اسمه ⇒ خاناته) — تغلب تواقيع شكله (الرئيسي/الفرعي).
+  final Map<String, List<DailySign>> warehouseSigns;
+
+  static const List<DailySign> defaultMainSigns = [
+    DailySign('أمين المخزن'),
+    DailySign('ركن إمداد الفرقة'),
+    DailySign('رئيس شعبة الإمداد والتموين'),
+  ];
+
+  static const List<DailySign> defaultSubSigns = [
+    DailySign('ركن إمداد المعسكر'),
+    DailySign('ركن إمداد الفرقة'),
+    DailySign('رئيس شعبة الإمداد والتموين'),
+  ];
+
+  List<DailySign> signsOf(DailyFormKind kind) =>
+      kind == DailyFormKind.main ? mainSigns : subSigns;
+
+  /// تواقيع تقرير [warehouse]: خاناته المضبوطة له إن وُجدت، وإلا خانات شكله.
+  List<DailySign> signsFor(String warehouse, DailyFormKind kind) =>
+      warehouseSigns[warehouse.trim()] ?? signsOf(kind);
+
+  DailyFormVars copyWith({
+    String? cableNo,
+    String? secrecy,
+    String? priority,
+    String? attachments,
+    List<DailySign>? mainSigns,
+    List<DailySign>? subSigns,
+    bool? remainingBeforeNotes,
+    Map<String, List<DailySign>>? warehouseSigns,
+  }) =>
+      DailyFormVars(
+        cableNo: cableNo ?? this.cableNo,
+        secrecy: secrecy ?? this.secrecy,
+        priority: priority ?? this.priority,
+        attachments: attachments ?? this.attachments,
+        mainSigns: mainSigns ?? this.mainSigns,
+        subSigns: subSigns ?? this.subSigns,
+        remainingBeforeNotes: remainingBeforeNotes ?? this.remainingBeforeNotes,
+        warehouseSigns: warehouseSigns ?? this.warehouseSigns,
+      );
+
+  Map<String, dynamic> toMap() => {
+        'cableNo': cableNo,
+        'secrecy': secrecy,
+        'priority': priority,
+        'attachments': attachments,
+        'mainSigns': [for (final s in mainSigns) s.toMap()],
+        'subSigns': [for (final s in subSigns) s.toMap()],
+        'remainingBeforeNotes': remainingBeforeNotes,
+        'warehouseSigns': {
+          for (final e in warehouseSigns.entries) e.key: [for (final s in e.value) s.toMap()],
+        },
+      };
+
+  /// يقرأ ما حُفظ؛ الناقص أو التالف يرجع إلى الافتراضي لا يُسقط الشاشة.
+  factory DailyFormVars.fromMap(Map<String, dynamic> m) {
+    List<DailySign> signs(Object? raw, List<DailySign> fallback) {
+      if (raw is! List) return fallback;
+      // قائمةٌ محفوظة فارغة = «ورقةٌ بلا توقيع» اختارها المستخدم، لا نقصٌ يُرمَّم.
+      return [
+        for (final e in raw)
+          if (e is Map) DailySign.fromMap(Map<String, dynamic>.from(e)),
+      ];
+    }
+
+    String s(String key, String fallback) {
+      final v = m[key];
+      return v is String ? v : fallback;
+    }
+
+    return DailyFormVars(
+      cableNo: s('cableNo', ''),
+      secrecy: s('secrecy', 'سري'),
+      priority: s('priority', 'عاجل'),
+      attachments: s('attachments', ''),
+      mainSigns: signs(m['mainSigns'], defaultMainSigns),
+      subSigns: signs(m['subSigns'], defaultSubSigns),
+      remainingBeforeNotes: m['remainingBeforeNotes'] == true,
+      warehouseSigns: {
+        if (m['warehouseSigns'] is Map)
+          for (final e in (m['warehouseSigns'] as Map).entries)
+            if ('${e.key}'.trim().isNotEmpty && e.value is List) '${e.key}'.trim(): signs(e.value, const []),
+      },
+    );
+  }
+}
+
+/// خانة توقيع: المسمّى الوظيفي وتحته الرتبة والاسم.
+class DailySign {
+  const DailySign(this.role, [this.name = '']);
+
+  final String role;
+  final String name;
+
+  Map<String, dynamic> toMap() => {'role': role, 'name': name};
+
+  factory DailySign.fromMap(Map<String, dynamic> m) =>
+      DailySign('${m['role'] ?? ''}', '${m['name'] ?? ''}');
+}
+
+/// النموذج مبنيًّا ليومٍ ومخزنٍ بعينهما.
+class DailyMovementForm {
+  const DailyMovementForm({
+    required this.kind,
+    required this.warehouse,
+    required this.day,
+    required this.tables,
+  });
+
+  final DailyFormKind kind;
+  final String warehouse;
+
+  /// `YYYY-MM-DD`.
+  final String day;
+
+  /// الجداول بترتيب الطباعة، **وفيها الفارغ** حين يكون بابًا إلزاميًّا للشكل.
+  final List<DailyFormTable> tables;
+
+  bool get isEmpty => tables.every((t) => t.isEmpty);
+
+  int get rowCount => tables.fold(0, (n, t) => n + t.rows.length);
+}
+
+class DailyMovementFormBuilder {
+  const DailyMovementFormBuilder._();
+
+  /// الحالات التي لا أثر لها على المخزن: لا تدخل تقريرًا يُوقَّع.
+  static const Set<String> _inactive = {
+    'DRAFT',
+    'ORDER',
+    'CANCELLED',
+    'REJECTED',
+  };
+
+  /// تحويلٌ لم يُستلَم بعد: خرج من المُرسِل ولم يدخل المستلِم.
+  static const String _pending = 'PENDING';
+
+  /// يدخل رصيد المستلِم باستلامه فقط — كما في حساب الأرصدة.
+  static const String _received = 'RECEIVED';
+
+  /// يحدّد الشكل الأنسب: الرئيسي إن كان المخزن هو المعيَّن رئيسيًّا، وإلا فرعي.
+  static DailyFormKind kindFor({
+    required String warehouse,
+    required String? mainWarehouse,
+  }) =>
+      mainWarehouse != null &&
+              mainWarehouse.trim().isNotEmpty &&
+              mainWarehouse.trim() == warehouse.trim()
+          ? DailyFormKind.main
+          : DailyFormKind.sub;
+
+  /// يبني نموذج [day] للمخزن [warehouse].
+  ///
+  /// [kind] يُفرض من المستخدم، وإلا حُدّد من [mainWarehouse]. [merge] يجمع
+  /// السطور المتطابقة (الصنف والوحدة والجهة والملاحظة) في سطرٍ واحد بمجموع
+  /// كمياتها — فصنفٌ صُرف لجهةٍ على سندين يظهر مرةً واحدة كما في الورق.
+  static DailyMovementForm build({
+    required String day,
+    required String warehouse,
+    required Iterable<DailyMoveLine> moves,
+    required DailyFormKind kind,
+    bool merge = true,
+  }) {
+    final wh = warehouse.trim();
+    final dayMoves = [
+      for (final m in moves)
+        if (_dayOf(m.date) == day && !_inactive.contains(m.status)) m,
+    ];
+
+    // خارجٌ من هذا المخزن بالتحويل — بما فيه ما لم يُستلَم بعد.
+    final out = [
+      for (final m in dayMoves)
+        if (m.type == 'TRANSFER' && m.warehouse.trim() == wh) m,
+    ];
+
+    final issued = [
+      for (final m in dayMoves)
+        if (m.type == 'OUT' && m.warehouse.trim() == wh) m,
+    ];
+
+    // الوارد: توريدٌ إلى المخزن، وتحويلٌ **مستلَم** من غيره.
+    final received = [
+      for (final m in dayMoves)
+        if ((m.type == 'IN' && m.warehouse.trim() == wh) ||
+            (m.type == 'TRANSFER' &&
+                m.destWarehouse.trim() == wh &&
+                m.warehouse.trim() != wh &&
+                m.status == _received))
+          m,
+    ];
+
+    DailyFormTable table(DailyFormTableKind k, List<DailyMoveLine> src) =>
+        DailyFormTable(kind: k, rows: _rows(k, src, merge: merge));
+
+    final transferOut = table(DailyFormTableKind.transferOut, out);
+    final issuedT = table(DailyFormTableKind.issued, issued);
+    final receivedT = table(DailyFormTableKind.received, received);
+
+    final tables = switch (kind) {
+      // الرئيسي: الأبواب الثلاثة دائمًا، فالورقة الفارغة تقول «لا حركة» صراحةً.
+      DailyFormKind.main => [transferOut, issuedT, receivedT],
+      // الفرعي: المنصرف دائمًا، وغيره إن وُجد.
+      DailyFormKind.sub => [
+          issuedT,
+          if (!receivedT.isEmpty) receivedT,
+          if (!transferOut.isEmpty) transferOut,
+        ],
+    };
+
+    return DailyMovementForm(
+      kind: kind,
+      warehouse: wh,
+      day: day,
+      tables: tables,
+    );
+  }
+
+  static String _dayOf(String date) =>
+      date.length >= 10 ? date.substring(0, 10) : date;
+
+  static List<DailyFormRow> _rows(
+    DailyFormTableKind kind,
+    List<DailyMoveLine> src, {
+    required bool merge,
+  }) {
+    String party(DailyMoveLine m) {
+      switch (kind) {
+        case DailyFormTableKind.transferOut:
+          final d = m.destWarehouse.trim();
+          return d.isEmpty ? '—' : d;
+        case DailyFormTableKind.issued:
+          return m.party.trim().isEmpty ? '—' : m.party.trim();
+        case DailyFormTableKind.received:
+          // تحويلٌ وارد: المصدر مخزنٌ آخر. توريدٌ: المورّد.
+          if (m.type == 'TRANSFER') return m.warehouse.trim();
+          return m.party.trim().isEmpty ? '—' : m.party.trim();
+      }
+    }
+
+    String note(DailyMoveLine m) {
+      final base = m.notes.trim();
+      if (m.type == 'TRANSFER' &&
+          m.status == _pending &&
+          kind == DailyFormTableKind.transferOut) {
+        return base.isEmpty ? 'قيد الاستلام' : '$base — قيد الاستلام';
+      }
+      return base;
+    }
+
+    // ترتيب الجهات كما ظهرت أولًا (وجهةٌ واحدة متتابعة)، وداخل كل جهة
+    // ترتيب الإدخال — كما يُقرأ التحويل ورقيًّا مجموعًا بوجهته.
+    final order = <String>[];
+    final groups = <String, List<DailyMoveLine>>{};
+    for (final m in src) {
+      final p = party(m);
+      if (!groups.containsKey(p)) order.add(p);
+      (groups[p] ??= []).add(m);
+    }
+
+    final rows = <DailyFormRow>[];
+    for (final p in order) {
+      final seen = <String, int>{};
+      final acc = <_Acc>[];
+      for (final m in groups[p]!) {
+        final key = '${m.itemName.trim()}|${m.unitName.trim()}|${note(m)}';
+        final at = merge ? seen[key] : null;
+        if (at != null) {
+          acc[at].qty += m.qty;
+        } else {
+          seen[key] = acc.length;
+          acc.add(_Acc(m.itemName.trim(), m.unitName.trim(), m.qty, note(m)));
+        }
+      }
+      for (final a in acc) {
+        rows.add(DailyFormRow(
+          n: rows.length + 1,
+          itemName: a.item,
+          unitName: a.unit,
+          qty: _round(a.qty),
+          party: p,
+          notes: a.note,
+        ));
+      }
+    }
+    return rows;
+  }
+
+  /// يمحو ذيل الجمع العشري (0.30000000000000004) دون المساس بالكسور الحقيقية.
+  static double _round(double v) => (v * 1000).roundToDouble() / 1000;
+
+  /// تقرير «جميع المخازن»: نماذج المخازن مدموجةً بابًا بباب بترتيب الرئيسي، وكل
+  /// سطرٍ يحمل مخزنه ([DailyFormRow.warehouse]) ويُعاد ترقيمه في بابه.
+  static DailyMovementForm combine(String day, List<DailyMovementForm> forms) {
+    final tables = <DailyFormTable>[];
+    for (final k in DailyFormTableKind.values) {
+      final rows = <DailyFormRow>[];
+      for (final f in forms) {
+        for (final t in f.tables.where((t) => t.kind == k)) {
+          for (final r in t.rows) {
+            rows.add(DailyFormRow(
+              n: rows.length + 1,
+              itemName: r.itemName,
+              unitName: r.unitName,
+              qty: r.qty,
+              party: r.party,
+              notes: r.notes,
+              warehouse: f.warehouse,
+            ));
+          }
+        }
+      }
+      tables.add(DailyFormTable(kind: k, rows: rows));
+    }
+    return DailyMovementForm(kind: DailyFormKind.main, warehouse: '', day: day, tables: tables);
+  }
+}
+
+class _Acc {
+  _Acc(this.item, this.unit, this.qty, this.note);
+
+  final String item;
+  final String unit;
+  double qty;
+  final String note;
+}
+// ==================== END FILE: lib/domain/daily_movement_form.dart ====================
+
+// ==================== FILE: lib/domain/daily_movement_ledger.dart ====================
+/// كشف الحركة اليومية **بالأرصدة**: لكل صنفٍ تحرّك في اليوم، ما بقي له قبل
+/// الحركة وما حدث وما بقي بعدها.
+///
+/// هذا الملف نسخةٌ **حرفية** من حساب الأرصدة (`MovementsRepo._balanceRows`
+/// و`StockLedger`) على سطرٍ واحد من حركات اليوم: كل ما يزيد رصيد المستودع أو
+/// ينقصه هنا يفعل ذلك هناك بالشرط نفسه — وإلا لخرج في الورقة رصيدٌ يخالف
+/// شاشة الأرصدة. وفي ذلك:
+///
+/// * التوريد يزيد، إلا **عودة الأسطوانات من التعبئة** فلا تغيّر العدد.
+/// * الصرف ينقص، إلا **الاستبدال والإرسال للتعبئة** فالأسطوانة باقية ملك المستودع.
+/// * المرتجع من وحدة يزيد، إلا **التالف** فلا يدخل المستودع؛ والمرتجع لمورّد ينقص.
+/// * التحويل ينقص من المُرسِل منذ إنشائه، ويزيد عند المستلِم **باستلامه فقط**.
+/// * تسوية الجرد تُضاف بإشارتها.
+///
+/// الحركة التي لا تغيّر الرصيد (تعبئة، استبدال، تالف) **تظهر في الورقة** بكميتها
+/// ونوعها وأثرها صفر، فمن يقرأ يرى ما جرى لا ما تغيّر فقط.
+///
+/// منطقٌ خالص يُختبر بلا قاعدة ولا واجهة.
+library;
+
+import 'cylinders.dart';
+
+/// نوع السند الذي جاءت منه الحركة.
+enum LedgerKind {
+  receipt,
+  issue,
+  transfer,
+  returnFromUnit,
+  returnToSupplier,
+  adjustment,
+}
+
+/// باب الحركة في الشكل الثالث (الأبواب بالأرصدة): التحويل المخزني منه، ثم
+/// المنصرف، ثم الوارد إليه، ثم ما سواها (المرتجعات وتسويات الجرد) إن وُجد.
+enum LedgerSection {
+  transferOut('التحويل المخزني من'),
+  issued('المنصرف من'),
+  received('الوارد إلى'),
+  other('حركات أخرى (مرتجعات وتسويات) في');
+
+  const LedgerSection(this.titlePrefix);
+
+  /// بادئة عنوان الباب: «التحويل المخزني من المخزن الرئيسي».
+  final String titlePrefix;
+}
+
+/// الصنف كما يحتاجه الكشف: اسمه ووحدة عرض رصيده.
+class LedgerItem {
+  const LedgerItem({
+    required this.id,
+    required this.name,
+    this.baseUnit = '',
+    this.reportUnit = '',
+    this.unitFactors = const {},
+  });
+
+  final String id;
+  final String name;
+  final String baseUnit;
+
+  /// وحدة عرض الرصيد (فارغة = الأساسية) — كما في `displayBalance`.
+  final String reportUnit;
+
+  /// معامل كل وحدة من وحدات الصنف إلى الأساسية.
+  final Map<String, double> unitFactors;
+
+  /// رصيدٌ مخزَّن بالوحدة الأساسية، معروضًا بوحدة العرض.
+  ({double qty, String unit}) display(double baseQty) {
+    if (reportUnit.isEmpty || reportUnit == baseUnit) {
+      return (qty: _r(baseQty), unit: baseUnit);
+    }
+    final f = unitFactors[reportUnit];
+    if (f == null) return (qty: _r(baseQty), unit: baseUnit);
+    return (qty: _r(baseQty / (f <= 0 ? 1 : f)), unit: reportUnit);
+  }
+}
+
+/// حركةٌ واحدة مجرَّدة من جدولها.
+class LedgerLine {
+  const LedgerLine({
+    required this.kind,
+    required this.itemId,
+    required this.itemName,
+    required this.unitName,
+    required this.qty,
+    required this.baseQty,
+    required this.warehouse,
+    this.destWarehouse = '',
+    this.party = '',
+    this.status = 'COMPLETED',
+    this.notes = '',
+    this.cylinderAction = '',
+    this.damaged = false,
+    this.refNo = '',
+  });
+
+  final LedgerKind kind;
+  final String itemId;
+  final String itemName;
+
+  /// وحدة السند وكميته كما كُتبا فيه.
+  final String unitName;
+  final double qty;
+
+  /// الكمية بالوحدة الأساسية — ما يدخل حساب الرصيد.
+  final double baseQty;
+
+  /// مستودع السند (المُرسِل في التحويل).
+  final String warehouse;
+  final String destWarehouse;
+
+  /// المورّد، أو الجهة المستفيدة، أو الجهة المُرجِعة/المُرجَع إليها.
+  final String party;
+  final String status;
+  final String notes;
+  final String cylinderAction;
+
+  /// مرتجعٌ تالف: يخرج من العهدة ولا يدخل المستودع.
+  final bool damaged;
+  final String refNo;
+}
+
+/// سطرٌ في الكشف.
+class DailyLedgerRow {
+  const DailyLedgerRow({
+    required this.n,
+    required this.itemName,
+    required this.prevQty,
+    required this.prevUnit,
+    required this.moveQty,
+    required this.moveUnit,
+    required this.moveType,
+    required this.notes,
+    required this.remainQty,
+    required this.remainUnit,
+    required this.deltaBase,
+    this.section = LedgerSection.other,
+    this.warehouse = '',
+  });
+
+  final int n;
+  final String itemName;
+
+  /// المتبقي **قبل هذه الحركة** (للأولى من الصنف: متبقي اليوم السابق).
+  final double prevQty;
+  final String prevUnit;
+
+  final double moveQty;
+  final String moveUnit;
+
+  /// «منصرف إلى …» / «وارد من …» / «تحويل إلى …» / «مرتجع من …» / «تالف من …».
+  final String moveType;
+  final String notes;
+
+  /// المتبقي **بعد هذه الحركة**.
+  final double remainQty;
+  final String remainUnit;
+
+  /// أثر الحركة على الرصيد بالوحدة الأساسية (صفر للتعبئة والاستبدال والتالف).
+  final double deltaBase;
+
+  /// باب الحركة في الشكل الثالث.
+  final LedgerSection section;
+
+  /// مخزن الحركة — يُطبع عمودًا في تقرير «جميع المخازن».
+  final String warehouse;
+
+  /// السطر نفسه برقمٍ آخر (ترقيم الباب في الشكل الثالث).
+  DailyLedgerRow renumbered(int to) => DailyLedgerRow(
+        n: to,
+        itemName: itemName,
+        prevQty: prevQty,
+        prevUnit: prevUnit,
+        moveQty: moveQty,
+        moveUnit: moveUnit,
+        moveType: moveType,
+        notes: notes,
+        remainQty: remainQty,
+        remainUnit: remainUnit,
+        deltaBase: deltaBase,
+        section: section,
+        warehouse: warehouse,
+      );
+}
+
+class DailyLedger {
+  const DailyLedger({
+    required this.day,
+    required this.warehouse,
+    required this.rows,
+  });
+
+  final String day;
+  final String warehouse;
+  final List<DailyLedgerRow> rows;
+
+  bool get isEmpty => rows.isEmpty;
+}
+
+class DailyLedgerBuilder {
+  const DailyLedgerBuilder._();
+
+  static const Set<String> _inactive = {'DRAFT', 'ORDER', 'CANCELLED', 'REJECTED'};
+  static const Set<String> _transferDead = {'REJECTED', 'CANCELLED'};
+  static const String _received = 'RECEIVED';
+  static const String _pending = 'PENDING';
+
+  /// يبني كشف [day] للمستودع [warehouse].
+  ///
+  /// [lines] حركات اليوم (يُصفّى منها ما لا يخصّ المستودع)، و[prevBase] رصيد كل
+  /// صنفٍ بالوحدة الأساسية **أول اليوم** (الافتتاحي + كل ما قبله). [merge] يجمع
+  /// سطرَين متطابقَين (الصنف والنوع والجهة والوحدة والملاحظة) في سطرٍ واحد.
+  static DailyLedger build({
+    required String day,
+    required String warehouse,
+    required Iterable<LedgerLine> lines,
+    required Map<String, double> prevBase,
+    Map<String, LedgerItem> items = const {},
+    bool merge = true,
+  }) {
+    final wh = warehouse.trim();
+    final byItem = <String, List<_Effect>>{};
+    final order = <String>[];
+
+    for (final l in lines) {
+      final e = _effectOf(l, wh);
+      if (e == null) continue;
+      if (!byItem.containsKey(l.itemId)) order.add(l.itemId);
+      (byItem[l.itemId] ??= []).add(e);
+    }
+
+    String nameOf(String id) {
+      final fromItems = items[id]?.name ?? '';
+      if (fromItems.isNotEmpty) return fromItems;
+      final first = byItem[id]!.first.line.itemName.trim();
+      return first.isEmpty ? '—' : first;
+    }
+
+    order.sort((a, b) => nameOf(a).compareTo(nameOf(b)));
+
+    final rows = <DailyLedgerRow>[];
+    for (final id in order) {
+      final item = items[id] ??
+          LedgerItem(id: id, name: nameOf(id), baseUnit: byItem[id]!.first.line.unitName);
+      final effects = byItem[id]!
+        ..sort((a, b) => a.rank != b.rank ? a.rank.compareTo(b.rank) : a.line.refNo.compareTo(b.line.refNo));
+
+      final merged = <_Effect>[];
+      final at = <String, int>{};
+      for (final e in effects) {
+        final key = '${e.label}|${e.line.unitName.trim()}|${e.note}|${e.rank}';
+        final i = merge ? at[key] : null;
+        if (i != null) {
+          merged[i] = merged[i].plus(e);
+        } else {
+          at[key] = merged.length;
+          merged.add(e);
+        }
+      }
+
+      var bal = prevBase[id] ?? 0.0;
+      for (final e in merged) {
+        final before = bal;
+        bal = _r(bal + e.delta);
+        final p = item.display(before);
+        final r = item.display(bal);
+        rows.add(DailyLedgerRow(
+          n: rows.length + 1,
+          itemName: item.name,
+          prevQty: p.qty,
+          prevUnit: p.unit,
+          moveQty: _r(e.qty),
+          moveUnit: e.line.unitName.trim().isEmpty ? item.baseUnit : e.line.unitName.trim(),
+          moveType: e.label,
+          notes: e.note,
+          remainQty: r.qty,
+          remainUnit: r.unit,
+          deltaBase: _r(e.delta),
+          section: e.section,
+          warehouse: wh,
+        ));
+      }
+    }
+
+    return DailyLedger(day: day, warehouse: wh, rows: rows);
+  }
+
+  /// أثر الحركة على [wh]، أو `null` إن لم تخصّه أو كانت غير نافذة.
+  static _Effect? _effectOf(LedgerLine l, String wh) {
+    final party = l.party.trim().isEmpty ? '—' : l.party.trim();
+    final act = l.cylinderAction;
+    String cyl() => act.isEmpty ? '' : ' (${CylAction.label(act)})';
+
+    switch (l.kind) {
+      case LedgerKind.receipt:
+        if (l.warehouse.trim() != wh || _inactive.contains(l.status)) return null;
+        if (act == CylAction.refill) {
+          // عودة من التعبئة: العدد لا يتغيّر.
+          return _Effect(l, 'عودة من التعبئة — $party', 0, l.qty, rank: 4);
+        }
+        return _Effect(l, 'وارد من $party${cyl()}', l.baseQty, l.qty, rank: 0);
+
+      case LedgerKind.issue:
+        if (l.warehouse.trim() != wh || _inactive.contains(l.status)) return null;
+        final neutral = CylAction.countNeutral.contains(act) && act != CylAction.refill;
+        return _Effect(l, 'منصرف إلى $party${cyl()}', neutral ? 0 : -l.baseQty, l.qty,
+            rank: neutral ? 4 : 5);
+
+      case LedgerKind.adjustment:
+        if (l.warehouse.trim() != wh || _inactive.contains(l.status)) return null;
+        if (l.baseQty == 0) return null;
+        final up = l.baseQty > 0;
+        return _Effect(l, up ? 'تسوية جرد — زيادة' : 'تسوية جرد — عجز', l.baseQty, l.qty.abs(),
+            rank: up ? 3 : 8);
+
+      case LedgerKind.returnFromUnit:
+        if (l.warehouse.trim() != wh || _inactive.contains(l.status)) return null;
+        if (l.damaged) return _Effect(l, 'تالف من $party', 0, l.qty, rank: 4);
+        return _Effect(l, 'مرتجع من $party${cyl()}', l.baseQty, l.qty, rank: 1);
+
+      case LedgerKind.returnToSupplier:
+        if (l.warehouse.trim() != wh || _inactive.contains(l.status)) return null;
+        return _Effect(l, 'مرتجع إلى $party', -l.baseQty, l.qty, rank: 7);
+
+      case LedgerKind.transfer:
+        if (_transferDead.contains(l.status)) return null;
+        final dest = l.destWarehouse.trim().isEmpty ? '—' : l.destWarehouse.trim();
+        if (l.warehouse.trim() == wh && l.destWarehouse.trim() != wh) {
+          // ينقص من المُرسِل منذ إنشاء السند، ولو لم يُستلَم بعد.
+          final pend = l.status == _pending;
+          return _Effect(l, 'تحويل إلى $dest${cyl()}', -l.baseQty, l.qty,
+              rank: 6, pendingNote: pend ? 'قيد الاستلام' : '');
+        }
+        if (l.destWarehouse.trim() == wh && l.warehouse.trim() != wh) {
+          // يزيد عند المستلِم باستلامه فقط (كما في حساب الأرصدة).
+          if (l.status != _received) return null;
+          final src = l.warehouse.trim().isEmpty ? '—' : l.warehouse.trim();
+          return _Effect(l, 'وارد من $src${cyl()}', l.baseQty, l.qty, rank: 2);
+        }
+        return null;
+    }
+  }
+}
+
+class _Effect {
+  _Effect(this.line, this.label, this.delta, this.qty, {required this.rank, String pendingNote = ''})
+      : note = _joinNote(line.notes, pendingNote);
+
+  _Effect._(this.line, this.label, this.delta, this.qty, this.rank, this.note);
+
+  /// باب الحركة من نوع سندها واتجاهها.
+  LedgerSection get section => switch (line.kind) {
+        LedgerKind.receipt => LedgerSection.received,
+        LedgerKind.issue => LedgerSection.issued,
+        // التحويل الخارج ينقص الرصيد، والوارد المستلَم يزيده.
+        LedgerKind.transfer => delta < 0 ? LedgerSection.transferOut : LedgerSection.received,
+        LedgerKind.returnFromUnit || LedgerKind.returnToSupplier || LedgerKind.adjustment => LedgerSection.other,
+      };
+
+  final LedgerLine line;
+  final String label;
+
+  /// أثره على الرصيد بالوحدة الأساسية.
+  final double delta;
+  final double qty;
+
+  /// ترتيبه داخل الصنف: الزيادات أولًا ثم الحركات المحايدة ثم النقصان — فلا
+  /// يظهر رصيدٌ سالب مؤقت لمجرد أن الصرف سُجّل قبل التوريد في اليوم نفسه.
+  final int rank;
+  final String note;
+
+  _Effect plus(_Effect o) => _Effect._(line, label, delta + o.delta, qty + o.qty, rank, note);
+
+  static String _joinNote(String a, String b) {
+    final x = a.trim();
+    if (b.isEmpty) return x;
+    return x.isEmpty ? b : '$x — $b';
+  }
+}
+
+/// يمحو ذيل الجمع العشري دون المساس بالكسور الحقيقية.
+double _r(double v) => (v * 1000).roundToDouble() / 1000;
+
+/// الشكل الثالث «الأبواب بالأرصدة»: أبواب الشكل الرسمي (التحويل ثم المنصرف ثم
+/// الوارد) وفي كل بابٍ أعمدة كشف الأرصدة (المتبقي السابق · حركة اليوم · المتبقي).
+///
+/// **الأرصدة من الكشف نفسه لا من حسابٍ ثانٍ:** كل سطرٍ يحمل متبقيه قبل الحركة
+/// وبعدها من تسلسل حركات الصنف في يومه، ثم يوضع في بابه. فصنفٌ حُوِّل منه ثم
+/// صُرف يظهر في البابين، ومتبقي الأول هو سابق الثاني كما في كشف الأرصدة.
+class DailySectionedLedger {
+  const DailySectionedLedger({required this.day, required this.warehouse, required this.sections});
+
+  final String day;
+
+  /// المخزن، أو فارغ لـ«جميع المخازن».
+  final String warehouse;
+
+  /// الأبواب بترتيب الطباعة، **وفيها الفارغ** متى كان بابًا إلزاميًّا للشكل.
+  final List<(LedgerSection, List<DailyLedgerRow>)> sections;
+
+  bool get isEmpty => sections.every((s) => s.$2.isEmpty);
+
+  /// [mainOrder] ترتيب المخزن الرئيسي (والجميع): الأبواب الثلاثة دائمًا. وإلا
+  /// فترتيب الفرعي: المنصرف دائمًا، وغيره إن وُجد. والحركات الأخرى إن وُجدت.
+  static DailySectionedLedger of(List<DailyLedgerRow> rows,
+      {required String day, required String warehouse, required bool mainOrder}) {
+    List<DailyLedgerRow> of(LedgerSection s) {
+      final out = <DailyLedgerRow>[];
+      for (final r in rows) {
+        if (r.section == s) out.add(r.renumbered(out.length + 1));
+      }
+      return out;
+    }
+
+    final t = of(LedgerSection.transferOut);
+    final i = of(LedgerSection.issued);
+    final r = of(LedgerSection.received);
+    final o = of(LedgerSection.other);
+    return DailySectionedLedger(
+      day: day,
+      warehouse: warehouse,
+      sections: [
+        if (mainOrder) ...[
+          (LedgerSection.transferOut, t),
+          (LedgerSection.issued, i),
+          (LedgerSection.received, r),
+        ] else ...[
+          (LedgerSection.issued, i),
+          if (r.isNotEmpty) (LedgerSection.received, r),
+          if (t.isNotEmpty) (LedgerSection.transferOut, t),
+        ],
+        if (o.isNotEmpty) (LedgerSection.other, o),
+      ],
+    );
+  }
+}
+// ==================== END FILE: lib/domain/daily_movement_ledger.dart ====================
+
+// ==================== FILE: lib/features/daily/meal_dispatch_panel.dart ====================
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/security/auth_service.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_layout.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/daily_repo.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/issue_rules.dart';
+import '../../domain/meal_plan.dart';
+import '../../domain/ration_dispenser.dart';
+import '../../domain/strength.dart';
+import '../../domain/unit_carry.dart';
+import '../inventory/doc_kit.dart';
+import 'meal_dispatch_dialogs.dart';
+
+/// صرف الوجبات الذكي: من خطة الوجبات النشطة وقوة الوجبة إلى سند صرفٍ للمطبخ.
+///
+/// يُقيَّم أولًا (لا يُخصم شيء): ما يُصرف من كل صنف، والبدائل، والعجز الحرج،
+/// ودرجة القرار. ثم يُنفَّذ سندَ صرفٍ مكتملًا — بمبرّرٍ إن كان تنبيهًا، وبتوقيع
+/// الآمر إن كان قفلًا. السند يظهر في سجل المستندات ويُطبع منه كأي أمر صرف.
+///
+/// مسار التنفيذ نوافذ متتالية (`meal_dispatch_dialogs.dart`): مراجعة البدائل
+/// والنقص التكميلي ← ثم بحسب الدرجة: تأكيد، أو مبرّرٌ إلزامي، أو تفويض الآمر
+/// باسمه وكلمة مروره. والكسور المتجمّعة عبواتٍ كاملة تُعرض عند الفتح ولا
+/// تُضاف إلا بزرّها.
+class MealDispatchPanel extends StatefulWidget {
+  const MealDispatchPanel({super.key});
+
+  @override
+  State<MealDispatchPanel> createState() => _MealDispatchPanelState();
+}
+
+class _MealDispatchPanelState extends State<MealDispatchPanel> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final MealDispatchRepo _repo = MealDispatchRepo(_db);
+  late final DailyRepo _daily = DailyRepo(_db);
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+
+  final _headcount = TextEditingController();
+  final _bf = TextEditingController();
+  final _lunch = TextEditingController();
+  final _dinner = TextEditingController();
+  final _suhoor = TextEditingController();
+  final _iftar = TextEditingController();
+
+  List<Facility> _facilities = const [];
+  List<Warehouse> _warehouses = const [];
+  List<MealDispatch> _recent = const [];
+  DispensePolicy _policy = DispensePolicy.defaults;
+  MealHeadcount _meals = const MealHeadcount(dayTotal: 0);
+  List<CarryAlert> _carryAlerts = const [];
+
+  /// «إضافة وتصفير الكسور»: يدخل المرحَّل التقييمَ التالي.
+  bool _addCarried = false;
+
+  /// بأي وحدةٍ تُكتب سطور السند، والكميات التي عدّلها الأمين (بوحدة الأساس).
+  DispenseUnitMode _unitMode = DispenseUnitMode.auto;
+  Map<String, double> _edits = const {};
+
+  String _facilityId = '';
+  String _date = MealPlanRules.ymd(DateTime.now());
+  String _meal = MealType.lunch;
+  String _warehouse = '';
+  DispatchPreview? _preview;
+  bool _loading = true;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    for (final c in [_headcount, _bf, _lunch, _dinner, _suhoor, _iftar]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Perm get _perm => Perm.of(context);
+
+  bool get _canExecute => _perm.has('issue', PermAction.approve);
+  bool get _canHeadcount => _perm.writable('mealPlans') || _perm.writable('kitchenLog');
+
+  String get _actor => context.read<AuthService>().currentUser?.email ?? '';
+
+  Future<void> _load() async {
+    final facilities = await _catalog.facilities();
+    final warehouses = await _catalog.warehouses();
+    final policy = await _repo.policy();
+    final recent = await _repo.recent();
+    if (!mounted) return;
+    setState(() {
+      _facilities = facilities;
+      _warehouses = [for (final w in warehouses) if (_perm.canWh(w.name)) w];
+      _policy = policy;
+      _recent = recent;
+      _loading = false;
+      if (_facilityId.isEmpty && facilities.isNotEmpty) _facilityId = facilities.first.id;
+      if (_warehouse.isEmpty) {
+        final own = facilities.where((f) => f.id == _facilityId).firstOrNull?.warehouse ?? '';
+        _warehouse = _warehouses.any((w) => w.name == own)
+            ? own
+            : (_warehouses.isEmpty ? '' : _warehouses.first.name);
+      }
+    });
+    await _loadMeals();
+  }
+
+  Future<void> _loadMeals() async {
+    if (_facilityId.isEmpty) return;
+    final m = await _daily.mealStrength(_facilityId, _date);
+    if (!mounted) return;
+    String t(double? v) => v == null ? '' : _num(v);
+    setState(() {
+      _meals = m;
+      imdSetText(_bf, t(m.breakfastHeadcount));
+      imdSetText(_lunch, t(m.lunchHeadcount));
+      imdSetText(_dinner, t(m.dinnerHeadcount));
+      imdSetText(_suhoor, t(m.explicitFor(MealType.suhoor)));
+      imdSetText(_iftar, t(m.explicitFor(MealType.iftar)));
+      _preview = null;
+    });
+    await _loadCarry();
+  }
+
+  /// ما تجمّع للمطبخ عبواتٍ كاملة — يُعرض قبل التقييم، ويُعاد مع كل تغيير للمطبخ
+  /// أو المستودع أو التاريخ (والإضافة تسقط معه: هي قرارٌ لصرفٍ بعينه).
+  Future<void> _loadCarry() async {
+    final alerts = await _repo.carryAlerts(_facilityId, _warehouse, _date);
+    if (!mounted) return;
+    setState(() {
+      _carryAlerts = alerts;
+      _addCarried = false;
+    });
+  }
+
+  /// خانتا السحور والإفطار: حين تُختار وجبةٌ رمضانية أو يكون لهما عددٌ محفوظ.
+  bool get _ramadanShown =>
+      _meal == MealType.suhoor ||
+      _meal == MealType.iftar ||
+      _meals.isExplicit(MealType.suhoor) ||
+      _meals.isExplicit(MealType.iftar);
+
+  String get _facilityName => _facilities.where((f) => f.id == _facilityId).firstOrNull?.name ?? '';
+
+  static String _num(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+  Future<void> _saveMeals() async {
+    if (!_canHeadcount) return;
+    final fac = _facilities.where((f) => f.id == _facilityId).firstOrNull;
+    if (fac == null) return;
+    double? parse(TextEditingController c) {
+      final t = c.text.trim();
+      return t.isEmpty ? null : double.tryParse(t);
+    }
+
+    try {
+      await _daily.saveMealHeadcounts(
+        facilityId: fac.id,
+        facilityName: fac.name,
+        date: _date,
+        byMeal: {
+          MealType.breakfast: parse(_bf),
+          MealType.lunch: parse(_lunch),
+          MealType.dinner: parse(_dinner),
+          // خانتا رمضان تُحفظان حين تظهران فقط: إخفاؤهما لا يمحو عددًا محفوظًا.
+          if (_ramadanShown) ...{MealType.suhoor: parse(_suhoor), MealType.iftar: parse(_iftar)},
+        },
+        createdBy: _actor,
+      );
+    } on ArgumentError catch (e) {
+      if (mounted) showImdToast(context, '✖ ${e.message}', error: true);
+      return;
+    }
+    if (!mounted) return;
+    showImdToast(context, '✔ حُفظت قوة الوجبات');
+    await _loadMeals();
+  }
+
+  Future<void> _evaluate({bool keepEdits = false}) async {
+    setState(() {
+      _busy = true;
+      if (!keepEdits) _edits = const {};
+    });
+    final typed = double.tryParse(_headcount.text.trim());
+    final p = await _repo.prepare(
+      facilityId: _facilityId,
+      date: _date,
+      mealType: _meal,
+      warehouse: _warehouse,
+      headcount: typed != null && typed > 0 ? typed : null,
+      addCarried: _addCarried,
+      edits: _edits,
+      unitMode: _unitMode,
+    );
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _preview = p;
+      if (p.ok) _carryAlerts = p.carryAlerts;
+    });
+    if (!p.ok) showImdToast(context, '✖ ${p.error}', error: true);
+  }
+
+  /// التنفيذ بمراحله: مراجعة البدائل والنقص ← قرار الدرجة ← الكتابة.
+  Future<void> _execute() async {
+    final p = _preview;
+    if (p == null) return;
+    if (!_perm.guard(context, 'issue', PermAction.approve)) return;
+    if (!_perm.canWh(p.warehouse)) return showImdToast(context, Perm.scopeBlock(p.warehouse));
+    if (!await confirmDispatchReview(context, p)) return;
+    if (!mounted) return;
+    final auth = context.read<AuthService>();
+    var reason = '';
+    CommanderAuthorization? commander;
+    switch (p.decision) {
+      case RuleDecision.pass:
+        if (!await imdConfirm(context, 'تنفيذ صرف الوجبة؟\nسيُكتب سند صرفٍ مكتمل ويُخصم الرصيد مباشرة.')) return;
+      case RuleDecision.softWarningRequiresReason:
+        final r = await askOverrideReason(context, reasons: p.decisionReasons);
+        if (r == null) return;
+        reason = r;
+      case RuleDecision.hardLockRequiresOwnerSign:
+        commander = await askCommanderAuthorization(context, auth: auth, reasons: p.decisionReasons);
+        if (commander == null) return;
+        reason = commander.reason;
+    }
+    if (!mounted) return;
+    final user = auth.currentUser;
+    setState(() => _busy = true);
+    final res = await _repo.execute(
+      preview: p,
+      reason: reason,
+      actor: user,
+      permissions: user == null ? const {} : auth.permissionsOf(user),
+      signer: commander?.signer,
+      signerPermissions: commander?.permissions ?? const {},
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!res.ok) return showImdToast(context, res.error, error: true);
+    showImdToast(context, '🎉 صُرفت الوجبة بالسند ${res.issueRef} — يُطبع من سجل المستندات');
+    _headcount.clear();
+    setState(() {
+      _preview = null;
+      _edits = const {};
+    });
+    _recent = await _repo.recent();
+    await _loadCarry();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const ImdLd('⏳ جارٍ التحميل…');
+    if (_facilities.isEmpty) {
+      return const ImdEmptyBox('لا مطابخ/أفران مسجلة — أضفها من شاشة «المطابخ والأفران»');
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      _inputCard(),
+      CarryBanner(
+        facilityName: _facilityName,
+        alerts: _carryAlerts,
+        added: _addCarried && _preview != null && _preview!.addCarried,
+        onAdd: _busy || _warehouse.isEmpty
+            ? null
+            : () {
+                setState(() => _addCarried = true);
+                _evaluate();
+              },
+      ),
+      _mealsCard(),
+      if (_preview != null && _preview!.ok) ..._evaluation(_preview!),
+      _history(),
+      if (_perm.admin) _PolicyCard(policy: _policy, repo: _repo, onSaved: (p) => setState(() => _policy = p)),
+    ]);
+  }
+
+  Widget _inputCard() {
+    final auto = _meals.forMeal(_meal);
+    return ImdICard(
+      title: 'صرف وجبة من الخطة',
+      icon: 'utensils',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        ImdF2(cols: 4, children: [
+          ImdLabeled(
+            'المطبخ/الفرن *',
+            ImdSelect<String>(
+              items: [for (final f in _facilities) (f.id, f.name)],
+              value: _facilityId,
+              onChanged: (v) {
+                setState(() => _facilityId = v ?? _facilityId);
+                _loadMeals();
+              },
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            'التاريخ',
+            ImdDateField(
+              value: _date,
+              onChanged: (v) {
+                setState(() => _date = v);
+                _loadMeals();
+              },
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            'الوجبة',
+            ImdSelect<String>(
+              items: [
+                for (final m in MealType.dispensable) (m, MealType.label(m)),
+              ],
+              value: _meal,
+              onChanged: (v) => setState(() {
+                _meal = v ?? _meal;
+                _preview = null;
+                _addCarried = false;
+              }),
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            'المستودع المصروف منه *',
+            ImdSelect<String>(
+              hint: '— اختر المستودع —',
+              items: [for (final w in _warehouses) (w.name, w.name)],
+              value: _warehouse.isEmpty ? null : _warehouse,
+              onChanged: (v) {
+                setState(() {
+                  _warehouse = v ?? '';
+                  _preview = null;
+                });
+                _loadCarry();
+              },
+            ),
+            size: 11,
+          ),
+        ]),
+        const SizedBox(height: 10),
+        ImdF2(cols: 3, children: [
+          ImdLabeled(
+            'عدد الحاضرين (فارغ = ${nf(auto)} ${_meals.isExplicit(_meal) ? 'من قوة الوجبة' : 'من التفريدة'})',
+            ImdFld(controller: _headcount, number: true, hint: nf(auto)),
+            size: 11,
+          ),
+          ImdLabeled(
+            'وحدة الصرف في السند',
+            ImdSelect<DispenseUnitMode>(
+              items: [for (final m in DispenseUnitMode.values) (m, m.label)],
+              value: _unitMode,
+              onChanged: (v) {
+                setState(() => _unitMode = v ?? _unitMode);
+                if (_preview != null) _evaluate(keepEdits: true);
+              },
+            ),
+            size: 11,
+          ),
+          ImdLabeled(
+            'السياسة',
+            ImdChipsRow(bottom: 0, children: [
+              ImdChip('الهدر ${nf(_policy.wastePct)}٪', tone: ImdTone.off),
+              if (_policy.wholePacks) const ImdChip('عبوات كاملة', tone: ImdTone.code),
+              if (_policy.mixSubstitute) const ImdChip('استكمال بالبديل', tone: ImdTone.info),
+              ImdChip('كفاية ${nf(_policy.supplyDays)} أيام · خطر ${nf(_policy.criticalDays)}', tone: ImdTone.off),
+            ]),
+            size: 11,
+          ),
+        ]),
+        const SizedBox(height: 12),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: ImdButton(
+            label: 'تقييم الصرف',
+            icon: 'calculator',
+            busy: _busy && _preview == null,
+            onPressed: _busy || _warehouse.isEmpty ? null : _evaluate,
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _mealsCard() {
+    return ImdICard(
+      title: 'قوة الوجبات لهذا اليوم',
+      icon: 'users',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        ImdNote('قوة اليوم من التفريدة: **${nf(_meals.dayTotal)}**. الوجبة التي يُترك عددها فارغًا '
+            'تأخذ قوة اليوم كاملة.'),
+        const SizedBox(height: 10),
+        ImdF2(cols: 3, children: [
+          ImdLabeled('قوة الإفطار', ImdFld(controller: _bf, number: true, hint: nf(_meals.dayTotal), enabled: _canHeadcount),
+              size: 11),
+          ImdLabeled('قوة الغداء', ImdFld(controller: _lunch, number: true, hint: nf(_meals.dayTotal), enabled: _canHeadcount),
+              size: 11),
+          ImdLabeled('قوة العشاء', ImdFld(controller: _dinner, number: true, hint: nf(_meals.dayTotal), enabled: _canHeadcount),
+              size: 11),
+        ]),
+        if (_ramadanShown) ...[
+          const SizedBox(height: 10),
+          ImdF2(children: [
+            ImdLabeled('قوة السحور',
+                ImdFld(controller: _suhoor, number: true, hint: nf(_meals.dayTotal), enabled: _canHeadcount), size: 11),
+            ImdLabeled('قوة إفطار رمضان',
+                ImdFld(controller: _iftar, number: true, hint: nf(_meals.dayTotal), enabled: _canHeadcount), size: 11),
+          ]),
+        ],
+        if (_canHeadcount) ...[
+          const SizedBox(height: 10),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ImdButton.outline(label: 'حفظ قوة الوجبات', icon: 'save', small: true, onPressed: _saveMeals),
+          ),
+        ],
+      ]),
+    );
+  }
+
+  List<Widget> _evaluation(DispatchPreview p) {
+    final ev = p.evaluation!;
+    final c = context.imd;
+    final decision = p.decision;
+    final checks = <ImdCheck>[
+      for (final e in ev.criticalErrors) ImdCheck('err', 'عجز أساسي', e),
+      for (final e in p.editErrors) ImdCheck('err', 'تعديل الكمية', e),
+      if (p.blockedBy != null) ImdCheck('err', 'منعٌ من قواعد الجهة', p.blockedBy!.replaceFirst(RegExp(r'^✖\s*'), '')),
+      for (final r in p.decisionReasons)
+        ImdCheck(decision == RuleDecision.hardLockRequiresOwnerSign ? 'err' : 'warn', decision.label, r),
+      for (final w in ev.warnings) ImdCheck('warn', 'تنبيه', w),
+      if (p.executable && decision == RuleDecision.pass)
+        ImdCheck('ok', 'جاهز للصرف', 'خطة «${p.plan?.name ?? ''}» — ${nf(ev.totalsByItem.length)} صنفًا'),
+    ];
+    final bomById = {for (final b in p.bom) b.itemId: b};
+    double stockOf(String id) {
+      final b = bomById[id];
+      if (b != null) return b.currentStock;
+      for (final x in p.bom) {
+        if (x.substituteItemId == id) return x.substituteStock ?? 0;
+      }
+      return 0;
+    }
+
+    return [
+      ImdKpis(children: [
+        ImdKpi(label: 'الحاضرون', value: nf(p.headcount)),
+        ImdKpi(label: 'الأصناف', value: nf(ev.totalsByItem.length)),
+        ImdKpi(label: 'بدائل تلقائية', value: nf(ev.deductions.where((d) => d.isSubstituted).length)),
+        ImdKpi(
+          label: 'القرار',
+          // قيمةٌ قصيرة: عنصر الشريط لا يلتفّ على الهاتف، والوصف الكامل في صندوق الفحص.
+          value: switch (decision) {
+            RuleDecision.pass => 'يمر',
+            RuleDecision.softWarningRequiresReason => 'تنبيه',
+            RuleDecision.hardLockRequiresOwnerSign => 'قفل',
+          },
+          color: switch (decision) {
+            RuleDecision.pass => c.success,
+            RuleDecision.softWarningRequiresReason => c.warn,
+            RuleDecision.hardLockRequiresOwnerSign => c.danger,
+          },
+        ),
+      ]),
+      ImdValidationBox(title: 'فحص الصرف', items: checks),
+      const SizedBox(height: 10),
+      ImdPanel(
+        title: 'ما سيُصرف — ${MealType.label(p.mealType)} ${arDay(p.date)}',
+        icon: 'list',
+        child: ImdTable(
+          minWidth: 820,
+          pageSize: 50,
+          empty: 'لا شيء يُصرف',
+          columns: const [
+            ImdCol('الصنف'),
+            ImdCol('المطلوب', numeric: true),
+            ImdCol('المتاح', numeric: true),
+            ImdCol('يُصرف', numeric: true),
+            ImdCol('المرحَّل', numeric: true),
+            ImdCol('الحالة'),
+            ImdCol('ملاحظة'),
+          ],
+          rows: [
+            for (final d in ev.deductions)
+              [
+                Text(d.itemName, style: const TextStyle(fontWeight: FontWeight.w600)),
+                Text('${nf(d.requiredQty)} ${d.unit}'),
+                Text(nf(stockOf(d.itemId))),
+                Text(
+                  d.packs > 0 ? '${nf(d.packs)} ${d.packUnit} (${nf(d.actualDeducted)})' : nf(d.actualDeducted),
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                Text(d.carryOut > 0 ? nf(d.carryOut) : '—'),
+                ImdChip(
+                  d.kind.label,
+                  tone: switch (d.kind) {
+                    DeductionKind.full => ImdTone.ok,
+                    DeductionKind.substitute => ImdTone.info,
+                    DeductionKind.partial => ImdTone.pend,
+                    DeductionKind.carried => ImdTone.off,
+                  },
+                ),
+                Text(d.note, style: TextStyle(fontSize: 12, color: c.muted)),
+              ],
+            for (final e in ev.criticalErrors)
+              [
+                Text('—', style: TextStyle(color: c.danger)),
+                const Text(''),
+                const Text(''),
+                Text('0', style: TextStyle(color: c.danger)),
+                const Text(''),
+                const ImdChip('عجز حرج', tone: ImdTone.err),
+                Text(e, style: TextStyle(fontSize: 12, color: c.danger)),
+              ],
+          ],
+        ),
+      ),
+      _editBar(p),
+      if (p.executable) _executeCard(p),
+    ];
+  }
+
+  /// تعديل الكميات المحسوبة يدويًا — يرفع الصرف إلى «تنبيه» فيُطلب مبرّره.
+  Widget _editBar(DispatchPreview p) {
+    if (!_canExecute || p.evaluation!.totalsByItem.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        ImdButton.outline(
+          label: 'تعديل الكميات',
+          icon: 'edit',
+          small: true,
+          onPressed: _busy
+              ? null
+              : () async {
+                  final m = await askEditQuantities(context, p);
+                  if (m == null || !mounted) return;
+                  _edits = m;
+                  await _evaluate(keepEdits: true);
+                },
+        ),
+        if (p.edits.isNotEmpty || p.editErrors.isNotEmpty)
+          ImdChip('${nf(p.edits.length)} كمية معدّلة يدويًا', tone: ImdTone.pend),
+      ]),
+    );
+  }
+
+  Widget _executeCard(DispatchPreview p) {
+    final decision = p.decision;
+    return ImdICard(
+      title: 'التنفيذ',
+      icon: 'check',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (decision == RuleDecision.softWarningRequiresReason)
+          const ImdNote('التنبيه يلزمه **مبرّرٌ مكتوب** يُطلب عند التنفيذ ويُدقَّق.'),
+        if (decision == RuleDecision.hardLockRequiresOwnerSign)
+          const ImdNote('القفل لا يمرّ إلا **بتوقيع الآمر**: يُدخل الآمر اسمه وكلمة مروره عند التنفيذ (المالك، أو من '
+              'مُنح «التوقيع الإلكتروني للسندات — اعتماد» صراحةً؛ لا يرثه المدير)، وبمفتاح التوقيع على هذا الجهاز.'),
+        if (decision != RuleDecision.pass) const SizedBox(height: 8),
+        if (!_canExecute)
+          const ImdNote('تنفيذ الصرف يلزمه «صرف — اعتماد». التقييم متاح للعرض.')
+        else
+          ImdButton(
+            label: decision == RuleDecision.hardLockRequiresOwnerSign ? 'توقيع وتنفيذ الصرف' : 'تنفيذ الصرف وخصم الرصيد',
+            icon: 'check',
+            expand: true,
+            kind: decision == RuleDecision.pass ? ImdBtnKind.primary : ImdBtnKind.warn,
+            busy: _busy,
+            onPressed: _busy ? null : _execute,
+          ),
+      ]),
+    );
+  }
+
+  Widget _history() {
+    String decisionLabel(String d) => switch (d) {
+          'soft' => RuleDecision.softWarningRequiresReason.label,
+          'hard' => RuleDecision.hardLockRequiresOwnerSign.label,
+          _ => RuleDecision.pass.label,
+        };
+    return ImdPanel(
+      title: 'سجل صرف الوجبات',
+      icon: 'clipboard',
+      child: ImdTable(
+        minWidth: 760,
+        pageSize: 50,
+        empty: 'لم تُصرف وجبةٌ من الخطة بعد',
+        onRowTap: (i) => _showDispatch(_recent[i]),
+        columns: const [
+          ImdCol('التاريخ'),
+          ImdCol('الوجبة'),
+          ImdCol('المرفق'),
+          ImdCol('الحاضرون', numeric: true),
+          ImdCol('السند'),
+          ImdCol('القرار'),
+        ],
+        rows: [
+          for (final d in _recent)
+            [
+              Text(arDay(d.date)),
+              Text(MealType.label(d.mealType)),
+              Text(d.facilityName),
+              Text(nf(d.headcount)),
+              Text(d.issueRef, style: const TextStyle(fontWeight: FontWeight.w700)),
+              ImdChip(
+                decisionLabel(d.decision),
+                tone: d.decision == 'hard' ? ImdTone.err : (d.decision == 'soft' ? ImdTone.pend : ImdTone.ok),
+              ),
+            ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showDispatch(MealDispatch d) async {
+    final lines = await _repo.linesOf(d.id);
+    if (!mounted) return;
+    List<String> warnings;
+    try {
+      warnings = [for (final w in jsonDecode(d.warnings) as List) '$w'];
+    } catch (_) {
+      warnings = const [];
+    }
+    await showImdModal<void>(
+      context,
+      title: 'صرف ${MealType.label(d.mealType)} — ${d.issueRef}',
+      icon: 'clipboard',
+      maxWidth: 720,
+      builder: (ctx) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        ImdChipsRow(children: [
+          ImdChip(arDay(d.date), tone: ImdTone.off),
+          ImdChip(d.facilityName, tone: ImdTone.code),
+          ImdChip('الحاضرون ${nf(d.headcount)}', tone: ImdTone.ok),
+          if (d.planName.isNotEmpty) ImdChip(d.planName, tone: ImdTone.info),
+          if (d.overrideBy.isNotEmpty) ImdChip('موقَّع: ${d.overrideBy}', tone: ImdTone.err),
+        ]),
+        if (d.reason.isNotEmpty) ImdNote('المبرر: ${d.reason}'),
+        for (final w in warnings) Text('• $w', style: TextStyle(fontSize: 12, color: context.imd.muted)),
+        const SizedBox(height: 8),
+        ImdTable(
+          minWidth: 560,
+          columns: const [
+            ImdCol('الصنف'),
+            ImdCol('المطلوب', numeric: true),
+            ImdCol('صُرف', numeric: true),
+            ImdCol('المرحَّل', numeric: true),
+            ImdCol('ملاحظة'),
+          ],
+          rows: [
+            for (final l in lines)
+              [
+                Text(l.substituteForName.isEmpty ? l.itemName : '${l.itemName} (بدل ${l.substituteForName})'),
+                Text(nf(l.requiredBase)),
+                Text(nf(l.issuedBase)),
+                Text(l.carryOut > 0 ? nf(l.carryOut) : '—'),
+                Text(l.note),
+              ],
+          ],
+        ),
+      ]),
+      actions: (ctx) => [ImdButton.outline(label: 'إغلاق', onPressed: () => Navigator.of(ctx).pop())],
+    );
+  }
+}
+
+/// سياسة الصرف — للمدير: الهدر، والعبوات، والبدائل، وأيام الكفاية، وهوامش القرار.
+class _PolicyCard extends StatefulWidget {
+  const _PolicyCard({required this.policy, required this.repo, required this.onSaved});
+
+  final DispensePolicy policy;
+  final MealDispatchRepo repo;
+  final ValueChanged<DispensePolicy> onSaved;
+
+  @override
+  State<_PolicyCard> createState() => _PolicyCardState();
+}
+
+class _PolicyCardState extends State<_PolicyCard> {
+  late final _waste = TextEditingController(text: _s(widget.policy.wastePct));
+  late final _supply = TextEditingController(text: _s(widget.policy.supplyDays.toDouble()));
+  late final _critical = TextEditingController(text: _s(widget.policy.criticalDays.toDouble()));
+  late final _soft = TextEditingController(text: _s(widget.policy.softExcessPct));
+  late final _tol = TextEditingController(text: _s(widget.policy.tolerancePct));
+  late final _under = TextEditingController(text: _s(widget.policy.underPct));
+  late bool _packs = widget.policy.wholePacks;
+  late bool _mix = widget.policy.mixSubstitute;
+  late bool _partial = widget.policy.allowPartialNonCritical;
+  bool _open = false;
+
+  static String _s(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+  @override
+  void dispose() {
+    for (final c in [_waste, _supply, _critical, _soft, _tol, _under]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    double d(TextEditingController c) => double.tryParse(c.text.trim()) ?? double.nan;
+    final p = widget.policy.copyWith(
+      wastePct: d(_waste),
+      supplyDays: d(_supply).isNaN ? -1 : d(_supply).round(),
+      criticalDays: d(_critical).isNaN ? -1 : d(_critical).round(),
+      softExcessPct: d(_soft),
+      tolerancePct: d(_tol),
+      underPct: d(_under),
+      wholePacks: _packs,
+      mixSubstitute: _mix,
+      allowPartialNonCritical: _partial,
+    );
+    final err = await widget.repo.savePolicy(p, actor: context.read<AuthService>().currentUser?.email ?? '');
+    if (!mounted) return;
+    if (err != null) return showImdToast(context, err, error: true);
+    widget.onSaved(p);
+    showImdToast(context, '✔ حُفظت سياسة الصرف');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ImdPanel(
+      title: 'سياسة صرف الوجبات',
+      icon: 'settings',
+      actions: [
+        ImdButton.outline(
+          label: _open ? 'إخفاء' : 'تعديل',
+          icon: _open ? 'x' : 'edit',
+          small: true,
+          onPressed: () => setState(() => _open = !_open),
+        ),
+      ],
+      child: !_open
+          ? const ImdNote('تُطبَّق على كل صرف وجبات في الأجهزة كلها (إعدادٌ مزامَن).')
+          : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              ImdF2(cols: 3, children: [
+                ImdLabeled('نسبة الهدر ٪', ImdFld(controller: _waste, number: true), size: 11),
+                ImdLabeled('أيام الكفاية (حد إعادة الطلب)', ImdFld(controller: _supply, number: true), size: 11),
+                ImdLabeled('أيام الخطر الحرج', ImdFld(controller: _critical, number: true), size: 11),
+                ImdLabeled('هامش التجاوز الطفيف ٪ (فوقه قفل)', ImdFld(controller: _soft, number: true), size: 11),
+                ImdLabeled('هامش المعيار ٪ (الانحراف)', ImdFld(controller: _tol, number: true), size: 11),
+                ImdLabeled('حد نقص الإمداد ٪', ImdFld(controller: _under, number: true), size: 11),
+              ]),
+              const SizedBox(height: 10),
+              Wrap(spacing: 16, runSpacing: 8, children: [
+                ImdCheckbox(value: _packs, label: 'الصرف بالعبوات الكاملة وترحيل الكسور', onChanged: (v) => setState(() => _packs = v)),
+                ImdCheckbox(value: _mix, label: 'استكمال العجز بالبديل', onChanged: (v) => setState(() => _mix = v)),
+                ImdCheckbox(
+                    value: _partial, label: 'صرف المتاح من التكميلي الناقص', onChanged: (v) => setState(() => _partial = v)),
+              ]),
+              const SizedBox(height: 12),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: ImdButton(label: 'حفظ السياسة', icon: 'save', onPressed: _save),
+              ),
+            ]),
+    );
+  }
+}
+// ==================== END FILE: lib/features/daily/meal_dispatch_panel.dart ====================
+
+// ==================== FILE: lib/features/daily/meal_dispatch_dialogs.dart ====================
+import 'package:flutter/material.dart';
+
+import '../../core/security/auth_service.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../domain/esign_policy.dart';
+import '../../domain/ration_dispenser.dart';
+import '../../domain/unit_carry.dart';
+import 'owned_controllers.dart';
+
+/// نوافذ مسار صرف الوجبات: مراجعة البدائل والنقص قبل التنفيذ، ومبرّر التنبيه،
+/// وتفويض الآمر للقفل. كل نافذةٍ تعيد قرارها ولا تكتب شيئًا: الكتابة في
+/// `MealDispatchRepo.execute` وحده.
+
+/// نص تأكيد البديل كما يقرؤه الأمين.
+String substitutionPrompt(PlannedDeduction d) =>
+    'الصنف الأساسي «${d.substituteForName}» غير متوفر بالكامل، اقترح النظام صرف الصنف البديل '
+    '«${d.itemName}» بكمية ${nf(d.actualDeducted)} ${d.unit}. هل تريد القبول والتأكيد؟';
+
+/// نص تنبيه الكسور المتجمّعة.
+String carryPrompt(String facilityName, CarryAlert a) =>
+    'تجمّع للمطبخ «$facilityName» عدد ${nf(a.packs)} ${a.packUnit} كاملة من فروقات الكسور السابقة للصنف '
+    '«${a.itemName}»، هل تريد إضافتها لأمر الصرف الحالي؟';
+
+/// مراجعة ما اقترحه المحرّك قبل التنفيذ: البدائل التلقائية (تأكيدٌ صريح)، والنقص
+/// في الأصناف التكميلية (تحذيرٌ لا يمنع). `true` ⇒ قبِل الأمين ويتابع.
+///
+/// صرفٌ بلا بديلٍ ولا نقصٍ تكميلي لا يفتح نافذة (`true` مباشرة) — فلا يُسأل الأمين
+/// عمّا لا قرار فيه.
+Future<bool> confirmDispatchReview(BuildContext context, DispatchPreview p) async {
+  final subs = p.substitutions;
+  final partials = p.partials;
+  if (subs.isEmpty && partials.isEmpty) return true;
+  final ok = await showImdModal<bool>(
+    context,
+    title: subs.isNotEmpty ? 'أصنافٌ بديلة تلقائية' : 'نقصٌ في أصنافٍ تكميلية',
+    icon: subs.isNotEmpty ? 'refresh' : 'alert',
+    maxWidth: 560,
+    builder: (ctx) {
+      final c = ctx.imd;
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+        for (final d in subs)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: ImdAlert(substitutionPrompt(d), tone: ImdTone.info, margin: EdgeInsets.zero),
+          ),
+        if (partials.isNotEmpty) ...[
+          if (subs.isNotEmpty) const SizedBox(height: 4),
+          Text('أصنافٌ تكميلية ناقصة — سيُصرف المتاح منها فقط، ولا يمنع ذلك الصرف:',
+              style: TextStyle(fontWeight: FontWeight.w700, color: c.text)),
+          const SizedBox(height: 6),
+          for (final d in partials)
+            Text('• ${d.itemName}: المطلوب ${nf(d.requiredQty)} — يُصرف ${nf(d.actualDeducted)} ${d.unit}',
+                style: TextStyle(fontSize: 12.5, color: c.muted)),
+        ],
+      ]);
+    },
+    actions: (ctx) => [
+      ImdButton.outline(label: 'رجوع', onPressed: () => Navigator.of(ctx).pop(false)),
+      ImdButton(
+        label: subs.isNotEmpty ? 'قبول البدائل والمتابعة' : 'متابعة بالمتاح',
+        icon: 'check',
+        onPressed: () => Navigator.of(ctx).pop(true),
+      ),
+    ],
+  );
+  return ok == true;
+}
+
+/// مبرّر التنبيه (الدرجة الثانية): لا يُغلق بـ«متابعة» والحقل فارغ أو أقصر من
+/// خمسة أحرف — الحدّ نفسه الذي يفرضه المستودع. `null` ⇒ أُلغي.
+Future<String?> askOverrideReason(BuildContext context, {required List<String> reasons}) async {
+  String? error;
+  String? out;
+  await showImdModal<void>(
+    context,
+    title: 'تنبيه — يلزمه مبرّر التجاوز',
+    icon: 'alert',
+    maxWidth: 520,
+    builder: (ctx) => OwnedControllers(
+      initial: const [''],
+      builder: (ctx, cs) => StatefulBuilder(
+        builder: (ctx, setS) =>
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+          for (final r in reasons) Text('• $r', style: TextStyle(fontSize: 12.5, color: ctx.imd.muted)),
+          const SizedBox(height: 10),
+          ImdLabeled(
+            'سبب التجاوز *',
+            ImdFld(controller: cs[0], maxLines: 3, hint: 'لماذا يُصرف رغم التنبيه؟', errorText: error),
+          ),
+          const SizedBox(height: 6),
+          const ImdNote('يُحفظ المبرّر في سند الصرف وسجل الصرف ويُدقَّق.'),
+          const SizedBox(height: 12),
+          Row(children: [
+            Expanded(child: ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop())),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ImdButton(
+                label: 'متابعة',
+                icon: 'check',
+                onPressed: () {
+                  final t = cs[0].text.trim();
+                  if (t.length < 5) {
+                    setS(() => error = 'اكتب المبرّر (خمسة أحرف على الأقل)');
+                    return;
+                  }
+                  out = t;
+                  Navigator.of(ctx).pop();
+                },
+              ),
+            ),
+          ]),
+        ]),
+      ),
+    ),
+  );
+  return out;
+}
+
+/// ما يعود من تفويض الآمر: مبرّره والحساب الذي تحقّق منه.
+class CommanderAuthorization {
+  const CommanderAuthorization({required this.reason, required this.signer, required this.permissions});
+
+  final String reason;
+  final User signer;
+  final Map<String, dynamic> permissions;
+}
+
+/// تفويض الآمر للقفل (الدرجة الثالثة): مبرّرٌ + اسم الآمر وكلمة مروره.
+///
+/// الأمين لا يملك التوقيع عادةً، فيحضر الآمر ويُدخل بياناته على الجلسة نفسها
+/// (`AuthService.verifySigner`: عدّاد المحاولات والقفل كالدخول، ولا تتبدّل الجلسة).
+/// وإن كان صاحب الجلسة نفسه يملك التوقيع، يكفي تأكيد كلمة مروره. والحساب الذي
+/// تحقّق يُفحص أنه يملك «التوقيع الإلكتروني — اعتماد» قبل العودة.
+Future<CommanderAuthorization?> askCommanderAuthorization(
+  BuildContext context, {
+  required AuthService auth,
+  required List<String> reasons,
+}) async {
+  final me = auth.currentUser;
+  final selfCanSign = me != null && ESignPolicy.canSign(role: me.role, permissions: auth.permissionsOf(me));
+  String? error;
+  var busy = false;
+  CommanderAuthorization? out;
+
+  await showImdModal<void>(
+    context,
+    title: 'قفل — يلزمه توقيع الآمر',
+    icon: 'lock',
+    maxWidth: 540,
+    builder: (ctx) => OwnedControllers(
+      initial: ['', selfCanSign ? me.username : '', ''],
+      builder: (ctx, cs) => StatefulBuilder(
+        builder: (ctx, setS) {
+          final reason = cs[0];
+          final user = cs[1];
+          final pass = cs[2];
+          Future<void> submit() async {
+            if (reason.text.trim().length < 5) {
+              setS(() => error = 'اكتب مبرّر التجاوز (خمسة أحرف على الأقل)');
+              return;
+            }
+            setS(() {
+              busy = true;
+              error = null;
+            });
+            final res = await auth.verifySigner(user.text, pass.text, purpose: 'تجاوز قفل صرف الوجبات');
+            if (!ctx.mounted) return;
+            final signer = res.user;
+            if (signer == null) {
+              setS(() {
+                busy = false;
+                error = res.message.isEmpty ? '✖ تعذّر التحقق' : res.message;
+              });
+              return;
+            }
+            final perms = auth.permissionsOf(signer);
+            if (!ESignPolicy.canSign(role: signer.role, permissions: perms)) {
+              setS(() {
+                busy = false;
+                error = '✖ «${signer.username}» لا يملك توقيع الآمر (المالك أو من مُنح «التوقيع الإلكتروني — اعتماد»)';
+              });
+              return;
+            }
+            out = CommanderAuthorization(reason: reason.text.trim(), signer: signer, permissions: perms);
+            if (ctx.mounted) Navigator.of(ctx).pop();
+          }
+
+          return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+            const ImdAlert('الصرف يمسّ المخزون الاستراتيجي الحرج أو يتجاوز السقف الأعلى — لا يمرّ إلا بتوقيع الآمر.',
+                margin: EdgeInsets.only(bottom: 8)),
+            for (final r in reasons) Text('• $r', style: TextStyle(fontSize: 12.5, color: ctx.imd.muted)),
+            const SizedBox(height: 10),
+            ImdLabeled('مبرّر التجاوز *', ImdFld(controller: reason, maxLines: 2)),
+            const SizedBox(height: 10),
+            ImdF2(children: [
+              ImdLabeled(
+                selfCanSign ? 'الآمر (حسابك)' : 'اسم مستخدم الآمر *',
+                ImdFld(controller: user, enabled: !selfCanSign && !busy),
+              ),
+              ImdLabeled('كلمة مرور الآمر *', ImdFld(controller: pass, obscure: true, enabled: !busy)),
+            ]),
+            const SizedBox(height: 8),
+            const ImdNote('يُختم التجاوز بالتوقيع الإلكتروني للآمر على مرجع السند وسطوره، ويُسجَّل من نفّذ ومن أجاز. '
+                'المحاولات الخاطئة تُعدّ وتقفل الحساب كما في الدخول.'),
+            if (error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(error!, style: TextStyle(color: ctx.imd.danger, fontWeight: FontWeight.w700)),
+              ),
+            const SizedBox(height: 12),
+            Row(children: [
+              Expanded(
+                child: ImdButton.outline(label: 'إلغاء', onPressed: busy ? null : () => Navigator.of(ctx).pop()),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: ImdButton(
+                  label: 'تحقّق وتوقيع',
+                  icon: 'lock',
+                  busy: busy,
+                  kind: ImdBtnKind.danger,
+                  onPressed: busy ? null : submit,
+                ),
+              ),
+            ]),
+          ]);
+        },
+      ),
+    ),
+  );
+  return out;
+}
+
+/// شريط الكسور المتجمّعة: ما بلغ عبوةً كاملة للمطبخ من فروقات الصرف السابقة،
+/// وزرّ «إضافة وتصفير الكسور». لا شيء يُضاف إلا بالزر.
+class CarryBanner extends StatelessWidget {
+  const CarryBanner({
+    super.key,
+    required this.facilityName,
+    required this.alerts,
+    required this.onAdd,
+    this.added = false,
+  });
+
+  final String facilityName;
+  final List<CarryAlert> alerts;
+  final VoidCallback? onAdd;
+
+  /// أُضيف المرحَّل إلى التقييم الحالي.
+  final bool added;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.imd;
+    if (alerts.isEmpty) return const SizedBox.shrink();
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: added ? c.successSoft : c.warnSoft,
+        border: Border.all(color: added ? c.success : c.warn),
+        borderRadius: BorderRadius.circular(ImdSizes.radius),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text(added ? '✔ أُضيفت العبوات المتجمّعة إلى هذا الصرف' : 'كسورٌ متجمّعة بلغت عبواتٍ كاملة',
+            style: TextStyle(fontWeight: FontWeight.w900, color: c.text)),
+        const SizedBox(height: 6),
+        for (final a in alerts)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              added
+                  ? '• ${a.itemName}: ${nf(a.packs)} ${a.packUnit} — يبقى مرحَّلًا ${nf(a.remainder)} ${a.unit}'
+                  : '• ${carryPrompt(facilityName, a)}',
+              style: TextStyle(fontSize: 12.5, color: c.text),
+            ),
+          ),
+        if (!added && onAdd != null) ...[
+          const SizedBox(height: 6),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ImdButton(label: 'إضافة وتصفير الكسور', icon: 'plus-square', small: true, onPressed: onAdd),
+          ),
+        ],
+      ]),
+    );
+  }
+}
+
+/// تعديل الكميات المقترحة قبل التنفيذ — بوحدة الأساس للصنف.
+///
+/// القائمة ما سيُصرف فعلًا (بما فيه البدائل). الكمية لا تتجاوز رصيد المستودع
+/// ولا تكون صفرًا (يُفحص ذلك في `prepare`)، وأي تعديلٍ يرفع الصرف إلى درجة
+/// «تنبيه» فيُطلب مبرّره ويُدقَّق. تعيد الخريطة `itemId → الكمية`؛ فارغة ⇒ العودة
+/// إلى ما حسبه النظام؛ و`null` ⇒ أُلغي.
+Future<Map<String, double>?> askEditQuantities(BuildContext context, DispatchPreview p) async {
+  final ev = p.evaluation!;
+  final totals = ev.totalsByItem;
+  final rows = <({String id, String name, String unit})>[
+    for (final e in totals.entries)
+      (
+        id: e.key,
+        name: ev.deductions.firstWhere((d) => d.itemId == e.key).itemName,
+        unit: ev.deductions.firstWhere((d) => d.itemId == e.key).unit,
+      ),
+  ];
+  String num(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+  Map<String, double>? out;
+  await showImdModal<void>(
+    context,
+    title: 'تعديل الكميات المصروفة',
+    icon: 'edit',
+    maxWidth: 560,
+    builder: (ctx) => OwnedControllers(
+      initial: [for (final r in rows) num(totals[r.id]!)],
+      builder: (ctx, cs) => StatefulBuilder(
+        builder: (ctx, setS) =>
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+          const ImdNote('الكميات بوحدة الأساس لكل صنف. التعديل اليدوي يتطلب **مبرّرًا مكتوبًا** ويُدقَّق، '
+              'ولا تتجاوز الكمية رصيد المستودع.'),
+          const SizedBox(height: 10),
+          for (final (i, r) in rows.indexed)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: ImdLabeled('${r.name} (${r.unit})', ImdFld(controller: cs[i], number: true), size: 11),
+            ),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop())),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ImdButton.outline(
+                label: 'إعادة المحسوب',
+                onPressed: () {
+                  out = const {};
+                  Navigator.of(ctx).pop();
+                },
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ImdButton(
+                label: 'اعتماد التعديل',
+                icon: 'check',
+                onPressed: () {
+                  final m = <String, double>{};
+                  for (final (i, r) in rows.indexed) {
+                    final v = double.tryParse(cs[i].text.trim().replaceAll(',', '.'));
+                    if (v == null) continue;
+                    m[r.id] = v;
+                  }
+                  out = m;
+                  Navigator.of(ctx).pop();
+                },
+              ),
+            ),
+          ]),
+        ]),
+      ),
+    ),
+  );
+  return out;
+}
+// ==================== END FILE: lib/features/daily/meal_dispatch_dialogs.dart ====================
+
+// ==================== FILE: lib/features/daily/meal_dispatch_screen.dart ====================
+import 'package:flutter/material.dart';
+
+import '../../core/ui/imd_widgets.dart';
+import 'meal_dispatch_panel.dart';
+
+/// صرف الوجبات من الخطة إلى المطبخ أو الفرن — بندٌ في «العمليات المخزنية».
+///
+/// الصلاحية صلاحية «الصرف» (`_permPage['mealDispatch']`)؛ والتنفيذ يشترط
+/// «صرف — اعتماد» ونطاق المستودع داخل اللوحة نفسها.
+class MealDispatchScreen extends StatelessWidget {
+  const MealDispatchScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) => const ImdPage(children: [
+        ImdPageTitle(
+          title: 'صرف الوجبات',
+          icon: 'utensils',
+          subtitle: 'يُصرف من المخزن إلى المطبخ أو الفرن وفق خطة الوجبات: بالبدائل والأصناف الحرجة، '
+              'ويُسجَّل سند صرفٍ حقيقي يظهر في الأرصدة والتقارير وسجل المستندات',
+        ),
+        MealDispatchPanel(),
+      ]);
+}
+// ==================== END FILE: lib/features/daily/meal_dispatch_screen.dart ====================
+
+// ==================== FILE: lib/features/daily/kitchen_log_screen.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/ui/imd_screen_actions.dart';
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_tokens.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/catalog_repo.dart';
+import '../../data/repos/daily_repo.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../data/repos/meal_plan_repo.dart';
+import '../../domain/access_control.dart';
+import '../../domain/entitlement_actual.dart' show VarianceIndicator, VarianceLevel;
+import '../../domain/meal_plan.dart' show MealPlanCalc;
+import '../../domain/ration_dispenser.dart';
+import '../../domain/strength.dart';
+import '../inventory/doc_kit.dart';
+import 'ration_variance_view.dart';
+
+/// سجل التشغيل والطهي اليومي — نقل `renderKitchenLog()`:
+/// تبويب تسجيل استهلاك وجبة (بيانات الوجبة + سطور الأصناف مع مقارنة فورية بالمقرر)،
+/// وتبويب السجل والمقارنات (بطاقات مجمّعة بالمطبخ + التاريخ + الوجبة).
+/// القوة المستفيدة تُحسب للمطبخ بتاريخ اليوم المحدد وحده — وبقوة الوجبة إن أُدخلت.
+///
+/// **المتوقَّع من الخطة لا من المقرر حين توجد خطة:** الوجبة الواحدة كانت تُقارن
+/// بحصة اليوم كله من المقرر (المقرر الشهري ÷ ٣٠ × القوة)، فيظهر غداءٌ طُبخ كما
+/// خُطط له «توفيرًا» بثلثي الحصة. الآن: خطةٌ نشطة تغطي اليوم والوجبة ⇒ المتوقَّع
+/// كمية الخطة للفرد × قوة الوجبة (والبديل بكمية بديله)؛ وإلا المقرر اليومي كما كان.
+class KitchenLogScreen extends StatefulWidget {
+  const KitchenLogScreen({super.key, this.embedded = false});
+
+  final bool embedded;
+
+  @override
+  State<KitchenLogScreen> createState() => _KitchenLogScreenState();
+}
+
+/// أسماء الوجبات — بلا رموز تعبيرية لأن القوائم المنسدلة تعرض نصًا عاديًا.
+const Map<String, String> _meals = {
+  'BREAKFAST': 'فطور',
+  'LUNCH': 'غداء',
+  'DINNER': 'عشاء',
+  'SUHOOR': 'سحور',
+  'IFTAR': 'إفطار رمضان',
+};
+
+class _Row {
+  _Row();
+  String itemId = '';
+  String unitName = '';
+  final qty = TextEditingController();
+
+  void dispose() => qty.dispose();
+}
+
+class _KitchenLogScreenState extends State<KitchenLogScreen> {
+  late final AppDatabase _db = context.read<AppDatabase>();
+  late final CatalogRepo _catalog = CatalogRepo(_db);
+  late final DailyRepo _daily = DailyRepo(_db);
+  late final Perm _perm = Perm.of(context);
+
+  final _notes = TextEditingController();
+  final _histQ = TextEditingController();
+  final List<_Row> _rows = [_Row()];
+
+  List<Item> _items = const [];
+  List<Facility> _facilities = const [];
+  List<Entitlement> _entitlements = const [];
+  List<KitchenLog> _hist = const [];
+
+  String _tab = 'form';
+  String _date = imdToday();
+  String _facilityId = '';
+  String _meal = 'LUNCH';
+
+  /// قوة الوجبة المختارة (المدخَلة لها، وإلا قوة اليوم).
+  double _strength = 0;
+  MealHeadcount _mealHc = const MealHeadcount(dayTotal: 0);
+  MealPlanFull? _plan;
+  DispensePolicy _policy = DispensePolicy.defaults;
+  bool _loading = true;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Ctrl+S وF5 وCtrl+P لهذه الصفحة (CLAUDE.md §8 البند 24): تُسجَّل في خانة الصفحة
+    // فلا تعمل إلا وهي الظاهرة.
+    ImdScreenActions.maybeOf(context)?.register(
+      onSave: () {
+        if (mounted && _tab == 'form') _save();
+      },
+      onRefresh: () {
+        if (mounted) _load();
+      },
+    );
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _notes.dispose();
+    _histQ.dispose();
+    for (final r in _rows) {
+      r.dispose();
+    }
+    super.dispose();
+  }
+
+  bool get _writable => _perm.admin || _perm.manage('kitchenLog');
+
+  /// `klogFetchAll()`
+  Future<void> _load() async {
+    final items = await _catalog.items();
+    final facilities = await _catalog.facilities();
+    final ents = await _daily.entitlements();
+    final hist = await _daily.kitchenLogs();
+    final policy = await MealDispatchRepo(_db).policy();
+    if (!mounted) return;
+    // مطابخ نطاق المستخدم وأفرانه وحدها: المرفق يتبع مستودعه (`canWh`؛ مرفقٌ
+    // بلا مستودع يبقى للجميع كما كان).
+    final own = [for (final f in facilities) if (_perm.canWh(f.warehouse)) f];
+    final ownIds = {for (final f in own) f.id};
+    setState(() {
+      _items = items;
+      _facilities = own;
+      _entitlements = ents;
+      _hist = [for (final h in hist) if (h.facilityId.isEmpty || ownIds.contains(h.facilityId)) h];
+      _policy = policy;
+      _loading = false;
+    });
+    await _refreshStrength();
+  }
+
+  /// `klogRefreshStrength()` — قوة اليوم والوجبات، والخطة النشطة على المرفق.
+  Future<void> _refreshStrength() async {
+    if (_facilityId.isEmpty || _date.isEmpty) {
+      setState(() {
+        _strength = 0;
+        _plan = null;
+      });
+      return;
+    }
+    final meals = await _daily.mealStrength(_facilityId, _date);
+    final plan = await MealPlanRepo(_db).activeOn(_date, facilityId: _facilityId);
+    if (!mounted) return;
+    setState(() {
+      _mealHc = meals;
+      _strength = meals.forMeal(_meal);
+      _plan = plan;
+    });
+  }
+
+  /// المتوقَّع من الخطة للوجبة المختارة (الصنف ⇦ الأساس) — فارغ بلا خطة تغطيها.
+  Map<String, double> get _planExpect => _plan == null
+      ? const {}
+      : MealPlanCalc.mealExpectation(entries: _plan!.domainEntries, date: _date, mealType: _meal, persons: _strength);
+
+  /// المتوقَّع لصنف ومصدره: من الخطة إن كان في وجبتها، وإلا المقرر اليومي.
+  ({double base, bool fromPlan})? _expectedFor(String itemId) {
+    final plan = _planExpect;
+    if (plan.isNotEmpty) {
+      final v = plan[itemId];
+      // خطةٌ تغطي الوجبة ولم تذكر الصنف: لم يكن متوقَّعًا — صفرٌ يُظهر صرفه تجاوزًا.
+      return (base: v ?? 0, fromPlan: true);
+    }
+    final ent = _entOf(itemId);
+    if (ent == null || ent.qtyPerPerson == 0 || _mealHc.dayTotal == 0) return null;
+    return (base: _expectedBase(ent), fromPlan: false);
+  }
+
+  Item? _itemById(String id) {
+    for (final it in _items) {
+      if (it.id == id) return it;
+    }
+    return null;
+  }
+
+  Entitlement? _entOf(String itemId) {
+    for (final e in _entitlements) {
+      if (e.itemId == itemId) return e;
+    }
+    return null;
+  }
+
+  List<ItemUnit> _unitsOf(Item? it) =>
+      it == null ? const [ItemUnit(name: '—', factor: 1)] : _catalog.unitsOf(it);
+
+  double _factorOf(Item? it, String unitName) {
+    for (final u in _unitsOf(it)) {
+      if (u.name == unitName) return u.factor <= 0 ? 1 : u.factor;
+    }
+    return 1;
+  }
+
+  /// المقرر اليومي بوحدة الأساس = (المقرر الشهري ÷ 30) × قوة اليوم — `entBaseQty(ent,it)/30*strength`.
+  double _expectedBase(Entitlement e) =>
+      (e.qtyPerPerson * (e.measureFactor <= 0 ? 1 : e.measureFactor)) / 30.0 * _mealHc.dayTotal;
+
+  VarianceLevel _levelOf(double expected, double actual) => VarianceIndicator.classify(
+        standard: expected,
+        actual: actual,
+        tolerance: _policy.tolerancePct,
+        under: _policy.underPct,
+      );
+
+  Color? _levelColor(VarianceLevel l) => switch (l) {
+        VarianceLevel.normal => context.imd.success,
+        VarianceLevel.underIssued => context.imd.warn,
+        VarianceLevel.overIssued => context.imd.danger,
+      };
+
+  /// `klogCalcRow(rowEl)` — نص المقارنة تحت اختيار الصنف.
+  (String text, Color? color) _rowMeta(_Row r) {
+    final it = _itemById(r.itemId);
+    if (it == null) return ('', null);
+    final factor = _factorOf(it, r.unitName);
+    final actualBase = (double.tryParse(r.qty.text.trim()) ?? 0) * factor;
+    final exp = _expectedFor(r.itemId);
+    if (exp == null || _strength == 0) {
+      return ('المستهلك: ${nf(actualBase)} ${it.baseUnit} (لا يوجد مقرر/قوة لمقارنته)', null);
+    }
+    final expected = exp.base;
+    final diff = actualBase - expected;
+    final pct = expected == 0 ? 0.0 : (diff / expected * 1000).round() / 10;
+    final level = _levelOf(expected, actualBase);
+    return (
+      '${exp.fromPlan ? 'المتوقَّع من الخطة' : 'المقرر اليومي'}: ${nf((expected * 100).round() / 100)} ${it.baseUnit} — '
+          'الفرق: ${diff > 0 ? '+' : ''}${nf((diff * 100).round() / 100)} (${nf(pct)}%) — ${level.label}',
+      actualBase == 0 ? null : _levelColor(level),
+    );
+  }
+
+  /// `klogSave()`
+  Future<void> _save() async {
+    if (!_perm.guard(context, 'kitchenLog', PermAction.create)) return;
+    if (_facilityId.isEmpty) {
+      showImdToast(context, '✖ اختر المطبخ/الفرن', error: true);
+      return;
+    }
+    if (_date.isEmpty) {
+      showImdToast(context, '✖ اختر التاريخ', error: true);
+      return;
+    }
+    final fac = _facilities.where((f) => f.id == _facilityId).firstOrNull;
+    final out = <(_Row, Item, double, double)>[];
+    for (final r in _rows) {
+      if (r.itemId.isEmpty) continue;
+      final it = _itemById(r.itemId)!;
+      final qty = double.tryParse(r.qty.text.trim()) ?? 0;
+      if (qty <= 0) {
+        showImdToast(context, '✖ أدخل كمية مستهلكة صالحة للصنف ${it.name}', error: true);
+        return;
+      }
+      final factor = _factorOf(it, r.unitName);
+      out.add((r, it, qty, qty * factor));
+    }
+    if (out.isEmpty) {
+      showImdToast(context, '✖ أضف صنفًا واحدًا على الأقل', error: true);
+      return;
+    }
+
+    setState(() => _saving = true);
+    await _daily.atomic(() async {
+      for (final (r, it, qty, baseQty) in out) {
+        final exp = _strength == 0 ? null : _expectedFor(it.id);
+        await _daily.saveKitchenLog(
+          facilityId: _facilityId,
+          facilityName: fac?.name ?? '',
+          date: _date,
+          mealType: _meal,
+          strength: _strength,
+          itemId: it.id,
+          itemName: it.name,
+          unitName: r.unitName,
+          qty: qty,
+          baseQty: baseQty,
+          expectedBase: exp?.base ?? 0,
+          notes: _notes.text.trim(),
+        );
+      }
+    });
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      for (final r in _rows) {
+        r.dispose();
+      }
+      _rows
+        ..clear()
+        ..add(_Row());
+      _notes.clear();
+    });
+    showImdToast(context, '✔ حُفظ سجل استهلاك الوجبة');
+    await _load();
+  }
+
+  // ───────── الواجهة ─────────
+  @override
+  Widget build(BuildContext context) {
+    final content = <Widget>[
+      if (!widget.embedded)
+        const ImdPageTitle(
+          title: 'سجل التشغيل والطهي اليومي',
+          icon: 'utensils',
+          subtitle:
+              'تسجيل الكميات المستهلكة فعليًا لكل وجبة ومقارنتها بنسب الاستحقاق المعتمدة '
+              'لكشف الهدر أو التوفير',
+        ),
+      ImdItabs(
+        value: _tab,
+        onChanged: (v) => setState(() => _tab = v),
+        tabs: const [
+          ImdTab('form', 'تسجيل استهلاك وجبة', icon: 'file'),
+          ImdTab('hist', 'السجل والمقارنات', icon: 'clipboard'),
+          ImdTab('variance', 'مؤشر الانحراف', icon: 'chart'),
+        ],
+      ),
+      const SizedBox(height: 12),
+      if (_loading)
+        const ImdLd('⏳ جارٍ التحميل…')
+      else if (_tab == 'form')
+        _form()
+      else if (_tab == 'variance')
+        const RationVarianceView()
+      else
+        _history(),
+    ];
+    return widget.embedded
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: content,
+          )
+        : ImdPage(children: content);
+  }
+
+  Widget _form() {
+    if (!_writable) {
+      return const ImdICard(
+        title: 'عرض فقط',
+        icon: 'eye',
+        child: ImdLd('تسجيل الاستهلاك متاح لمدير النظام'),
+      );
+    }
+    if (_facilities.isEmpty) {
+      return const ImdICard(
+        child: ImdLd('لا مطابخ/أفران مسجلة — أضفها من شاشة «المطابخ والأفران»'),
+      );
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      ImdICard(
+        title: 'بيانات الوجبة',
+        icon: 'clipboard',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          ImdF2(cols: 4, children: [
+            ImdLabeled(
+              'المطبخ/الفرن *',
+              ImdSelect<String>(
+                hint: '— اختر المطبخ/الفرن —',
+                items: [for (final f in _facilities) (f.id, f.name)],
+                value: _facilityId,
+                onChanged: (v) async {
+                  setState(() => _facilityId = v ?? '');
+                  await _refreshStrength();
+                },
+              ),
+              size: 11,
+            ),
+            ImdLabeled(
+              'التاريخ',
+              ImdDateField(
+                value: _date,
+                onChanged: (v) async {
+                  setState(() => _date = v);
+                  await _refreshStrength();
+                },
+              ),
+              size: 11,
+            ),
+            ImdLabeled(
+              'الوجبة',
+              ImdSelect<String>(
+                items: [for (final e in _meals.entries) (e.key, e.value)],
+                value: _meal,
+                onChanged: (v) => setState(() {
+                  _meal = v ?? _meal;
+                  _strength = _mealHc.forMeal(_meal);
+                }),
+              ),
+              size: 11,
+            ),
+            ImdLabeled(
+              _mealHc.isExplicit(_meal) ? 'قوة الوجبة (المدخَلة)' : 'القوة المستفيدة (تلقائي)',
+              ImdReadonlyField(text: nf(_strength), color: context.imd.accent),
+              size: 11,
+            ),
+          ]),
+          const SizedBox(height: 10),
+          ImdNote(_planExpect.isNotEmpty
+              ? 'المقارنة بالمتوقَّع من خطة «${_plan!.plan.name}» لهذه الوجبة × قوتها.'
+              : 'لا خطة نشطة تغطي هذه الوجبة — المقارنة بحصة اليوم من نسب الاستحقاق.'),
+          const SizedBox(height: 10),
+          ImdLabeled('ملاحظات', ImdFld(controller: _notes), size: 11),
+        ]),
+      ),
+      for (final r in _rows) _lineRow(r),
+      Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: ImdButton.outline(
+          label: 'سطر صنف جديد',
+          icon: 'plus',
+          small: true,
+          onPressed: () => setState(() => _rows.add(_Row())),
+        ),
+      ),
+      const SizedBox(height: 10),
+      ImdButton(
+        label: 'حفظ سجل الاستهلاك',
+        icon: 'check',
+        expand: true,
+        busy: _saving,
+        onPressed: _saving ? null : _save,
+      ),
+    ]);
+  }
+
+  /// الصنف (ومعه سطر المقارنة)، الوحدة، الكمية، زر الحذف.
+  Widget _lineRow(_Row r) {
+    final it = _itemById(r.itemId);
+    final units = _unitsOf(it);
+    if (r.unitName.isEmpty && it != null) {
+      r.unitName = units.firstWhere((u) => u.isBase, orElse: () => units.first).name;
+    }
+    final (meta, metaColor) = _rowMeta(r);
+
+    return ImdRvRow(
+      child: LayoutBuilder(builder: (context, cons) {
+        // حاويةٌ لا شاشة: السطر يلتفّ حين يضيق عن ثلاثة حقول متجاورة (لا نقطة فصل جوال).
+        final narrow = cons.maxWidth < 680;
+        const delW = 46.0;
+        final w = narrow ? cons.maxWidth : (cons.maxWidth - delW - 8 * 3) / 3;
+        return Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.start, children: [
+          SizedBox(
+            width: narrow ? cons.maxWidth : w,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+              const ImdRowLabel('الصنف'),
+              ImdItemPicker(
+                items: _items,
+                value: r.itemId,
+                onChanged: (id) => setState(() {
+                  r.itemId = id;
+                  final us = _unitsOf(_itemById(id));
+                  r.unitName = us.firstWhere((u) => u.isBase, orElse: () => us.first).name;
+                  // سطر جديد تلقائيًا عند اختيار الصنف في آخر سطر (كما في `onSel`).
+                  if (_rows.last == r) _rows.add(_Row());
+                }),
+              ),
+              if (meta.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    meta,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: metaColor == null ? FontWeight.w500 : FontWeight.w900,
+                      color: metaColor ?? context.imd.muted,
+                    ),
+                  ),
+                ),
+            ]),
+          ),
+          SizedBox(
+            width: narrow ? (cons.maxWidth - delW - 8) / 2 : w,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+              const ImdRowLabel('الوحدة'),
+              ImdSelect<String>(
+                items: [for (final u in units) (u.name, u.name)],
+                value: r.unitName,
+                onChanged: (v) => setState(() => r.unitName = v ?? r.unitName),
+              ),
+            ]),
+          ),
+          SizedBox(
+            width: narrow ? (cons.maxWidth - delW - 8) / 2 : w,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+              const ImdRowLabel('الكمية المستهلكة فعليًا'),
+              ImdFld(controller: r.qty, number: true, onChanged: (_) => setState(() {})),
+            ]),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 18),
+            child: ImdIconButton(
+              icon: 'x',
+              kind: ImdBtnKind.danger,
+              tooltip: 'حذف السطر',
+              onPressed: () => setState(() {
+                _rows.remove(r);
+                r.dispose();
+                if (_rows.isEmpty) _rows.add(_Row());
+              }),
+            ),
+          ),
+        ]);
+      }),
+    );
+  }
+
+  /// `klogHist()` — بطاقات مجمّعة بـ (المطبخ + التاريخ + الوجبة).
+  Widget _history() {
+    final q = _histQ.text.trim().toLowerCase();
+    final groups = <String, List<KitchenLog>>{};
+    for (final r in _hist) {
+      if (q.isNotEmpty &&
+          !r.facilityName.toLowerCase().contains(q) &&
+          !r.itemName.toLowerCase().contains(q)) {
+        continue;
+      }
+      groups.putIfAbsent('${r.facilityId}|${r.date}|${r.mealType}', () => []).add(r);
+    }
+
+    return ImdICard(
+      title: 'سجل الاستهلاك اليومي ومقارنته بالمقرر',
+      icon: 'clipboard',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        ImdFld(controller: _histQ, hint: 'المطبخ أو الصنف…', onChanged: (_) => setState(() {})),
+        const SizedBox(height: 12),
+        if (groups.isEmpty)
+          const ImdLd('لا سجلات مطابقة')
+        else
+          for (final g in groups.values) _histCard(g),
+      ]),
+    );
+  }
+
+  Widget _histCard(List<KitchenLog> g) {
+    final c = context.imd;
+    final f = g.first;
+    final totVar = g.fold<double>(0, (a, x) => a + x.varianceBase);
+    // مؤشر الانحراف لكل صنفٍ له متوقَّع؛ وسطرٌ قديم بلا متوقَّع لا يُحكم عليه.
+    VarianceLevel? levelOf(KitchenLog x) => x.expectedBase > 0 ? _levelOf(x.expectedBase, x.baseQty) : null;
+    final levels = VarianceIndicator.summary([for (final x in g) if (levelOf(x) case final l?) l]);
+    return ImdDocCard(
+      head: [
+        Text(f.facilityName.isEmpty ? '—' : f.facilityName,
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: c.text)),
+        ImdChip(f.date, tone: ImdTone.off),
+        ImdChip(_meals[f.mealType] ?? f.mealType, tone: ImdTone.code),
+        ImdChip('قوة: ${nf(f.strength)}', tone: ImdTone.ok),
+        ImdChip(
+          'إجمالي الفرق: ${totVar > 0 ? '+' : ''}${nf((totVar * 100).round() / 100)}',
+          tone: totVar > 0 ? ImdTone.err : (totVar < 0 ? ImdTone.ok : ImdTone.off),
+        ),
+        if (levels[VarianceLevel.overIssued]! > 0)
+          ImdChip('${VarianceLevel.overIssued.label}: ${nf(levels[VarianceLevel.overIssued]!)}', tone: ImdTone.err),
+        if (levels[VarianceLevel.underIssued]! > 0)
+          ImdChip('${VarianceLevel.underIssued.label}: ${nf(levels[VarianceLevel.underIssued]!)}', tone: ImdTone.pend),
+      ],
+      body: Text.rich(
+        TextSpan(children: [
+          for (final (i, x) in g.indexed) ...[
+            if (i > 0) const TextSpan(text: ' · '),
+            TextSpan(text: '${x.itemName} فعلي: '),
+            TextSpan(text: nf(x.qty), style: const TextStyle(fontWeight: FontWeight.w700)),
+            TextSpan(text: ' ${x.unitName} '),
+            TextSpan(
+              text: '(${x.varianceBase > 0 ? '+' : ''}${nf((x.varianceBase * 100).round() / 100)})',
+              style: TextStyle(
+                fontWeight: FontWeight.w900,
+                color: switch (levelOf(x)) {
+                  final VarianceLevel l => _levelColor(l),
+                  null => x.varianceBase > 0 ? c.danger : (x.varianceBase < 0 ? c.accent : c.text),
+                },
+              ),
+            ),
+          ],
+        ]),
+        style: TextStyle(fontSize: 13, height: 1.9, color: c.text),
+      ),
+    );
+  }
+}
+// ==================== END FILE: lib/features/daily/kitchen_log_screen.dart ====================
+
+// ==================== FILE: lib/features/daily/daily_operations_screen.dart ====================
+import 'package:flutter/material.dart';
+
+import '../../core/security/perm.dart';
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_widgets.dart';
+import 'kitchen_log_screen.dart';
+import 'meal_dispatch_panel.dart';
+import 'meal_plan_screen.dart';
+
+/// نقطة موحّدة للتخطيط اليومي وتسجيل التنفيذ الفعلي.
+///
+/// ثلاث مراحل في مساحة واحدة: الخطة (ما يُطبخ)، وصرف الوجبة منها إلى المطبخ
+/// (سند صرفٍ بالبدائل والأصناف الحرجة)، ثم سجل الطهي (ما طُبخ فعلًا مقابل المتوقَّع).
+class DailyOperationsScreen extends StatefulWidget {
+  const DailyOperationsScreen({super.key});
+
+  @override
+  State<DailyOperationsScreen> createState() => _DailyOperationsScreenState();
+}
+
+class _DailyOperationsScreenState extends State<DailyOperationsScreen> {
+  String _tab = '';
+
+  bool get _canPlan => Perm.of(context).has('mealPlans');
+  bool get _canLog => Perm.of(context).has('kitchenLog');
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_tab.isEmpty) _tab = _canPlan ? 'plans' : 'actual';
+    if ((_tab == 'plans' || _tab == 'dispatch') && !_canPlan && _canLog) _tab = 'actual';
+    if (_tab == 'actual' && !_canLog && _canPlan) _tab = 'plans';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canPlan = _canPlan;
+    final canLog = _canLog;
+    final tabs = <ImdTab<String>>[
+      if (canPlan) const ImdTab('plans', 'خطط الوجبات', icon: 'calendar'),
+      if (canPlan) const ImdTab('dispatch', 'صرف الوجبات', icon: 'upload'),
+      if (canLog) const ImdTab('actual', 'التسجيل اليومي والسجل', icon: 'utensils'),
+    ];
+
+    return ImdPage(children: [
+      const ImdPageTitle(
+        title: 'التخطيط والتشغيل اليومي',
+        icon: 'calendar',
+        subtitle: 'قوائم الوجبات، وصرفها إلى المطابخ بالبدائل والأصناف الحرجة، ومراجعة الاستهلاك الفعلي '
+            'في مساحة تشغيل واحدة',
+      ),
+      if (tabs.length > 1) ...[
+        ImdItabs(
+          value: _tab,
+          onChanged: (value) => setState(() => _tab = value),
+          tabs: tabs,
+        ),
+        const SizedBox(height: 12),
+      ],
+      if (_tab == 'plans' && canPlan)
+        const MealPlanScreen(embedded: true)
+      else if (_tab == 'dispatch' && canPlan)
+        const MealDispatchPanel()
+      else if (_tab == 'actual' && canLog)
+        const KitchenLogScreen(embedded: true)
+      else if (canPlan)
+        const MealPlanScreen(embedded: true)
+      else if (canLog)
+        const KitchenLogScreen(embedded: true)
+      else
+        const ImdEmptyBox('لا تملك صلاحية عرض خطط الوجبات أو سجل التشغيل اليومي.'),
+    ]);
+  }
+}
+// ==================== END FILE: lib/features/daily/daily_operations_screen.dart ====================
+
+// ==================== FILE: lib/features/daily/carry_notice.dart ====================
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/ui/imd_format.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/meal_dispatch_repo.dart';
+import '../../domain/meal_plan.dart' show MealPlanRules;
+
+/// تنبيه الجرد بالكسور المرحّلة لمطابخ المستودع: اعتماد الجرد يُسقطها
+/// (`FractionCarry.window` تبدأ بعد آخر جردٍ معتمد) — فيُقال قبل الاعتماد لا بعده.
+///
+/// لا يظهر شيءٌ إن لم يكن مرحَّل. يُحمّل نفسه، فشاشة الجرد لا تعرف عن صرف الوجبات
+/// إلا هذا السطر.
+class StocktakeCarryNotice extends StatefulWidget {
+  const StocktakeCarryNotice({super.key, required this.warehouse});
+
+  final String warehouse;
+
+  @override
+  State<StocktakeCarryNotice> createState() => _StocktakeCarryNoticeState();
+}
+
+class _StocktakeCarryNoticeState extends State<StocktakeCarryNotice> {
+  List<({String facilityName, String itemName, double carry, String unit})> _rows = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(StocktakeCarryNotice old) {
+    super.didUpdateWidget(old);
+    if (old.warehouse != widget.warehouse) _load();
+  }
+
+  Future<void> _load() async {
+    final rows = await MealDispatchRepo(context.read<AppDatabase>())
+        .carriesInWarehouse(widget.warehouse, MealPlanRules.ymd(DateTime.now()));
+    if (mounted) setState(() => _rows = rows);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_rows.isEmpty) return const SizedBox.shrink();
+    final shown = _rows.take(8).toList();
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: ImdNote(
+        'كسورٌ مرحّلة لمطابخ هذا المستودع من صرف الوجبات بالعبوات — **اعتماد الجرد يُصفّرها**:\n'
+        '${[for (final r in shown) '• ${r.facilityName}: ${r.itemName} ${nf(r.carry)} ${r.unit}'].join('\n')}'
+        '${_rows.length > shown.length ? '\n… و${nf(_rows.length - shown.length)} أخرى' : ''}',
+      ),
+    );
+  }
+}
+// ==================== END FILE: lib/features/daily/carry_notice.dart ====================
+
+// ==================== FILE: lib/features/daily/owned_controllers.dart ====================
+import 'package:flutter/widgets.dart';
+
+/// متحكّمات حقول نافذةٍ تملكها النافذة نفسها: تُنشأ معها وتُتلف بزوالها.
+///
+/// إتلافها بعد `await showImdModal(...)` خطأ: الوعد يُحلّ عند بدء الإغلاق، وحركة
+/// الخروج ما زالت تبني الحقل فيُستعمل متحكّمٌ مُتلَف («used after being disposed»).
+/// فالقيمة تُلتقط قبل الإغلاق (في زرّ التأكيد أو `onChanged`)، والإتلاف لهذه.
+class OwnedControllers extends StatefulWidget {
+  const OwnedControllers({super.key, required this.initial, required this.builder});
+
+  /// النص الابتدائي لكل متحكّم، بترتيبه في [builder].
+  final List<String> initial;
+  final Widget Function(BuildContext context, List<TextEditingController> controllers) builder;
+
+  @override
+  State<OwnedControllers> createState() => _OwnedControllersState();
+}
+
+class _OwnedControllersState extends State<OwnedControllers> {
+  late final List<TextEditingController> _c = [for (final t in widget.initial) TextEditingController(text: t)];
+
+  @override
+  void dispose() {
+    for (final c in _c) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _c);
+}
+// ==================== END FILE: lib/features/daily/owned_controllers.dart ====================
+
+// ==================== FILE: lib/features/reports/daily_movement_form_dialog.dart ====================
+import 'package:flutter/material.dart';
+
+import '../../core/ui/imd_form.dart';
+import '../../core/ui/imd_widgets.dart';
+import '../../domain/daily_movement_form.dart';
+
+/// نافذة «التواقيع» لتقرير الحركة اليومية: خانات المخزن الرئيسي، والفرعي، ولأي
+/// مخزنٍ بعينه (تغلب خانات شكله). وخانة «أمين …» بلا اسمٍ تأخذ اسم مدير المستودع
+/// من تعريفه عند الطباعة. تُعيد القيم الجديدة أو `null` عند الإلغاء.
+///
+/// بيانات البرقية (الرقم والسرية والأسبقية والمرفقات) لم تعد تُطبع منذ أُزيلت أسطر
+/// الحقول من الورقة (2026-10-25)، فتبقى محفوظةً كما هي ولا تُعرض هنا.
+Future<DailyFormVars?> showDailyFormVarsDialog(
+  BuildContext context,
+  DailyFormVars current, {
+  List<String> warehouses = const [],
+}) async {
+  // ثلاث خانات توقيع لكل شكل — العدد الذي تتّسع له الورقة؛ فارغةٌ تُحذف عند الحفظ.
+  const slots = 3;
+  List<(TextEditingController, TextEditingController)> signs(List<DailySign> src) => [
+        for (var i = 0; i < slots; i++)
+          (
+            TextEditingController(text: i < src.length ? src[i].role : ''),
+            TextEditingController(text: i < src.length ? src[i].name : ''),
+          ),
+      ];
+  final main = signs(current.mainSigns);
+  final sub = signs(current.subSigns);
+  final perWh = {
+    for (final w in warehouses) w: signs(current.warehouseSigns[w] ?? const []),
+  };
+  var picked = warehouses.isEmpty ? '' : warehouses.first;
+
+  List<DailySign> read(List<(TextEditingController, TextEditingController)> rows) => [
+        for (final r in rows)
+          if (r.$1.text.trim().isNotEmpty || r.$2.text.trim().isNotEmpty)
+            DailySign(r.$1.text.trim(), r.$2.text.trim()),
+      ];
+
+  Widget signBlock(String title, List<(TextEditingController, TextEditingController)> rows) =>
+      Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 14, bottom: 6),
+          child: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        for (final (i, r) in rows.indexed)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: ImdF2(children: [
+              ImdLabeled('المسمّى ${i + 1}', ImdFld(controller: r.$1, hint: 'مثال: أمين المخزن')),
+              ImdLabeled('الرتبة والاسم', ImdFld(controller: r.$2, hint: 'فارغ ⇒ مدير المستودع لخانة «أمين»')),
+            ]),
+          ),
+      ]);
+
+  final out = await showImdModal<DailyFormVars>(
+    context,
+    title: 'تواقيع تقرير الحركة اليومية',
+    icon: 'sliders',
+    maxWidth: 640,
+    builder: (ctx) => SingleChildScrollView(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const ImdNote('تقرير «جميع المخازن» يُوقَّع بتواقيع المخزن الرئيسي. وخانة «أمين …» '
+            'بلا اسمٍ يُطبع فيها مدير المستودع من تعريفه.'),
+        signBlock('تواقيع المخزن الرئيسي', main),
+        signBlock('تواقيع المخزن الفرعي (المعسكر)', sub),
+        if (warehouses.isNotEmpty)
+          StatefulBuilder(
+            builder: (ctx, set) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              const SizedBox(height: 14),
+              ImdLabeled(
+                'تواقيع مخزنٍ بعينه (فارغة ⇒ تواقيع شكله)',
+                ImdSelect<String>(
+                  items: [for (final w in warehouses) (w, w)],
+                  value: picked,
+                  onChanged: (v) => set(() => picked = v ?? picked),
+                ),
+              ),
+              KeyedSubtree(key: ValueKey(picked), child: signBlock('تواقيع «$picked»', perWh[picked]!)),
+            ]),
+          ),
+      ]),
+    ),
+    actions: (ctx) => [
+      ImdButton.outline(label: 'إلغاء', onPressed: () => Navigator.of(ctx).pop()),
+      ImdButton(
+        label: 'حفظ',
+        icon: 'save',
+        onPressed: () => Navigator.of(ctx).pop(current.copyWith(
+          // قائمةٌ فارغة تعني «ورقة بلا توقيع» — لا نُعيد الافتراضي خلسةً.
+          mainSigns: read(main),
+          subSigns: read(sub),
+          warehouseSigns: {
+            // مخازن خارج نطاق هذه النافذة تبقى كما حُفظت.
+            for (final e in current.warehouseSigns.entries)
+              if (!perWh.containsKey(e.key)) e.key: e.value,
+            for (final e in perWh.entries)
+              if (read(e.value).isNotEmpty) e.key: read(e.value),
+          },
+        )),
+      ),
+    ],
+  );
+
+  for (final c in [
+    for (final r in [...main, ...sub, for (final v in perWh.values) ...v]) ...[r.$1, r.$2],
+  ]) {
+    c.dispose();
+  }
+  return out;
+}
+// ==================== END FILE: lib/features/reports/daily_movement_form_dialog.dart ====================
+
+// ==================== FILE: lib/features/reports/daily_movement_form_docs.dart ====================
+import '../../core/print/document_pdf.dart';
+import '../../core/print/print_format.dart';
+import '../../data/db/app_database.dart';
+import '../../data/repos/settings_repo.dart';
+import '../../domain/daily_movement_form.dart';
+import '../../domain/daily_movement_ledger.dart';
+import '../../domain/print_forms.dart';
+
+/// ورقة «تقرير الحركة اليومية بالمخزن» المطبوعة — بأشكالها الثلاثة ([DailyShape]):
+/// الأبواب (الشكل الرسمي)، وكشف الأرصدة، والأبواب بالأرصدة (الشكل الرئيسي الجديد).
+///
+/// **بقالب النظام لا بقالبٍ خاص:** الترويسة (الجهة والشعار) والخط والذيل من تخطيط
+/// المطبوعة في «رأس وتذييل النماذج»، وللرئيسي والفرعي مفتاحان منفصلان
+/// ([PrintForms.dailyMovementMain]/[PrintForms.dailyMovementSub]). وما يخصّ
+/// النموذج — العنوان والتواقيع — من [DailyFormVars] لا من الكود.
+///
+/// **هيئة الورقة (قرار المالك 2026-10-25):** لا أسطر حقولٍ تحت العنوان (المستودع
+/// في العنوان نفسه)، ولا عمود ملاحظات، وجداول مضغوطة الخط والحشو والهوامش لتبقى
+/// الصفوف سطرًا واحدًا، ورأسٌ مغلق الخانات، ورقمٌ للتقرير في سطر الذيل.
+class DailyMovementFormDocs {
+  const DailyMovementFormDocs._();
+
+  static String formKeyOf(DailyFormKind kind) => kind == DailyFormKind.main
+      ? PrintForms.dailyMovementMain
+      : PrintForms.dailyMovementSub;
+
+  static Future<void> printDoc(AppDatabase db, {required PrintDoc doc, required DailyFormKind kind}) async =>
+      DocumentPdf.printDoc(
+        layout: await SettingsRepo(db).printLayoutFor(formKeyOf(kind)),
+        doc: doc,
+      );
+
+  /// اسم المخزن في العناوين — فارغٌ يعني «جميع المخازن».
+  static String _whName(String warehouse) => warehouse.trim().isEmpty ? 'جميع المخازن' : warehouse.trim();
+
+  static bool _all(String warehouse) => warehouse.trim().isEmpty;
+
+  /// عنوان الورقة. الرئيسي: «تقرير الحركة اليومية بـ… بتاريخ …»، والفرعي:
+  /// «تقرير بالوارد والمنصرف من مخزن … بتاريخ …»، والجميع: «… لجميع المخازن».
+  static String titleOf(DailyMovementForm f) => titleFor(f.kind, f.warehouse, f.day);
+
+  static String titleFor(DailyFormKind kind, String warehouse, String day) {
+    final date = printDate(day);
+    if (_all(warehouse)) return 'تقرير الحركة اليومية لجميع المخازن بتاريخ $date';
+    return kind == DailyFormKind.main
+        ? 'تقرير الحركة اليومية بـ$warehouse بتاريخ $date'
+        : 'تقرير بالوارد والمنصرف من مخزن $warehouse بتاريخ $date';
+  }
+
+  /// عنوان الباب: «التحويل المخزني من المخزن الرئيسي».
+  static String tableTitle(DailyFormTable t, DailyMovementForm f) => '${t.kind.titlePrefix} ${_whName(f.warehouse)}';
+
+  /// «المسمّى\nالاسم» — بلا اسمٍ يبقى المسمّى وحده فيُوقَّع تحته بخط اليد.
+  ///
+  /// تواقيع المخزن المحدد ([DailyFormVars.signsFor])، وخانة «أمين …» بلا اسمٍ
+  /// تأخذ مدير المستودع من تعريفه ([managers]) — فلكل مخزنٍ أمينه.
+  static List<String> signatures(
+    DailyFormVars v,
+    DailyFormKind kind, {
+    String warehouse = '',
+    Map<String, String> managers = const {},
+  }) {
+    final manager = (managers[warehouse.trim()] ?? '').trim();
+    return [
+      for (final s in v.signsFor(warehouse, kind))
+        if (s.role.trim().isNotEmpty || s.name.trim().isNotEmpty)
+          () {
+            final name = s.name.trim().isNotEmpty
+                ? s.name.trim()
+                : (s.role.contains('أمين') ? manager : '');
+            return name.isEmpty ? s.role.trim() : '${s.role.trim()}\n$name';
+          }(),
+    ];
+  }
+
+  /// الملاحظة الوحيدة التي تبقى بعد حذف عمودها: تحويلٌ لم يُستلم بعد.
+  static String _pendingTag(String notes) => notes.contains('قيد الاستلام') ? ' (قيد الاستلام)' : '';
+
+  // ───────────────────────── الشكل الأول: الأبواب
+
+  /// بناء الورقة — مفصولٌ عن طباعتها ليُختبر بلا واجهة.
+  static PrintDoc build(
+    DailyMovementForm form,
+    DailyFormVars vars, {
+    String number = '',
+    String signWarehouse = '',
+    Map<String, String> managers = const {},
+  }) {
+    final all = _all(form.warehouse);
+    final sections = <PrintSection>[
+      for (final t in form.tables)
+        PrintSection(
+          title: '• ${tableTitle(t, form)}',
+          headers: ['م', 'الصنف', if (all) 'المخزن', 'الكمية', 'الوحدة', t.kind.partyHeader],
+          columnFlex: [1, 8, if (all) 3, 2, 2, 6],
+          emptyText: 'لا توجد حركة',
+          rows: [
+            for (final r in t.rows)
+              [
+                '${r.n}',
+                r.itemName,
+                if (all) r.warehouse,
+                printNum(r.qty),
+                r.unitName,
+                '${r.party}${_pendingTag(r.notes)}',
+              ],
+          ],
+        ),
+    ];
+    return PrintDoc(
+      title: titleOf(form),
+      sections: sections,
+      leftValues: {'date': printDate(form.day)},
+      fieldValues: {'warehouse': form.warehouse},
+      signatureLines: signatures(vars, form.kind,
+          warehouse: signWarehouse.isEmpty ? form.warehouse : signWarehouse, managers: managers),
+      showInfo: false,
+      compact: true,
+      docNumber: number,
+    );
+  }
+
+  // ───────────────────────── أعمدة الأرصدة
+
+  /// أعمدة الأرصدة (الأول أقصى اليمين): م · الصنف · [المخزن] · المتبقي السابق
+  /// (كمية، وحدة) · حركة اليوم (كمية، وحدة، نوع الحركة) · المتبقي (كمية، وحدة).
+  static ({List<String> headers, List<int> flex, List<(String, int)> groups}) ledgerColumns({bool all = false}) =>
+      (
+        headers: [
+          'م',
+          'الصنف',
+          if (all) 'المخزن',
+          'الكمية',
+          'الوحدة',
+          'الكمية',
+          'الوحدة',
+          'نوع الحركة',
+          'الكمية',
+          'الوحدة',
+        ],
+        flex: [1, 8, if (all) 3, 2, 2, 2, 2, 7, 2, 2],
+        groups: [
+          ('', 1),
+          ('', 1),
+          if (all) ('', 1),
+          ('المتبقي السابق', 2),
+          ('حركة اليوم', 3),
+          ('المتبقي', 2),
+        ],
+      );
+
+  static List<String> _ledgerRow(DailyLedgerRow r, {required bool all}) => [
+        '${r.n}',
+        r.itemName,
+        if (all) r.warehouse,
+        printNum(r.prevQty),
+        r.prevUnit,
+        printNum(r.moveQty),
+        r.moveUnit,
+        '${r.moveType}${_pendingTag(r.notes)}',
+        printNum(r.remainQty),
+        r.remainUnit,
+      ];
+
+  // ───────────────────────── الشكل الثاني: كشف الأرصدة
+
+  /// كشف الأرصدة — جدولٌ واحد بمجموعات أعمدة، **أفقيّ** لاتساعه.
+  static PrintDoc buildLedger(
+    DailyLedger ledger,
+    DailyFormKind kind,
+    DailyFormVars vars, {
+    String number = '',
+    String signWarehouse = '',
+    Map<String, String> managers = const {},
+  }) {
+    final all = _all(ledger.warehouse);
+    final cols = ledgerColumns(all: all);
+    return PrintDoc(
+      title: titleFor(kind, ledger.warehouse, ledger.day),
+      landscape: true,
+      sections: [
+        PrintSection(
+          title: '',
+          headers: cols.headers,
+          columnFlex: cols.flex,
+          groupHeaders: cols.groups,
+          closedGroups: true,
+          emptyText: 'لا توجد حركة',
+          rows: [for (final r in ledger.rows) _ledgerRow(r, all: all)],
+        ),
+      ],
+      leftValues: {'date': printDate(ledger.day)},
+      fieldValues: {'warehouse': ledger.warehouse},
+      signatureLines: signatures(vars, kind,
+          warehouse: signWarehouse.isEmpty ? ledger.warehouse : signWarehouse, managers: managers),
+      showInfo: false,
+      compact: true,
+      docNumber: number,
+    );
+  }
+
+  // ───────────────────────── الشكل الثالث: الأبواب بالأرصدة
+
+  /// الأبواب بالأرصدة: التحويل ثم المنصرف ثم الوارد، وفي كل بابٍ أعمدة الأرصدة.
+  static PrintDoc buildSectionedLedger(
+    DailySectionedLedger ledger,
+    DailyFormKind kind,
+    DailyFormVars vars, {
+    String number = '',
+    String signWarehouse = '',
+    Map<String, String> managers = const {},
+  }) {
+    final all = _all(ledger.warehouse);
+    final cols = ledgerColumns(all: all);
+    return PrintDoc(
+      title: titleFor(kind, ledger.warehouse, ledger.day),
+      landscape: true,
+      sections: [
+        for (final (section, rows) in ledger.sections)
+          PrintSection(
+            title: '• ${section.titlePrefix} ${_whName(ledger.warehouse)}',
+            headers: cols.headers,
+            columnFlex: cols.flex,
+            groupHeaders: cols.groups,
+            closedGroups: true,
+            emptyText: 'لا توجد حركة',
+            rows: [for (final r in rows) _ledgerRow(r, all: all)],
+          ),
+      ],
+      leftValues: {'date': printDate(ledger.day)},
+      fieldValues: {'warehouse': ledger.warehouse},
+      signatureLines: signatures(vars, kind,
+          warehouse: signWarehouse.isEmpty ? ledger.warehouse : signWarehouse, managers: managers),
+      showInfo: false,
+      compact: true,
+      docNumber: number,
+    );
+  }
+}
+// ==================== END FILE: lib/features/reports/daily_movement_form_docs.dart ====================

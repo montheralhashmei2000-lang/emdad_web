@@ -1,4 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  AppDatabase,
+  BeneficiaryUnitsCompanion,
+  FacilitiesCompanion,
+  KitchenLogsCompanion,
+  StrengthsCompanion,
+} from '../../data/db/app_database';
+import { NativeDatabase, Value } from '../../data/db/sqlite_driver';
+import { CatalogRepo } from '../../data/repos/catalog_repo';
+import { DailyRepo } from '../../data/repos/daily_repo';
+import { EntitlementAccountRepo } from '../../data/repos/entitlement_account_repo';
+import { RationRepo } from '../../data/repos/ration_repo';
 import {
   ConsumptionRecord,
   ConsumptionStandard,
@@ -207,10 +219,97 @@ describe('consumption_standard_test', () => {
   });
 
   describe('طلبية من نسب الاستحقاق ومن الاستهلاك', () => {
-    // MISSING: lib/data/repos/daily_repo.dart
-    it.skip('نسب الاستحقاق المحفوظة: المقرر ÷ ٣٠ × القوة × الأيام', () => {});
+    let db: AppDatabase;
 
-    // MISSING: lib/data/repos/daily_repo.dart
-    it.skip('معيار الاستهلاك: من سجل المطابخ بقوة المرفق، وبلا سجلٍّ يخرج فارغًا', () => {});
+    beforeEach(async () => {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      await new CatalogRepo(db).saveItem({
+        id: 'rice',
+        code: 'R',
+        name: 'أرز',
+        baseUnit: 'كجم',
+      });
+      await new DailyRepo(db).saveEntitlement({
+        itemId: 'rice',
+        itemName: 'أرز',
+        qtyPerPerson: 3,
+        measureUnitName: 'كجم',
+        measureFactor: 1,
+      });
+    });
+
+    afterEach(async () => {
+      await db.close();
+    });
+
+    it('نسب الاستحقاق المحفوظة: المقرر ÷ ٣٠ × القوة × الأيام', async () => {
+      const p = await new RationRepo(db).planFromRates({
+        consumption: false,
+        headcount: 100,
+        days: 10,
+      });
+      expect(p.lines).toHaveLength(1);
+      expect(p.lines[0].qty, '٣ ÷ ٣٠ × ١٠٠ × ١٠').toBe(100);
+      expect(p.lines[0].unitName).toBe('كجم');
+    });
+
+    it('معيار الاستهلاك: من سجل المطابخ بقوة المرفق، وبلا سجلٍّ يخرج فارغًا', async () => {
+      expect(
+        (
+          await new RationRepo(db).planFromRates({
+            consumption: true,
+            windowDays: 7,
+            headcount: 100,
+            days: 10,
+          })
+        ).lines,
+      ).toEqual([]);
+      const today = new Date();
+      const d = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+      await db
+        .into(db.facilities)
+        .insert(FacilitiesCompanion.insert({ id: 'k1', name: 'مطبخ' }));
+      await db.into(db.beneficiaryUnits).insert(
+        BeneficiaryUnitsCompanion.insert({
+          id: 'u1',
+          name: 'وحدة',
+          type: Value.of('unit'),
+          facilityId: Value.of('k1'),
+        }),
+      );
+      await db.into(db.strengths).insert(
+        StrengthsCompanion.insert({
+          id: 's1',
+          unitId: 'u1',
+          strengthDate: d,
+          total: Value.of(100),
+        }),
+      );
+      await db.into(db.kitchenLogs).insert(
+        KitchenLogsCompanion.insert({
+          id: 'l1',
+          facilityId: 'k1',
+          date: d,
+          itemId: Value.of('rice'),
+          baseQty: Value.of(100),
+        }),
+      );
+      const c = await new EntitlementAccountRepo(db).consumption({ days: 7 });
+      expect(
+        Math.abs(c.perPersonDaily['rice'] - 1),
+        '١٠٠ كجم ÷ ١٠٠ فرد',
+      ).toBeLessThanOrEqual(1e-9);
+      const p = await new RationRepo(db).planFromRates({
+        consumption: true,
+        windowDays: 7,
+        headcount: 200,
+        days: 5,
+      });
+      expect(p.lines).toHaveLength(1);
+      expect(
+        Math.abs(p.lines[0].qty - 1000),
+        '١ × ٢٠٠ × ٥',
+      ).toBeLessThanOrEqual(1e-6);
+    });
   });
 });

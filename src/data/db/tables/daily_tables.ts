@@ -200,6 +200,36 @@ export class EntitlementsTable extends DriftTable<Entitlement> {
   }
 }
 
+export interface EntitlementsCompanionFields extends Record<string, unknown> {
+  itemId?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  qtyPerPerson?: CompanionInput<number>;
+  measureUnitName?: CompanionInput<string>;
+  measureFactor?: CompanionInput<number>;
+  notes?: CompanionInput<string>;
+  updatedAt?: CompanionInput<Date | null>;
+  isCritical?: CompanionInput<boolean>;
+  substituteItemId?: CompanionInput<string>;
+  substituteItemName?: CompanionInput<string>;
+  substituteRatio?: CompanionInput<number>;
+}
+
+export interface EntitlementsCompanionInsert extends EntitlementsCompanionFields {
+  itemId: CompanionInput<string>;
+}
+
+export function EntitlementsCompanion(
+  data: EntitlementsCompanionFields = {},
+): EntitlementsCompanionFields {
+  return data;
+}
+
+EntitlementsCompanion.insert = function insert(
+  data: EntitlementsCompanionInsert,
+): EntitlementsCompanionInsert {
+  return data;
+};
+
 /// v9: خطة الوجبات — ما يُطبخ في كل يوم ووجبة، وكم لكل فرد.
 export interface MealPlan extends Record<string, unknown> {
   readonly id: string;
@@ -396,6 +426,37 @@ export class MealHeadcountsTable extends DriftTable<MealHeadcountRow> {
   }
 }
 
+export interface MealHeadcountsCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  facilityId?: CompanionInput<string>;
+  facilityName?: CompanionInput<string>;
+  date?: CompanionInput<string>;
+  mealType?: CompanionInput<string>;
+  headcount?: CompanionInput<number>;
+  notes?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  updatedAt?: CompanionInput<Date>;
+}
+
+export interface MealHeadcountsCompanionInsert extends MealHeadcountsCompanionFields {
+  id: CompanionInput<string>;
+  facilityId: CompanionInput<string>;
+  date: CompanionInput<string>;
+  mealType: CompanionInput<string>;
+}
+
+export function MealHeadcountsCompanion(
+  data: MealHeadcountsCompanionFields = {},
+): MealHeadcountsCompanionFields {
+  return data;
+}
+
+MealHeadcountsCompanion.insert = function insert(
+  data: MealHeadcountsCompanionInsert,
+): MealHeadcountsCompanionInsert {
+  return data;
+};
+
 /// v28: سجل صرف الوجبات — رأسٌ لكل وجبةٍ صُرفت من الخطة إلى مطبخ.
 export interface MealDispatch extends Record<string, unknown> {
   readonly id: string;
@@ -449,6 +510,44 @@ export class MealDispatchesTable extends DriftTable<MealDispatch> {
   }
 }
 
+export interface MealDispatchesCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  issueRef?: CompanionInput<string>;
+  planId?: CompanionInput<string>;
+  planName?: CompanionInput<string>;
+  facilityId?: CompanionInput<string>;
+  facilityName?: CompanionInput<string>;
+  warehouse?: CompanionInput<string>;
+  date?: CompanionInput<string>;
+  mealType?: CompanionInput<string>;
+  headcount?: CompanionInput<number>;
+  wastePct?: CompanionInput<number>;
+  wholePacks?: CompanionInput<boolean>;
+  decision?: CompanionInput<string>;
+  reason?: CompanionInput<string>;
+  warnings?: CompanionInput<string>;
+  overrideBy?: CompanionInput<string>;
+  overrideToken?: CompanionInput<string>;
+  createdBy?: CompanionInput<string>;
+  createdAt?: CompanionInput<Date>;
+}
+
+export interface MealDispatchesCompanionInsert extends MealDispatchesCompanionFields {
+  id: CompanionInput<string>;
+}
+
+export function MealDispatchesCompanion(
+  data: MealDispatchesCompanionFields = {},
+): MealDispatchesCompanionFields {
+  return data;
+}
+
+MealDispatchesCompanion.insert = function insert(
+  data: MealDispatchesCompanionInsert,
+): MealDispatchesCompanionInsert {
+  return data;
+};
+
 /// v28: سطر صرف وجبة — صنفٌ واحد بحاجته وما صُرف منه ومرحَّله. الكميات بوحدة الأساس.
 export interface MealDispatchLine extends Record<string, unknown> {
   readonly id: string;
@@ -490,3 +589,37 @@ export class MealDispatchLinesTable extends DriftTable<MealDispatchLine> {
     return [this.id];
   }
 }
+
+export interface MealDispatchLinesCompanionFields extends Record<string, unknown> {
+  id?: CompanionInput<string>;
+  dispatchId?: CompanionInput<string>;
+  itemId?: CompanionInput<string>;
+  itemName?: CompanionInput<string>;
+  unitName?: CompanionInput<string>;
+  requiredBase?: CompanionInput<number>;
+  issuedBase?: CompanionInput<number>;
+  carryIn?: CompanionInput<number>;
+  carryOut?: CompanionInput<number>;
+  kind?: CompanionInput<string>;
+  isCritical?: CompanionInput<boolean>;
+  substituteForId?: CompanionInput<string>;
+  substituteForName?: CompanionInput<string>;
+  note?: CompanionInput<string>;
+}
+
+export interface MealDispatchLinesCompanionInsert extends MealDispatchLinesCompanionFields {
+  id: CompanionInput<string>;
+  dispatchId: CompanionInput<string>;
+}
+
+export function MealDispatchLinesCompanion(
+  data: MealDispatchLinesCompanionFields = {},
+): MealDispatchLinesCompanionFields {
+  return data;
+}
+
+MealDispatchLinesCompanion.insert = function insert(
+  data: MealDispatchLinesCompanionInsert,
+): MealDispatchLinesCompanionInsert {
+  return data;
+};

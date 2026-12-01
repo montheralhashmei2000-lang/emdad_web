@@ -8,6 +8,12 @@ export interface PrintSectionOptions {
   readonly headers: readonly string[];
   readonly columnFlex?: readonly number[];
   readonly rows: readonly (readonly string[])[];
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly emptyText?: string;
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly groupHeaders?: readonly (readonly [string, number])[];
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly closedGroups?: boolean;
 }
 
 export class PrintSection {
@@ -15,12 +21,21 @@ export class PrintSection {
   readonly headers: readonly string[];
   readonly columnFlex?: readonly number[];
   readonly rows: readonly (readonly string[])[];
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly emptyText: string;
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly groupHeaders: readonly (readonly [string, number])[];
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly closedGroups: boolean;
 
   constructor(options: PrintSectionOptions) {
     this.title = options.title;
     this.headers = options.headers;
     this.columnFlex = options.columnFlex;
     this.rows = options.rows;
+    this.emptyText = options.emptyText ?? '';
+    this.groupHeaders = options.groupHeaders ?? [];
+    this.closedGroups = options.closedGroups ?? false;
   }
 }
 
@@ -35,6 +50,12 @@ export interface PrintDocOptions {
   readonly sections?: readonly PrintSection[];
   readonly footerNote?: string;
   readonly signatureLines?: readonly string[];
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly showInfo?: boolean;
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly compact?: boolean;
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly docNumber?: string;
 }
 
 export class PrintDoc {
@@ -48,6 +69,12 @@ export class PrintDoc {
   readonly sections: readonly PrintSection[];
   readonly footerNote: string;
   readonly signatureLines: readonly string[];
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly showInfo: boolean;
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly compact: boolean;
+  // MISSING: lib/core/print/document_pdf.dart
+  readonly docNumber: string;
 
   constructor(options: PrintDocOptions) {
     this.title = options.title;
@@ -60,6 +87,9 @@ export class PrintDoc {
     this.sections = options.sections ?? [];
     this.footerNote = options.footerNote ?? '';
     this.signatureLines = options.signatureLines ?? [];
+    this.showInfo = options.showInfo ?? true;
+    this.compact = options.compact ?? false;
+    this.docNumber = options.docNumber ?? '';
   }
 }
 
